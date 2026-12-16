@@ -280,6 +280,8 @@ pub struct DnsConfig {
     pub cache_capacity: Option<usize>,
     #[serde(default)]
     pub client_subnet: Option<String>,
+    #[serde(default)]
+    pub timeout: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

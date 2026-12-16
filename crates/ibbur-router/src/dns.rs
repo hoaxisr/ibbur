@@ -40,17 +40,22 @@ const DNS_CACHE_CAPACITY: usize = 2048;
 const DNS_MIN_TTL_SECS: u32 = 5;
 const DNS_MAX_TTL_SECS: u32 = 3600;
 const DNS_NXDOMAIN_MAX_TTL_SECS: u32 = 60;
-const DNS_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(4);
+const DNS_DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_DUAL_STACK_GRACE: Duration = Duration::from_millis(150);
 const MAX_DNS_RESOLVE_DEPTH: usize = 4;
 const MAX_DOH_HEADER_BYTES: usize = 16_384;
 const MAX_DOH_BODY_BYTES: usize = 65_535;
 
 tokio::task_local! {
+    static DNS_TIMEOUT: Duration;
     static DNS_RESOLVE_STACK: Arc<Vec<String>>;
 }
 
 static FALLBACK_TXID: AtomicU16 = AtomicU16::new(0x1337);
+
+fn upstream_timeout() -> Duration {
+    DNS_TIMEOUT.try_with(|t| *t).unwrap_or(DNS_DEFAULT_TIMEOUT)
+}
 
 fn next_dns_txid() -> u16 {
     let mut b = [0u8; 2];
@@ -905,9 +910,17 @@ pub struct DnsServer {
     cache: Option<DnsCache>,
     forward_sem: Arc<Semaphore>,
     net_epoch: AtomicU32,
+    timeout: Duration,
 }
 
 impl DnsServer {
+    async fn bounded<T>(&self, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+        DNS_TIMEOUT
+            .scope(self.timeout, tokio::time::timeout(self.timeout, fut))
+            .await
+            .map_err(|_| anyhow::anyhow!("DNS exchange timeout after {:?}", self.timeout))?
+    }
+
     pub fn from_config(
         cfg: &DnsConfig,
         fakeip: Option<Arc<FakeIpPool>>,
@@ -941,6 +954,15 @@ impl DnsServer {
             None
         };
 
+        let timeout = match cfg.timeout.as_deref() {
+            Some(raw) => ibbur_proto::duration::parse_go_duration_strict(raw, "dns.timeout")?,
+            None => Duration::ZERO,
+        };
+        let timeout = if timeout.is_zero() {
+            DNS_DEFAULT_TIMEOUT
+        } else {
+            timeout
+        };
         let mut servers = Vec::new();
         let mut servers_by_tag = HashMap::new();
         let mut has_explicit_fakeip_server = false;
@@ -1100,6 +1122,7 @@ impl DnsServer {
             cache,
             forward_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS)),
             net_epoch: AtomicU32::new(0),
+            timeout,
         })
     }
 
@@ -1142,6 +1165,7 @@ impl DnsServer {
             ))),
             forward_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS)),
             net_epoch: AtomicU32::new(0),
+            timeout: DNS_DEFAULT_TIMEOUT,
         }
     }
 
@@ -1518,11 +1542,11 @@ impl DnsServer {
             None => (std::borrow::Cow::Borrowed(query), cache_key),
         };
         let query_epoch = self.net_epoch.load(AtomicOrdering::Acquire);
-        let reply = DNS_RESOLVE_STACK
-            .scope(Arc::new(next_stack), async {
+        let reply = self
+            .bounded(DNS_RESOLVE_STACK.scope(Arc::new(next_stack), async {
                 let upstream = self.resolved_upstream(srv).await?;
                 self.forward_to_upstream(&upstream, &wire_query).await
-            })
+            }))
             .await
             .ok()?;
 
@@ -1627,11 +1651,10 @@ impl DnsServer {
                     .to_string();
                 let sni = ServerName::try_from(sni_clean)
                     .map_err(|_| anyhow::anyhow!("invalid DoT SNI '{server_name}'"))?;
-                let tls =
-                    tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, connector.connect(sni, stream))
-                        .await
-                        .context("DoT TLS handshake timeout")?
-                        .context("DoT TLS handshake failed")?;
+                let tls = tokio::time::timeout(upstream_timeout(), connector.connect(sni, stream))
+                    .await
+                    .context("DoT TLS handshake timeout")?
+                    .context("DoT TLS handshake failed")?;
                 forward_tcp_dns(Box::new(tls), query).await
             }
             DnsUpstream::Doh {
@@ -1657,11 +1680,10 @@ impl DnsServer {
                     .to_string();
                 let sni = ServerName::try_from(sni_clean)
                     .map_err(|_| anyhow::anyhow!("invalid DoH SNI '{server_name}'"))?;
-                let tls =
-                    tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, connector.connect(sni, stream))
-                        .await
-                        .context("DoH TLS handshake timeout")?
-                        .context("DoH TLS handshake failed")?;
+                let tls = tokio::time::timeout(upstream_timeout(), connector.connect(sni, stream))
+                    .await
+                    .context("DoH TLS handshake timeout")?
+                    .context("DoH TLS handshake failed")?;
                 forward_doh_http1(tls, host_header, path, query).await
             }
             DnsUpstream::Doq {
@@ -1996,30 +2018,29 @@ impl DomainResolver for DnsServer {
                 .unwrap_or_else(|| "__local__".to_string());
             next_stack.push(chosen_tag);
 
-            DNS_RESOLVE_STACK
-                .scope(Arc::new(next_stack), async {
-                    match strat.as_str() {
-                        "ipv4_only" => {
-                            let ips = self.resolve_server_qtype(srv_idx, trimmed, QTYPE_A).await?;
-                            if ips.is_empty() {
-                                bail!("no IPv4 DNS records for '{trimmed}'");
-                            }
-                            Ok(ips)
+            self.bounded(DNS_RESOLVE_STACK.scope(Arc::new(next_stack), async {
+                match strat.as_str() {
+                    "ipv4_only" => {
+                        let ips = self.resolve_server_qtype(srv_idx, trimmed, QTYPE_A).await?;
+                        if ips.is_empty() {
+                            bail!("no IPv4 DNS records for '{trimmed}'");
                         }
-                        "ipv6_only" => {
-                            let ips = self
-                                .resolve_server_qtype(srv_idx, trimmed, QTYPE_AAAA)
-                                .await?;
-                            if ips.is_empty() {
-                                bail!("no IPv6 DNS records for '{trimmed}'");
-                            }
-                            Ok(ips)
-                        }
-                        "prefer_ipv6" => self.resolve_dual_stack(srv_idx, trimmed, true).await,
-                        _ => self.resolve_dual_stack(srv_idx, trimmed, false).await,
+                        Ok(ips)
                     }
-                })
-                .await
+                    "ipv6_only" => {
+                        let ips = self
+                            .resolve_server_qtype(srv_idx, trimmed, QTYPE_AAAA)
+                            .await?;
+                        if ips.is_empty() {
+                            bail!("no IPv6 DNS records for '{trimmed}'");
+                        }
+                        Ok(ips)
+                    }
+                    "prefer_ipv6" => self.resolve_dual_stack(srv_idx, trimmed, true).await,
+                    _ => self.resolve_dual_stack(srv_idx, trimmed, false).await,
+                }
+            }))
+            .await
         })
     }
 
@@ -2051,11 +2072,11 @@ impl DomainResolver for DnsServer {
                 .unwrap_or_else(|| "__local__".to_string());
             next_stack.push(chosen_tag);
 
-            let reply = DNS_RESOLVE_STACK
-                .scope(
+            let reply = self
+                .bounded(DNS_RESOLVE_STACK.scope(
                     Arc::new(next_stack),
                     self.resolve_server_qtype_raw(srv_idx, trimmed, 65),
-                )
+                ))
                 .await?;
             if reply.len() < 12 || (reply[2] & 0x80) == 0 {
                 bail!("invalid DNS HTTPS response header for '{trimmed}'");
@@ -2584,7 +2605,7 @@ async fn resolve_dns_target(
             }
             // Prefer pure-Rust UDP A-then-AAAA resolution via /etc/resolv.conf under a shared
             // deadline before OS getaddrinfo, avoiding musl EAI_AGAIN on AAAA timeout.
-            let deadline = tokio::time::Instant::now() + DNS_UPSTREAM_TIMEOUT;
+            let deadline = tokio::time::Instant::now() + upstream_timeout();
             let (resolvers, references_self) = read_system_resolv_conf_info(listen_addr);
             for qtype in [QTYPE_A, QTYPE_AAAA] {
                 for sa in &resolvers {
@@ -2680,7 +2701,7 @@ async fn dial_dns_tcp(
         let ob = lookup
             .get_outbound(detour_tag)
             .ok_or_else(|| anyhow::anyhow!("DNS detour outbound '{detour_tag}' not found"))?;
-        return tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, ob.dial_tcp(target))
+        return tokio::time::timeout(upstream_timeout(), ob.dial_tcp(target))
             .await
             .with_context(|| format!("DNS detour '{detour_tag}' TCP dial timeout"))?;
     }
@@ -2710,7 +2731,7 @@ async fn connect_dns_tcp(sa: SocketAddr, default_mark: &SockMark) -> Result<Prox
     let _ = sock.set_nodelay(true);
     let std_sock: std::net::TcpStream = sock.into();
     let tokio_sock = TcpSocket::from_std_stream(std_sock);
-    match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, tokio_sock.connect(sa)).await {
+    match tokio::time::timeout(upstream_timeout(), tokio_sock.connect(sa)).await {
         Ok(Ok(stream)) => {
             let _ = stream.set_nodelay(true);
             Ok(Box::new(stream) as ProxyStream)
@@ -2727,7 +2748,7 @@ async fn forward_tcp_dns(mut stream: ProxyStream, query: &[u8]) -> Result<Vec<u8
     let mut frame = Vec::with_capacity(2 + query.len());
     frame.extend_from_slice(&(query.len() as u16).to_be_bytes());
     frame.extend_from_slice(query);
-    tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+    tokio::time::timeout(upstream_timeout(), async {
         stream.write_all(&frame).await?;
         stream.flush().await?;
         let mut len_b = [0u8; 2];
@@ -2765,7 +2786,7 @@ where
          Connection: close\r\n\r\n",
         query.len()
     );
-    tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+    tokio::time::timeout(upstream_timeout(), async {
         stream.write_all(req_head.as_bytes()).await?;
         stream.write_all(query).await?;
         stream.flush().await?;
@@ -3012,13 +3033,13 @@ async fn get_or_connect_quic_dns(
                 continue;
             }
         };
-        match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, connecting).await {
+        match tokio::time::timeout(upstream_timeout(), connecting).await {
             Ok(Ok(conn)) => {
                 // RFC 9114 §6.2.1: client MUST open an HTTP/3 unidirectional control stream and
                 // send an initial SETTINGS frame, and MUST keep the stream open for the lifetime
                 // of the connection (closing it triggers H3_CLOSED_CRITICAL_STREAM).
                 let h3_ctrl = if is_h3 {
-                    match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+                    match tokio::time::timeout(upstream_timeout(), async {
                         let mut ctrl = conn.open_uni().await.context("DoH3 open_uni failed")?;
                         // Stream type 0x00 (Control), Frame type 0x04 (SETTINGS), len 0x00
                         ctrl.write_all(&[0x00, 0x04, 0x00])
@@ -3126,7 +3147,7 @@ async fn forward_doq_dns(
         .await?;
         let stable_id = qconn.conn.stable_id();
         let res: std::result::Result<Vec<u8>, QuicDnsErr> =
-            match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+            match tokio::time::timeout(upstream_timeout(), async {
                 let (mut send, mut recv) = qconn
                     .conn
                     .open_bi()
@@ -3231,7 +3252,7 @@ async fn forward_doh3_dns(
         .await?;
         let stable_id = qconn.conn.stable_id();
         let res: std::result::Result<Vec<u8>, QuicDnsErr> =
-            match tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+            match tokio::time::timeout(upstream_timeout(), async {
                 let (mut send, mut recv) = qconn
                     .conn
                     .open_bi()
@@ -3614,10 +3635,10 @@ async fn forward_udp_dns(
             .get_outbound(detour_tag)
             .ok_or_else(|| anyhow::anyhow!("DNS detour outbound '{detour_tag}' not found"))?;
         if ob.supports_udp() {
-            let pkt = tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, ob.dial_udp(target))
+            let pkt = tokio::time::timeout(upstream_timeout(), ob.dial_udp(target))
                 .await
                 .with_context(|| format!("DNS detour '{detour_tag}' UDP dial timeout"))??;
-            let resp = tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, async {
+            let resp = tokio::time::timeout(upstream_timeout(), async {
                 pkt.send_to(query, target).await?;
                 let mut resp = vec![0u8; 4096];
                 loop {
@@ -3638,7 +3659,7 @@ async fn forward_udp_dns(
             }
         }
         // Fallback to TCP DNS when the detour outbound only supports TCP (e.g. HTTP proxy)
-        let stream = tokio::time::timeout(DNS_UPSTREAM_TIMEOUT, ob.dial_tcp(target))
+        let stream = tokio::time::timeout(upstream_timeout(), ob.dial_tcp(target))
             .await
             .with_context(|| format!("DNS detour '{detour_tag}' TCP fallback dial timeout"))??;
         return forward_tcp_dns(stream, query).await;
@@ -3660,7 +3681,7 @@ async fn forward_raw_udp_dns(
     upstream: SocketAddr,
     default_mark: &SockMark,
 ) -> Result<Vec<u8>> {
-    forward_raw_udp_dns_timeout(query, upstream, default_mark, Duration::from_secs(3)).await
+    forward_raw_udp_dns_timeout(query, upstream, default_mark, upstream_timeout()).await
 }
 
 async fn forward_raw_udp_dns_timeout(
@@ -6312,6 +6333,83 @@ mod tests {
             {"match_response": "awgm-dns-rd", "response_rcode": "NOERROR", "race": true, "action": "respond"},
             {"match_response": "awgm-dns-rp", "response_rcode": "NOERROR", "race": true, "action": "respond"}
         ])
+    }
+
+    fn timed_server(port: u16, timeout: Option<&str>) -> DnsServer {
+        let mut cfg = serde_json::json!({
+            "servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": port}],
+            "final": "u"
+        });
+        if let Some(t) = timeout {
+            cfg["timeout"] = serde_json::json!(t);
+        }
+        DnsServer::from_config(&serde_json::from_value(cfg).unwrap(), None, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn dns_timeout_bounds_the_whole_exchange() {
+        let port = upstream(900, |_| Some([1, 2, 3, 4])).await;
+        let srv = timed_server(port, Some("300ms"));
+        let started = Instant::now();
+        let got = answer_of(&srv, "slow.test").await;
+        assert!(started.elapsed() < Duration::from_millis(800));
+        assert_ne!(got.map(|(_, a)| a), Some(vec![1, 2, 3, 4]));
+    }
+
+    #[tokio::test]
+    async fn dns_timeout_covers_the_tcp_retry_after_a_truncated_answer() {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sa = udp.local_addr().unwrap();
+        let tcp = tokio::net::TcpListener::bind(sa).await.unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+                let (_, _, qend) = parse_dns_question(&buf[..n]).unwrap();
+                let mut cut = build_fakeip_response(&buf[..n], qend, QTYPE_A, &[1, 1, 1, 1]);
+                cut[2] |= 0x02;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = udp.send_to(&cut, peer).await;
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = tcp.accept().await {
+                tokio::spawn(async move {
+                    let mut lb = [0u8; 2];
+                    c.read_exact(&mut lb).await.unwrap();
+                    let mut q = vec![0u8; u16::from_be_bytes(lb) as usize];
+                    c.read_exact(&mut q).await.unwrap();
+                    let (_, _, qend) = parse_dns_question(&q).unwrap();
+                    let full = build_fakeip_response(&q, qend, QTYPE_A, &[2, 2, 2, 2]);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = c.write_all(&(full.len() as u16).to_be_bytes()).await;
+                    let _ = c.write_all(&full).await;
+                });
+            }
+        });
+        let srv = timed_server(sa.port(), Some("300ms"));
+        let got = answer_of(&srv, "big.test").await;
+        assert_ne!(got.map(|(_, a)| a), Some(vec![2, 2, 2, 2]));
+    }
+
+    #[tokio::test]
+    async fn upstream_steps_use_the_exchange_budget() {
+        let inner = DNS_TIMEOUT
+            .scope(Duration::from_secs(25), async { upstream_timeout() })
+            .await;
+        assert_eq!(inner, Duration::from_secs(25));
+        assert_eq!(upstream_timeout(), Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn default_dns_timeout_waits_ten_seconds_like_the_reference() {
+        let port = upstream(4500, |_| Some([5, 6, 7, 8])).await;
+        let srv = timed_server(port, None);
+        let q = make_query(9, "slow.test", QTYPE_A);
+        let r = tokio::time::timeout(Duration::from_secs(12), srv.handle_query(&q, None))
+            .await
+            .expect("query hung")
+            .expect("no answer");
+        assert_eq!(&r[r.len() - 4..], &[5, 6, 7, 8]);
     }
 
     #[tokio::test]
