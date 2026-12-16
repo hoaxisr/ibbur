@@ -1631,7 +1631,7 @@ pub async fn connect_httpupgrade(
 
 // ---- gRPC (Xray / sing-box Gun over HTTP/2) ----
 
-fn go_path_escape(s: &str) -> String {
+pub(crate) fn go_path_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~$&+:=@".contains(&b) {

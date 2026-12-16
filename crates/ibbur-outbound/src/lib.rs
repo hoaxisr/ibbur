@@ -10,6 +10,7 @@ pub mod download;
 pub mod finalmask;
 pub mod group;
 mod hy2_cc;
+mod hy2_realm;
 mod hy2_socket;
 pub mod hysteria2;
 pub mod ip_stack;

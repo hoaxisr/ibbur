@@ -218,6 +218,66 @@ async fn read_payload<R: AsyncBufReadExt + Unpin>(
     Ok(got)
 }
 
+pub(crate) async fn post_json(
+    ob: &dyn Outbound,
+    url: &str,
+    token: &str,
+    body: &str,
+    max: usize,
+) -> Result<(u16, Vec<u8>)> {
+    let (https, host, port, path) = crate::registry::parse_probe_url(url)?;
+    let bracketed = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
+    };
+    let host_hdr = if port == if https { 443 } else { 80 } {
+        bracketed
+    } else {
+        format!("{bracketed}:{port}")
+    };
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: {}\r\n{auth}Content-Type: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let conn = ob
+        .dial_tcp(&TargetAddr::from_host_port(&host, port))
+        .await?;
+    if https {
+        let cfg = ibbur_crypto::tls::build_tls_client_config(&[], false)?;
+        let name = rustls::pki_types::ServerName::try_from(host.clone())?;
+        let tls = tokio_rustls::TlsConnector::from(cfg)
+            .connect(name, conn)
+            .await?;
+        post_exchange(tls, &req, max).await
+    } else {
+        post_exchange(conn, &req, max).await
+    }
+}
+
+async fn post_exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    req: &str,
+    max: usize,
+) -> Result<(u16, Vec<u8>)> {
+    s.write_all(req.as_bytes()).await?;
+    s.flush().await?;
+    let mut r = BufReader::new(s);
+    let head = read_head(&mut r).await?;
+    let mut body = Vec::new();
+    read_payload(&mut r, &head, max as u64, |b| {
+        body.extend_from_slice(b);
+        Ok(())
+    })
+    .await?;
+    Ok((head.status, body))
+}
+
 pub struct Fetched {
     pub status: u16,
     pub etag: Option<String>,

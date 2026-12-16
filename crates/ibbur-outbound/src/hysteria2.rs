@@ -47,7 +47,7 @@ pub struct Hysteria2Outbound {
     conn: Mutex<Option<Arc<Hy2Session>>>,
     next_udp_sid: AtomicU32,
     net_epoch: AtomicU32,
-    realm: bool,
+    realm: Option<Arc<crate::hy2_realm::Realm>>,
 }
 
 fn realm_host<'a>(
@@ -309,17 +309,20 @@ impl Hysteria2Outbound {
             conn: Mutex::new(None),
             next_udp_sid: AtomicU32::new(1),
             net_epoch: AtomicU32::new(0),
-            realm: cfg.realm.is_some(),
+            realm: cfg.realm.as_ref().map(|r| {
+                Arc::new(crate::hy2_realm::Realm {
+                    server_url: r.server_url.trim_end_matches('/').to_string(),
+                    token: r.token.clone(),
+                    realm_id: r.realm_id.clone(),
+                    stun_servers: r.stun_servers.0.clone(),
+                    ip_version: r.ip_version,
+                    port_mapping: r.port_mapping.as_ref().is_some_and(|m| m.enabled),
+                })
+            }),
         })
     }
 
     async fn get_or_connect(&self) -> Result<Arc<Hy2Session>> {
-        if self.realm {
-            bail!(
-                "hysteria2 '{}': realm is not supported by this build",
-                self.tag
-            );
-        }
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.conn.lock().await;
@@ -331,7 +334,16 @@ impl Hysteria2Outbound {
             }
         }
         // Resolve outside `self.conn` mutex so DNS domain_resolver detours can never self-deadlock.
-        let addrs = resolve_target_with_opts(&self.server, &self.dial_opts).await?;
+        let (addrs, mut punched) = match &self.realm {
+            Some(r) => {
+                let (sock, peer) = r.establish(&self.dial_opts).await?;
+                (vec![peer], Some(sock))
+            }
+            None => (
+                resolve_target_with_opts(&self.server, &self.dial_opts).await?,
+                None,
+            ),
+        };
         let quic_crypto = resolve_dynamic_quic_crypto(
             &self.quic_crypto,
             self.dynamic_ech.as_ref(),
@@ -347,7 +359,7 @@ impl Hysteria2Outbound {
             *guard = None;
         }
         let sess = Arc::new(
-            self.connect_fresh_addrs(&addrs, quic_crypto, dial_epoch)
+            self.connect_fresh_addrs(&addrs, quic_crypto, dial_epoch, punched.take())
                 .await?,
         );
         let now_epoch = self.net_epoch.load(Ordering::Acquire);
@@ -364,6 +376,7 @@ impl Hysteria2Outbound {
         addrs: &[SocketAddr],
         quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
         epoch: u32,
+        mut punched: Option<std::net::UdpSocket>,
     ) -> Result<Hy2Session> {
         let mut client_cfg = ClientConfig::new(quic_crypto);
         if self.quic.parrot {
@@ -393,7 +406,10 @@ impl Hysteria2Outbound {
                     Some(_) => SocketAddr::new(server_sa.ip(), pick_port(&self.ports)),
                     None => server_sa,
                 };
-                let std_udp = open_quic_socket(server_sa, &self.dial_opts)?;
+                let std_udp = match punched.take() {
+                    Some(sock) => sock,
+                    None => open_quic_socket(server_sa, &self.dial_opts)?,
+                };
                 let mut ep_cfg = new_pure_endpoint_config()?;
                 if self.quic.parrot {
                     ep_cfg.cid_generator(|| {
@@ -1460,13 +1476,50 @@ mod tests {
         );
         r["ip_version"] = 4.into();
         assert!(with(serde_json::json!({"realm": r})).is_ok());
+    }
 
-        let ob = with(serde_json::json!({})).unwrap();
-        let e = ob.get_or_connect().await.err().unwrap();
+    #[tokio::test]
+    async fn a_realm_dial_runs_quic_to_the_punched_peer() {
+        use crate::hy2_realm::{self, tests as rt};
+        let (stun, _stun) = rt::stun_server().await;
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let meta = rt::ref_meta();
+        let (url, _control) = rt::control_server(vec![rt::http_reply(
+            "200 OK",
+            &format!(
+                r#"{{"addresses":["{peer_addr}"],"nonce":"{}","obfs":"{}"}}"#,
+                hex::encode(meta.nonce),
+                hex::encode(meta.obfs)
+            ),
+        )])
+        .await;
+        let v = serde_json::json!({"type": "hysteria2", "tag": "h", "tls": {"enabled": true}, "realm": {"server_url": url, "realm_id": "id", "stun_servers": [stun.to_string()], "ip_version": 4}});
+        let ob = Arc::new(build(v).unwrap());
+        let dial = tokio::spawn({
+            let ob = Arc::clone(&ob);
+            async move { ob.get_or_connect().await.map(|_| ()) }
+        });
+        let mut b = [0u8; 2048];
+        let (n, from) = peer.recv_from(&mut b).await.unwrap();
         assert_eq!(
-            e.to_string(),
-            "hysteria2 'h': realm is not supported by this build"
+            hy2_realm::decode_punch(&b[..n], &meta).unwrap(),
+            hy2_realm::HELLO
         );
+        peer.send_to(&hy2_realm::encode_punch(hy2_realm::HELLO, &meta), from)
+            .await
+            .unwrap();
+        let initial = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (n, f) = peer.recv_from(&mut b).await.unwrap();
+                if f == from && n >= 1200 && b[0] & 0xc0 == 0xc0 {
+                    return n;
+                }
+            }
+        })
+        .await;
+        dial.abort();
+        assert!(initial.is_ok());
     }
 
     #[test]
