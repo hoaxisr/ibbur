@@ -13,7 +13,7 @@ use portable_atomic::AtomicU64;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc::{self, OwnedPermit};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{Notify, oneshot};
 
 use ibbur_crypto::random_bytes;
 use ibbur_proto::config::{OutboundConfig, TlsConfig};
@@ -175,11 +175,110 @@ pub struct AnytlsOutbound {
     password_sha256: [u8; 32],
     security: StreamSecurity,
     padding_scheme: Arc<RwLock<PaddingScheme>>,
-    idle_timeout_secs: u64,
-    min_idle_session: usize,
     dial_opts: DialOptions,
-    sessions: Mutex<Vec<Arc<AnyTlsSession>>>,
-    net_epoch: AtomicU32,
+    pool: Arc<Pool>,
+}
+
+struct Pool {
+    state: std::sync::Mutex<PoolState>,
+    check: Duration,
+    timeout: Duration,
+    min_idle: usize,
+}
+
+#[derive(Default)]
+struct PoolState {
+    all: Vec<Arc<AnyTlsSession>>,
+    idle: std::collections::VecDeque<(Arc<AnyTlsSession>, tokio::time::Instant)>,
+    timer: bool,
+    epoch: u32,
+}
+
+impl Pool {
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn take_idle(&self) -> Option<Arc<AnyTlsSession>> {
+        let mut st = self.lock();
+        let epoch = st.epoch;
+        while let Some((s, _)) = st.idle.pop_front() {
+            if s.is_pool_eligible() && s.epoch == epoch {
+                return Some(s);
+            }
+        }
+        None
+    }
+
+    fn release(self: &Arc<Self>, s: &Arc<AnyTlsSession>) {
+        let mut st = self.lock();
+        if !s.is_pool_eligible()
+            || s.epoch != st.epoch
+            || st.idle.iter().any(|(i, _)| Arc::ptr_eq(i, s))
+        {
+            return;
+        }
+        st.idle
+            .push_front((Arc::clone(s), tokio::time::Instant::now()));
+        if !st.timer
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            st.timer = true;
+            rt.spawn(idle_timer(Arc::downgrade(self)));
+        }
+    }
+
+    fn expire(&self) -> (Vec<Arc<AnyTlsSession>>, bool) {
+        let mut st = self.lock();
+        let mut expired = Vec::new();
+        if let Some(deadline) = tokio::time::Instant::now().checked_sub(self.timeout) {
+            let mut i = st.idle.len();
+            while i > 0 && st.idle.len() > self.min_idle {
+                i -= 1;
+                if st.idle[i].1 >= deadline {
+                    break;
+                }
+                if st.idle[i].0.active_streams() > 0 {
+                    continue;
+                }
+                if let Some((s, _)) = st.idle.remove(i) {
+                    expired.push(s);
+                }
+            }
+        }
+        st.all
+            .retain(|a| a.is_alive() && !expired.iter().any(|e| Arc::ptr_eq(a, e)));
+        st.timer = !st.idle.is_empty();
+        (expired, st.timer)
+    }
+}
+
+async fn idle_timer(pool: std::sync::Weak<Pool>) {
+    loop {
+        let Some(check) = pool.upgrade().map(|p| p.check) else {
+            return;
+        };
+        tokio::time::sleep(check).await;
+        let Some(p) = pool.upgrade() else {
+            return;
+        };
+        let (expired, again) = p.expire();
+        for s in expired {
+            s.close();
+        }
+        if !again {
+            return;
+        }
+    }
+}
+
+fn idle_setting(raw: Option<&str>, field: &str) -> Result<Duration> {
+    let d = parse_duration_opt(raw, Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS), field)?;
+    Ok(if d <= Duration::from_secs(5) {
+        Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)
+    } else {
+        d
+    })
 }
 
 impl AnytlsOutbound {
@@ -222,14 +321,15 @@ impl AnytlsOutbound {
         };
         let padding_scheme = Arc::new(RwLock::new(PaddingScheme::parse(&raw_scheme)));
 
-        let idle_timeout_secs = parse_duration_opt(
-            cfg.idle_session_timeout.as_deref(),
-            Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS),
-            "idle_session_timeout",
-        )?
-        .as_secs()
-        .max(5);
-        let min_idle_session = cfg.min_idle_session.unwrap_or(0).min(8);
+        let pool = Arc::new(Pool {
+            state: Default::default(),
+            check: idle_setting(
+                cfg.idle_session_check_interval.as_deref(),
+                "idle_session_check_interval",
+            )?,
+            timeout: idle_setting(cfg.idle_session_timeout.as_deref(), "idle_session_timeout")?,
+            min_idle: cfg.min_idle_session.unwrap_or(0),
+        });
 
         Ok(Self {
             tag: cfg.tag.clone(),
@@ -237,52 +337,13 @@ impl AnytlsOutbound {
             password_sha256,
             security,
             padding_scheme,
-            idle_timeout_secs,
-            min_idle_session,
             dial_opts,
-            sessions: Mutex::new(Vec::new()),
-            net_epoch: AtomicU32::new(0),
+            pool,
         })
     }
 
-    async fn get_or_open_session(&self) -> Result<Arc<AnyTlsSession>> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        {
-            let now = unix_now_secs();
-            let mut pool = self.sessions.lock().await;
-
-            let max_idle_keep = self.min_idle_session.max(1);
-            let mut idle_kept = 0usize;
-            pool.retain(|s| {
-                if !s.is_pool_eligible() || s.epoch != dial_epoch {
-                    return false;
-                }
-                if s.active_streams() == 0 {
-                    // Always evict expired idle sessions (stale NAT/server state),
-                    // and cap surplus unexpired idle sessions to `min_idle_session.max(1)`.
-                    if now.saturating_sub(s.last_active_secs()) > self.idle_timeout_secs
-                        || idle_kept >= max_idle_keep
-                    {
-                        return false;
-                    }
-                    idle_kept += 1;
-                }
-                true
-            });
-
-            // Prefer an existing alive session with spare capacity (up to 64 concurrent streams/session)
-            if let Some(sess) = pool
-                .iter()
-                .filter(|s| s.active_streams() < 64)
-                .min_by_key(|s| s.active_streams())
-                .cloned()
-            {
-                return Ok(sess);
-            }
-        }
-
-        // Dial outside the pool lock so a cyclic `domain_resolver` detour or slow TLS handshake
-        // cannot self-deadlock or block sibling callers waiting for an active session.
+    async fn open_session(&self) -> Result<Arc<AnyTlsSession>> {
+        let dial_epoch = self.pool.lock().epoch;
         let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
             .await
             .with_context(|| format!("anytls '{}' dial server {}", self.tag, self.server))?;
@@ -296,45 +357,46 @@ impl AnytlsOutbound {
                 &label,
             )
             .await?;
-
         let sess = AnyTlsSession::from_stream_with_epoch(
             tls_stream,
             self.password_sha256,
             Arc::clone(&self.padding_scheme),
             dial_epoch,
+            Arc::downgrade(&self.pool),
         );
-        let mut pool = self.sessions.lock().await;
-        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-        pool.retain(|s| s.is_pool_eligible() && s.epoch == cur_epoch);
-        if cur_epoch == dial_epoch {
-            pool.push(Arc::clone(&sess));
+        let mut st = self.pool.lock();
+        st.all.retain(|s| s.is_alive());
+        if st.epoch == dial_epoch {
+            st.all.push(Arc::clone(&sess));
         }
         Ok(sess)
+    }
+
+    #[cfg(test)]
+    async fn idle_count(&self) -> usize {
+        self.pool
+            .lock()
+            .idle
+            .iter()
+            .filter(|(s, _)| s.is_alive())
+            .count()
     }
 
     async fn open_logical_stream(&self, target: &TargetAddr) -> Result<AnyTlsStream> {
         let mut dst_wire = Vec::with_capacity(64);
         target.encode_socks5(&mut dst_wire)?;
 
-        let mut last_err = None;
-        for attempt in 0..2 {
-            let sess = self.get_or_open_session().await?;
-            match sess
-                .open_stream(&dst_wire, self.dial_opts.connect_timeout)
-                .await
-            {
+        let timeout = self.dial_opts.connect_timeout;
+        if let Some(idle) = self.pool.take_idle() {
+            match idle.open_stream(&dst_wire, timeout).await {
                 Ok(stream) => return Ok(stream),
-                Err(e) => {
-                    // Evict from pool for future dials without killing healthy sibling streams.
-                    sess.evict_from_pool();
-                    last_err = Some(e);
-                    if attempt == 0 {
-                        continue;
-                    }
-                }
+                Err(_) => idle.close(),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("anytls '{}' open stream failed", self.tag)))
+        let sess = self.open_session().await?;
+        sess.open_stream(&dst_wire, timeout)
+            .await
+            .inspect_err(|_| sess.close())
     }
 }
 
@@ -360,11 +422,14 @@ impl Outbound for AnytlsOutbound {
     }
 
     fn on_network_change(&self) {
-        self.net_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut pool) = self.sessions.try_lock() {
-            for sess in pool.drain(..) {
-                sess.close();
-            }
+        let closing = {
+            let mut st = self.pool.lock();
+            st.epoch = st.epoch.wrapping_add(1);
+            st.idle.clear();
+            std::mem::take(&mut st.all)
+        };
+        for sess in closing {
+            sess.close();
         }
     }
 
@@ -464,12 +529,12 @@ impl Drop for AnyTlsRegGuard {
 
 struct AnyTlsSession {
     epoch: u32,
+    pool: std::sync::Weak<Pool>,
     writer_tx: mpsc::Sender<AnyTlsOutMsg>,
     streams: StreamTable,
     next_sid: AtomicU32,
     alive: Arc<AtomicBool>,
     evicted: AtomicBool,
-    last_active: Arc<AtomicU64>,
     stop_writer: Arc<Notify>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
@@ -502,7 +567,13 @@ impl AnyTlsSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        Self::from_stream_with_epoch(stream, password_sha256, padding_scheme, 0)
+        Self::from_stream_with_epoch(
+            stream,
+            password_sha256,
+            padding_scheme,
+            0,
+            std::sync::Weak::new(),
+        )
     }
 
     fn from_stream_with_epoch<S>(
@@ -510,6 +581,7 @@ impl AnyTlsSession {
         password_sha256: [u8; 32],
         padding_scheme: Arc<RwLock<PaddingScheme>>,
         epoch: u32,
+        pool: std::sync::Weak<Pool>,
     ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -543,12 +615,12 @@ impl AnyTlsSession {
 
         Arc::new(Self {
             epoch,
+            pool,
             writer_tx,
             streams,
             next_sid: AtomicU32::new(1),
             alive,
             evicted: AtomicBool::new(false),
-            last_active,
             stop_writer,
             reader_task,
             writer_task,
@@ -571,10 +643,6 @@ impl AnyTlsSession {
 
     fn active_streams(&self) -> usize {
         self.streams.read().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    fn last_active_secs(&self) -> u64 {
-        self.last_active.load(Ordering::Relaxed)
     }
 
     async fn open_stream(
@@ -1016,6 +1084,9 @@ impl Drop for AnyTlsStream {
                 sid: self.sid,
                 data: Vec::new(),
             });
+        }
+        if let Some(pool) = self.session.pool.upgrade() {
+            pool.release(&self.session);
         }
     }
 }
@@ -1492,6 +1563,100 @@ mod tests {
         assert_eq!(sess4.active_streams(), 0);
     }
 
+    async fn plain_outbound(extra: serde_json::Value) -> (AnytlsOutbound, Arc<AtomicU32>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicU32::new(0));
+        let n = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                n.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut sink = Vec::new();
+                    let _ = c.read_to_end(&mut sink).await;
+                });
+            }
+        });
+        let mut cfg = serde_json::json!({
+            "type": "anytls", "tag": "a", "server": "127.0.0.1", "server_port": port,
+            "password": "p", "tls": {"enabled": false}
+        });
+        cfg.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let cfg: OutboundConfig = serde_json::from_value(cfg).unwrap();
+        (
+            AnytlsOutbound::from_config(&cfg, DialOptions::default()).unwrap(),
+            accepted,
+        )
+    }
+
+    fn target() -> TargetAddr {
+        TargetAddr::from_host_port("1.1.1.1", 80)
+    }
+
+    #[tokio::test]
+    async fn a_busy_session_is_never_shared_and_the_last_released_is_reused() {
+        let (ob, accepted) = plain_outbound(serde_json::json!({})).await;
+        let a = ob.open_logical_stream(&target()).await.unwrap();
+        let b = ob.open_logical_stream(&target()).await.unwrap();
+        assert!(!Arc::ptr_eq(&a.session, &b.session));
+        let sb = Arc::clone(&b.session);
+        drop(a);
+        drop(b);
+        let c = ob.open_logical_stream(&target()).await.unwrap();
+        assert!(Arc::ptr_eq(&c.session, &sb));
+        let d = ob.open_logical_stream(&target()).await.unwrap();
+        assert!(!Arc::ptr_eq(&d.session, &sb));
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_expire_on_the_check_timer_keeping_min_idle() {
+        let (ob, _) = plain_outbound(serde_json::json!({
+            "idle_session_timeout": "10s", "idle_session_check_interval": "7s",
+            "min_idle_session": 1
+        }))
+        .await;
+        let a = ob.open_logical_stream(&target()).await.unwrap();
+        let b = ob.open_logical_stream(&target()).await.unwrap();
+        let (sa, sb) = (Arc::clone(&a.session), Arc::clone(&b.session));
+        tokio::time::pause();
+        drop(a);
+        drop(b);
+        assert_eq!(ob.idle_count().await, 2);
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(ob.idle_count().await, 2);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(ob.idle_count().await, 1);
+        assert!(!sa.is_alive());
+        assert!(sb.is_alive());
+    }
+
+    #[tokio::test]
+    async fn idle_settings_of_five_seconds_or_less_fall_back_to_thirty() {
+        let (ob, _) = plain_outbound(serde_json::json!({
+            "idle_session_timeout": "5s", "idle_session_check_interval": "5s",
+            "min_idle_session": 9
+        }))
+        .await;
+        assert_eq!(ob.pool.min_idle, 9);
+        for (timeout, check, keep_at, gone_at) in [("5s", "8s", 25, 33), ("40s", "5s", 50, 61)] {
+            let (ob, _) = plain_outbound(serde_json::json!({
+                "idle_session_timeout": timeout, "idle_session_check_interval": check
+            }))
+            .await;
+            let a = ob.open_logical_stream(&target()).await.unwrap();
+            tokio::time::pause();
+            drop(a);
+            tokio::time::sleep(Duration::from_secs(keep_at)).await;
+            assert_eq!(ob.idle_count().await, 1, "{timeout} {check}");
+            tokio::time::sleep(Duration::from_secs(gone_at - keep_at)).await;
+            assert_eq!(ob.idle_count().await, 0, "{timeout} {check}");
+            tokio::time::resume();
+        }
+    }
+
     #[tokio::test]
     async fn a_network_change_closes_pooled_sessions_and_their_streams() {
         let (mut srv, cli) = tokio::io::duplex(65_536);
@@ -1513,7 +1678,7 @@ mod tests {
         let ob = AnytlsOutbound::from_config(&cfg, DialOptions::default()).unwrap();
         let sess =
             AnyTlsSession::from_stream(cli, ob.password_sha256, Arc::clone(&ob.padding_scheme));
-        ob.sessions.lock().await.push(Arc::clone(&sess));
+        ob.pool.lock().all.push(Arc::clone(&sess));
         let mut dst = Vec::new();
         TargetAddr::from_host_port("1.1.1.1", 80)
             .encode_socks5(&mut dst)
