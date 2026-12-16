@@ -1,6 +1,7 @@
 pub mod autolist;
 pub mod dns;
 pub mod fakeip;
+mod quic_detour;
 pub mod router;
 pub mod ruleset;
 

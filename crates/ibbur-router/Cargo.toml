@@ -23,3 +23,8 @@ quinn.workspace = true
 log.workspace = true
 ibbur-proto.workspace = true
 ibbur-crypto.workspace = true
+
+[dev-dependencies]
+quinn-proto = { workspace = true, features = ["rustls-ring"] }
+rustls = { workspace = true, features = ["ring"] }
+p256.workspace = true

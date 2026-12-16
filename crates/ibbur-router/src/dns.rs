@@ -19,7 +19,9 @@ use tokio_rustls::TlsConnector;
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config};
 use ibbur_proto::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr};
-use ibbur_proto::{BoxFuture, DomainResolver, OutboundLookup, ProxyStream, TargetAddr};
+use ibbur_proto::{
+    BoxFuture, DomainResolver, OutboundLookup, OutboundRef, ProxyStream, TargetAddr,
+};
 
 use crate::autolist::unwrap_v4_mapped;
 use crate::fakeip::FakeIpPool;
@@ -384,6 +386,7 @@ enum DnsUpstream {
         server_name: String,
         quic_cfg: Arc<dyn quinn::crypto::ClientConfig>,
         pool: QuicDnsPool,
+        detour: Option<String>,
     },
     Doh3 {
         target: TargetAddr,
@@ -392,6 +395,7 @@ enum DnsUpstream {
         path: String,
         quic_cfg: Arc<dyn quinn::crypto::ClientConfig>,
         pool: QuicDnsPool,
+        detour: Option<String>,
     },
     Local,
     FakeIp,
@@ -1691,8 +1695,10 @@ impl DnsServer {
                 server_name,
                 quic_cfg,
                 pool,
+                detour,
             } => {
                 forward_doq_dns(
+                    detour_outbound(detour.as_deref(), ob_lookup.as_deref())?,
                     target,
                     server_name,
                     quic_cfg,
@@ -1711,8 +1717,10 @@ impl DnsServer {
                 path,
                 quic_cfg,
                 pool,
+                detour,
             } => {
                 forward_doh3_dns(
+                    detour_outbound(detour.as_deref(), ob_lookup.as_deref())?,
                     target,
                     host_header,
                     server_name,
@@ -2295,9 +2303,6 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 });
             }
             "quic" | "doq" => {
-                if detour.is_some() {
-                    bail!("DoQ dns server '{}' does not support detour", cfg.tag);
-                }
                 let raw = cfg
                     .server
                     .as_deref()
@@ -2315,12 +2320,10 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                     server_name: sni,
                     quic_cfg,
                     pool: Arc::new(tokio::sync::Mutex::new(None)),
+                    detour,
                 });
             }
             "h3" | "doh3" => {
-                if detour.is_some() {
-                    bail!("DoH3 dns server '{}' does not support detour", cfg.tag);
-                }
                 let raw = cfg
                     .server
                     .as_deref()
@@ -2355,6 +2358,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                     path,
                     quic_cfg,
                     pool: Arc::new(tokio::sync::Mutex::new(None)),
+                    detour,
                 });
             }
             other => {
@@ -2385,9 +2389,6 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
         return Ok(DnsUpstream::Rcode(parse_rcode_str(&raw[8..])));
     }
     if let Some(rest) = raw.strip_prefix("h3://") {
-        if detour.is_some() {
-            bail!("DoH3 dns server '{}' does not support detour", cfg.tag);
-        }
         let (authority, url_path) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, "/dns-query"),
@@ -2405,12 +2406,10 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
             path,
             quic_cfg,
             pool: Arc::new(tokio::sync::Mutex::new(None)),
+            detour,
         });
     }
     if let Some(rest) = raw.strip_prefix("quic://") {
-        if detour.is_some() {
-            bail!("DoQ dns server '{}' does not support detour", cfg.tag);
-        }
         let authority = rest.split('/').next().unwrap_or(rest);
         let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(853))?;
         let sni = tls_sni.unwrap_or_else(|| h.clone());
@@ -2420,6 +2419,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
             server_name: sni,
             quic_cfg,
             pool: Arc::new(tokio::sync::Mutex::new(None)),
+            detour,
         });
     }
     if let Some(rest) = raw.strip_prefix("https://") {
@@ -2687,6 +2687,22 @@ fn is_valid_dns_reply(query: &[u8], resp: &[u8]) -> bool {
     resp.len() >= 12 && resp[..2] == query[..2] && (resp[2] & 0x80) != 0
 }
 
+fn detour_outbound(
+    detour: Option<&str>,
+    outbounds: Option<&dyn OutboundLookup>,
+) -> Result<Option<OutboundRef>> {
+    let Some(tag) = detour else {
+        return Ok(None);
+    };
+    let lookup = outbounds.ok_or_else(|| {
+        anyhow::anyhow!("DNS detour '{tag}' configured without outbound registry")
+    })?;
+    lookup
+        .get_outbound(tag)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("DNS detour outbound '{tag}' not found"))
+}
+
 async fn dial_dns_tcp(
     target: &TargetAddr,
     detour: Option<&str>,
@@ -2947,6 +2963,7 @@ fn try_decode_http_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 
 #[allow(clippy::too_many_arguments)]
 async fn get_or_connect_quic_dns(
+    detour: Option<&OutboundRef>,
     target: &TargetAddr,
     server_name: &str,
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
@@ -2967,7 +2984,10 @@ async fn get_or_connect_quic_dns(
         }
     }
 
-    let addrs = resolve_dns_target(target, default_mark, listen_addr).await?;
+    let addrs = match detour {
+        Some(_) => vec![crate::quic_detour::detour_peer(target)],
+        None => resolve_dns_target(target, default_mark, listen_addr).await?,
+    };
     let sni_clean = server_name.trim_start_matches('[').trim_end_matches(']');
     let mut transport = ibbur_crypto::quic_crypto::quic_go_transport();
     if let Ok(idle) = Duration::from_secs(30).try_into() {
@@ -2979,53 +2999,62 @@ async fn get_or_connect_quic_dns(
 
     let mut last_err = None;
     for sa in addrs {
-        let domain = if sa.is_ipv6() {
-            Domain::IPV6
+        let endpoint = if let Some(ob) = detour {
+            match crate::quic_detour::detour_endpoint(ob, target, sa).await {
+                Ok(ep) => ep,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            }
         } else {
-            Domain::IPV4
-        };
-        let s2 = match Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)) {
-            Ok(s) => s,
-            Err(e) => {
+            let domain = if sa.is_ipv6() {
+                Domain::IPV6
+            } else {
+                Domain::IPV4
+            };
+            let s2 = match Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(e.into());
+                    continue;
+                }
+            };
+            if let Err(e) = s2.set_nonblocking(true) {
                 last_err = Some(e.into());
                 continue;
             }
-        };
-        if let Err(e) = s2.set_nonblocking(true) {
-            last_err = Some(e.into());
-            continue;
-        }
-        if !is_loopback_ip(sa.ip())
-            && let Err(e) = apply_mark(&s2, default_mark)
-        {
-            last_err = Some(e.into());
-            continue;
-        }
-        let bind_addr: SocketAddr = if sa.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-        } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-        };
-        if let Err(e) = s2.bind(&bind_addr.into()) {
-            last_err = Some(e.into());
-            continue;
-        }
-        let std_udp: std::net::UdpSocket = s2.into();
-        let ep_cfg = match ibbur_crypto::quic_crypto::new_pure_endpoint_config() {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = Some(e);
+            if !is_loopback_ip(sa.ip())
+                && let Err(e) = apply_mark(&s2, default_mark)
+            {
+                last_err = Some(e.into());
                 continue;
             }
-        };
-        let endpoint =
+            let bind_addr: SocketAddr = if sa.is_ipv6() {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            if let Err(e) = s2.bind(&bind_addr.into()) {
+                last_err = Some(e.into());
+                continue;
+            }
+            let std_udp: std::net::UdpSocket = s2.into();
+            let ep_cfg = match ibbur_crypto::quic_crypto::new_pure_endpoint_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
             match quinn::Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime)) {
                 Ok(ep) => ep,
                 Err(e) => {
                     last_err = Some(e.into());
                     continue;
                 }
-            };
+            }
+        };
         let connecting = match endpoint.connect_with(client_cfg.clone(), sa, sni_clean) {
             Ok(c) => c,
             Err(e) => {
@@ -3114,6 +3143,7 @@ enum QuicDnsErr {
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_doq_dns(
+    detour: Option<OutboundRef>,
     target: &TargetAddr,
     server_name: &str,
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
@@ -3135,6 +3165,7 @@ async fn forward_doq_dns(
     let mut last_err = None;
     for attempt in 0..2 {
         let qconn = get_or_connect_quic_dns(
+            detour.as_ref(),
             target,
             server_name,
             quic_cfg,
@@ -3217,6 +3248,7 @@ async fn forward_doq_dns(
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_doh3_dns(
+    detour: Option<OutboundRef>,
     target: &TargetAddr,
     host_header: &str,
     server_name: &str,
@@ -3240,6 +3272,7 @@ async fn forward_doh3_dns(
     let mut last_err = None;
     for attempt in 0..2 {
         let qconn = get_or_connect_quic_dns(
+            detour.as_ref(),
             target,
             server_name,
             quic_cfg,
@@ -6398,6 +6431,165 @@ mod tests {
             .await;
         assert_eq!(inner, Duration::from_secs(25));
         assert_eq!(upstream_timeout(), Duration::from_secs(10));
+    }
+
+    fn doq_server(alpn: &[u8]) -> quinn::Endpoint {
+        use p256::pkcs8::EncodePrivateKey;
+        let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+        let cert = ibbur_crypto::tls::generate_self_signed_p256_cert(&key).unwrap();
+        let pkcs8 = key.to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let mut tls =
+            rustls::ServerConfig::builder_with_provider(ibbur_crypto::tls::crypto_provider())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert],
+                    rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8.into()),
+                )
+                .unwrap();
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        let qcfg = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        quinn::Endpoint::new(
+            ibbur_crypto::quic_crypto::new_pure_endpoint_config().unwrap(),
+            Some(quinn::ServerConfig::with_crypto(Arc::new(qcfg))),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap()
+    }
+
+    struct RelayPkt(UdpSocket);
+
+    impl PacketStream for RelayPkt {
+        fn send_to<'a>(
+            &'a self,
+            data: &'a [u8],
+            _target: &'a TargetAddr,
+        ) -> BoxFuture<'a, std::io::Result<usize>> {
+            Box::pin(self.0.send(data))
+        }
+        fn recv_from<'a>(
+            &'a self,
+            buf: &'a mut [u8],
+        ) -> BoxFuture<'a, std::io::Result<(usize, TargetAddr)>> {
+            Box::pin(async move {
+                let (n, from) = self.0.recv_from(buf).await?;
+                Ok((n, TargetAddr::Ip(from)))
+            })
+        }
+    }
+
+    struct UdpRelayOb {
+        to: SocketAddr,
+        seen: Mutex<Vec<TargetAddr>>,
+    }
+
+    impl Outbound for UdpRelayOb {
+        fn tag(&self) -> &str {
+            "det"
+        }
+        fn kind(&self) -> &'static str {
+            "Mock"
+        }
+        fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async { bail!("tcp not expected") })
+        }
+        fn dial_udp<'a>(
+            &'a self,
+            target: &'a TargetAddr,
+        ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
+            self.seen.lock().unwrap().push(target.clone());
+            Box::pin(async move {
+                let s = UdpSocket::bind("127.0.0.1:0").await?;
+                s.connect(self.to).await?;
+                Ok(Box::new(RelayPkt(s)) as Box<dyn PacketStream>)
+            })
+        }
+    }
+
+    struct DetLookup(OutboundRef);
+
+    impl OutboundLookup for DetLookup {
+        fn get_outbound(&self, tag: &str) -> Option<OutboundRef> {
+            (tag == "det").then(|| Arc::clone(&self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn doq_with_a_detour_runs_quic_through_the_detour_outbound() {
+        let server = doq_server(b"doq");
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Some(inc) = server.accept().await {
+                let Ok(conn) = inc.await else { continue };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let mut lb = [0u8; 2];
+                    recv.read_exact(&mut lb).await.unwrap();
+                    let mut q = vec![0u8; u16::from_be_bytes(lb) as usize];
+                    recv.read_exact(&mut q).await.unwrap();
+                    let (_, _, qend) = parse_dns_question(&q).unwrap();
+                    let rep = build_fakeip_response(&q, qend, QTYPE_A, &[9, 9, 9, 9]);
+                    send.write_all(&(rep.len() as u16).to_be_bytes())
+                        .await
+                        .unwrap();
+                    send.write_all(&rep).await.unwrap();
+                    send.finish().unwrap();
+                }
+            }
+        });
+        let ob = Arc::new(UdpRelayOb {
+            to: SocketAddr::from(([127, 0, 0, 1], port)),
+            seen: Mutex::new(Vec::new()),
+        });
+        let lookup: Arc<dyn OutboundLookup> = Arc::new(DetLookup(ob.clone()));
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "quic", "tag": "q", "server": "192.0.2.7", "server_port": port,
+                "detour": "det", "tls": {"enabled": true, "insecure": true}}],
+            "final": "q"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config_with_deps(
+            &cfg,
+            None,
+            None,
+            Arc::new(RuleSets::default()),
+            Some(Arc::downgrade(&lookup)),
+        )
+        .unwrap();
+        let got = answer_of(&srv, "x.test").await;
+        assert_eq!(got.map(|(_, a)| a), Some(vec![9, 9, 9, 9]));
+        assert!(
+            ob.seen
+                .lock()
+                .unwrap()
+                .contains(&TargetAddr::Ip(SocketAddr::from(([192, 0, 2, 7], port))))
+        );
+    }
+
+    #[test]
+    fn doq_and_doh3_with_a_detour_are_accepted() {
+        let lookup: Arc<dyn OutboundLookup> = Arc::new(DetLookup(Arc::new(UdpRelayOb {
+            to: "127.0.0.1:1".parse().unwrap(),
+            seen: Mutex::new(Vec::new()),
+        })));
+        for server in [
+            serde_json::json!({"type": "h3", "tag": "h", "server": "192.0.2.7", "detour": "det"}),
+            serde_json::json!({"tag": "h", "address": "h3://192.0.2.7/dns-query", "detour": "det"}),
+            serde_json::json!({"tag": "h", "address": "quic://192.0.2.7", "detour": "det"}),
+        ] {
+            let cfg: DnsConfig =
+                serde_json::from_value(serde_json::json!({"servers": [server], "final": "h"}))
+                    .unwrap();
+            DnsServer::from_config_with_deps(
+                &cfg,
+                None,
+                None,
+                Arc::new(RuleSets::default()),
+                Some(Arc::downgrade(&lookup)),
+            )
+            .unwrap();
+        }
     }
 
     #[tokio::test]
