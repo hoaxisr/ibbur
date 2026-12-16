@@ -73,10 +73,47 @@ impl Drop for ConnGuard {
 pub(crate) enum TcpPlan {
     Reject,
     Dns(Arc<DnsServer>),
-    Dial(TcpDial),
+    Dial(Box<TcpDial>),
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnLog {
+    id: u32,
+    start: std::time::Instant,
+}
+
+impl ConnLog {
+    pub(crate) fn open(kind: &str, tag: &str, peer: SocketAddr, target: &TargetAddr) -> Self {
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let me = Self {
+            id: std::hash::BuildHasher::hash_one(KEY.get_or_init(Default::default), n) as u32,
+            start: std::time::Instant::now(),
+        };
+        let p = me.prefix();
+        log::info!("{p}inbound/{kind}[{tag}]: inbound connection from {peer}");
+        log::info!("{p}inbound/{kind}[{tag}]: inbound connection to {target}");
+        me
+    }
+
+    pub(crate) fn prefix(&self) -> String {
+        format!("[{} {}] ", self.id, format_elapsed(self.start.elapsed()))
+    }
+}
+
+pub(crate) fn format_elapsed(d: Duration) -> String {
+    if d < Duration::from_secs(1) {
+        format!("{}ms", d.as_millis())
+    } else if d < Duration::from_secs(60) {
+        format!("{}.{}s", d.as_secs(), d.as_millis() / 10 % 100)
+    } else {
+        format!("{}m{}s", d.as_secs() / 60, d.as_secs() % 60)
+    }
 }
 
 pub(crate) struct TcpDial {
+    pub log: ConnLog,
     pub ob: OutboundRef,
     pub target: TargetAddr,
     pub dial_target: TargetAddr,
@@ -179,8 +216,10 @@ pub(crate) fn route_udp(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_tcp(
     rt: &InboundRuntime,
+    log: &ConnLog,
     inbound_tag: &str,
     peer_addr: SocketAddr,
     target: TargetAddr,
@@ -251,7 +290,8 @@ pub(crate) fn plan_tcp(
                 TargetAddr::Ip(_) => ctx.sniffed_domain.take(),
                 TargetAddr::Domain(..) => None,
             };
-            Ok(Planned::Ready(TcpPlan::Dial(TcpDial {
+            Ok(Planned::Ready(TcpPlan::Dial(Box::new(TcpDial {
+                log: log.clone(),
                 ob: outbound(rt, &decision.outbound)?,
                 target,
                 dial_target,
@@ -259,7 +299,7 @@ pub(crate) fn plan_tcp(
                 outbound_tag: decision.outbound,
                 rule_name: decision.rule_name,
                 rule_payload: decision.rule_payload,
-            })))
+            }))))
         }
     }
 }
@@ -269,15 +309,29 @@ pub(crate) fn dial_upstream(
     d: &TcpDial,
 ) -> impl std::future::Future<Output = Result<ProxyStream>> + Send + 'static {
     let (ob, identity, target) = (Arc::clone(&d.ob), d.identity.clone(), d.dial_target.clone());
-    let using = format!(
-        "outbound/{}[{}]",
-        rt.outbounds.type_of(&d.outbound_tag).unwrap_or_default(),
-        d.outbound_tag
+    let label = |tag: &str| {
+        format!(
+            "outbound/{}[{tag}]",
+            rt.outbounds.type_of(tag).unwrap_or_default()
+        )
+    };
+    let using = label(&d.outbound_tag);
+    let leaf = label(
+        &rt.outbounds
+            .real_tag(&d.outbound_tag)
+            .unwrap_or_else(|| d.outbound_tag.clone()),
     );
+    let log = d.log.clone();
     async move {
+        log::info!("{}{leaf}: outbound connection to {target}", log.prefix());
         ibbur_proto::with_learning_identity(identity, ob.dial_tcp(&target))
             .await
-            .inspect_err(|e| log::error!("open connection to {target} using {using}: {e:#}"))
+            .inspect_err(|e| {
+                log::error!(
+                    "{}connection: open connection to {target} using {using}: {e:#}",
+                    log.prefix()
+                )
+            })
     }
 }
 
@@ -349,11 +403,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut pre_buf = initial_data.unwrap_or_default();
+    let log = ConnLog::open(inbound_type, inbound_tag, peer_addr, &target);
     let started = tokio::time::Instant::now();
     let mut expired = false;
     let plan = loop {
         match plan_tcp(
             &rt,
+            &log,
             inbound_tag,
             peer_addr,
             target.clone(),
@@ -384,7 +440,7 @@ where
                 inbound_type,
                 peer_addr,
                 client,
-                dial,
+                *dial,
                 pre_buf,
             )
             .await
@@ -847,6 +903,7 @@ pub(crate) mod tests {
         };
         let target = TargetAddr::Domain("probe.example".into(), 443);
         let d = TcpDial {
+            log: ConnLog::open("t", "in", "10.0.0.2:5000".parse().unwrap(), &target),
             ob: rt.outbounds.get("dial-log-probe").unwrap(),
             target: target.clone(),
             dial_target: target,
@@ -858,12 +915,95 @@ pub(crate) mod tests {
         assert!(dial_upstream(&rt, &d).await.is_err());
         let errs = logged(log::Level::Error, "dial-log-probe");
         assert_eq!(errs.len(), 1, "{errs:?}");
+        let (id, rest) = split_prefix(&errs[0]).unwrap();
         assert!(
-            errs[0].starts_with(
-                "open connection to probe.example:443 using outbound/socks[dial-log-probe]: "
+            rest.starts_with(
+                "connection: open connection to probe.example:443 using outbound/socks[dial-log-probe]: "
             ),
             "{errs:?}"
         );
+        let out = logged(log::Level::Info, "outbound/socks[dial-log-probe]");
+        assert_eq!(
+            out.iter()
+                .map(|m| split_prefix(m).unwrap())
+                .collect::<Vec<_>>(),
+            vec![(
+                id,
+                "outbound/socks[dial-log-probe]: outbound connection to probe.example:443"
+            )]
+        );
+    }
+
+    pub(crate) fn split_prefix(m: &str) -> Option<(u32, &str)> {
+        let rest = m.strip_prefix('[')?;
+        let (id, rest) = rest.split_once(' ')?;
+        let (took, rest) = rest.split_once("] ")?;
+        let took_ok = took
+            .strip_suffix("ms")
+            .is_some_and(|n| n.parse::<u64>().is_ok())
+            || took.ends_with('s');
+        took_ok.then_some((id.parse().ok()?, rest))
+    }
+
+    #[test]
+    fn elapsed_is_formatted_like_the_reference() {
+        for (ms, want) in [
+            (0, "0ms"),
+            (7, "7ms"),
+            (999, "999ms"),
+            (1_000, "1.0s"),
+            (1_050, "1.5s"),
+            (12_340, "12.34s"),
+            (59_999, "59.99s"),
+            (60_000, "1m0s"),
+            (3_725_000, "62m5s"),
+        ] {
+            assert_eq!(format_elapsed(Duration::from_millis(ms)), want, "{ms}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relayed_connection_logs_its_inbound_and_outbound_under_one_id() {
+        captured_logs();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = l.local_addr().unwrap();
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"log-leaf"},{"type":"selector","tag":"log-sel","outbounds":["log-leaf"]}],"route":{"final":"log-sel"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: StatsRegistry::new(),
+        });
+        let (_ours, theirs) = tokio::io::duplex(1024);
+        tokio::spawn(relay_tcp(
+            rt,
+            "log-in",
+            "mixed",
+            "10.0.0.9:5000".parse().unwrap(),
+            theirs,
+            TargetAddr::Ip(to),
+            None,
+        ));
+        let _accepted = l.accept().await.unwrap();
+        let lines: Vec<String> = logged(log::Level::Info, "")
+            .into_iter()
+            .filter(|m| {
+                m.contains("[log-in]") || m.contains("[log-leaf]") || m.contains("[log-sel]")
+            })
+            .collect();
+        let parsed: Vec<_> = lines.iter().map(|m| split_prefix(m).unwrap()).collect();
+        assert_eq!(
+            parsed.iter().map(|p| p.1).collect::<Vec<_>>(),
+            vec![
+                "inbound/mixed[log-in]: inbound connection from 10.0.0.9:5000".to_string(),
+                format!("inbound/mixed[log-in]: inbound connection to {to}"),
+                format!("outbound/direct[log-leaf]: outbound connection to {to}"),
+            ]
+        );
+        assert!(parsed.iter().all(|p| p.0 == parsed[0].0));
     }
 
     fn sniff_rt(rules: &str) -> Arc<InboundRuntime> {
@@ -917,8 +1057,15 @@ pub(crate) mod tests {
     fn a_sniffed_name_rides_along_with_an_ip_dial() {
         let rt = sniff_rt(r#"[{"action":"sniff"}]"#);
         let hello = crate::sniff::client_hello(Some("Video.Example.com"));
+        let log = ConnLog::open(
+            "t",
+            "in",
+            "10.0.0.2:5000".parse().unwrap(),
+            &TargetAddr::Domain("x".into(), 1),
+        );
         let plan = |target: TargetAddr| match plan_tcp(
             &rt,
+            &log,
             "in",
             "10.0.0.2:5000".parse().unwrap(),
             target,
@@ -942,9 +1089,16 @@ pub(crate) mod tests {
     fn the_ssh_banner_names_the_client_for_client_rules() {
         let rt =
             sniff_rt(r#"[{"action":"sniff"},{"client":["OpenSSH_9.6 Ubuntu"],"action":"reject"}]"#);
+        let log = ConnLog::open(
+            "t",
+            "in",
+            "10.0.0.2:5000".parse().unwrap(),
+            &TargetAddr::Domain("x".into(), 1),
+        );
         let plan = |data: &[u8]| {
             plan_tcp(
                 &rt,
+                &log,
                 "in",
                 "10.0.0.2:5000".parse().unwrap(),
                 TargetAddr::Ip("192.0.2.9:22".parse().unwrap()),

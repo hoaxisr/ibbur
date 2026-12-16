@@ -50,7 +50,7 @@ pub async fn serve_http_or_mixed_listener(
 
     let cfg = Arc::new(cfg);
     loop {
-        let (mut stream, peer) =
+        let (stream, peer) =
             crate::manager::accept_with_backoff(&cfg.tag, || listener.accept()).await;
         let peer = normalize_sockaddr(peer);
         let _ = stream.set_nodelay(true);
@@ -58,17 +58,7 @@ pub async fn serve_http_or_mixed_listener(
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
             let res = if mixed {
-                let mut first = [0u8; 1];
-                match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await {
-                    Ok(Ok(_)) if first[0] == 0x05 => {
-                        handle_socks5_stream(stream, peer, &cfg_c, rt_c, true).await
-                    }
-                    Ok(Ok(_)) => {
-                        handle_http_stream(stream, peer, &cfg_c, rt_c, Some(first[0])).await
-                    }
-                    Ok(Err(e)) => Err(e.into()),
-                    Err(_) => Err(anyhow::anyhow!("mixed inbound handshake timeout")),
-                }
+                handle_mixed_stream(stream, peer, &cfg_c, rt_c).await
             } else {
                 handle_http_stream(stream, peer, &cfg_c, rt_c, None).await
             };
@@ -76,6 +66,21 @@ pub async fn serve_http_or_mixed_listener(
                 log::debug!("http/mixed {} error: {e:#}", peer);
             }
         });
+    }
+}
+
+async fn handle_mixed_stream(
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    cfg: &InboundConfig,
+    rt: Arc<InboundRuntime>,
+) -> Result<()> {
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await {
+        Ok(Ok(_)) if first[0] == 0x05 => handle_socks5_stream(stream, peer, cfg, rt, true).await,
+        Ok(Ok(_)) => handle_http_stream(stream, peer, cfg, rt, Some(first[0])).await,
+        Ok(Err(e)) => Err(e.into()),
+        Err(_) => Err(anyhow::anyhow!("mixed inbound handshake timeout")),
     }
 }
 
@@ -202,7 +207,7 @@ async fn handle_http_stream(
         } else {
             Some(leftover)
         };
-        return relay_tcp(rt, &cfg.tag, "http", peer, stream, target, init).await;
+        return relay_tcp(rt, &cfg.tag, &cfg.inbound_type, peer, stream, target, init).await;
     }
 
     let (host_port, origin_path) = if let Some(rest) = target_str.strip_prefix("http://") {
@@ -254,7 +259,16 @@ async fn handle_http_stream(
         read_waker: None,
     };
 
-    relay_tcp(rt, &cfg.tag, "http", peer, guarded, target, Some(rebuilt)).await
+    relay_tcp(
+        rt,
+        &cfg.tag,
+        &cfg.inbound_type,
+        peer,
+        guarded,
+        target,
+        Some(rebuilt),
+    )
+    .await
 }
 
 /// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` inside `\r\n`-delimited lines,
@@ -695,6 +709,75 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn mixed_inbound_log_lines(
+        tag: &'static str,
+        request: impl Fn(SocketAddr) -> Vec<u8>,
+    ) -> Vec<String> {
+        crate::relay::tests::captured_logs();
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = target.local_addr().unwrap();
+        let cfg: InboundConfig = serde_json::from_str(&format!(
+            r#"{{"type":"mixed","tag":"{tag}","listen_port":1}}"#
+        ))
+        .unwrap();
+        let ac = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_mixed_stream(s, peer, &cfg, rt).await;
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&request(to)).await.unwrap();
+        let _accepted = tokio::time::timeout(std::time::Duration::from_secs(5), target.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        crate::relay::tests::logged(log::Level::Info, &format!("[{tag}]"))
+            .iter()
+            .filter_map(|m| crate::relay::tests::split_prefix(m).map(|(_, r)| r.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_mixed_inbound_names_itself_mixed_for_socks_and_http() {
+        let socks = mixed_inbound_log_lines("mx-socks", |to| {
+            let mut r = vec![5, 1, 0, 5, 1, 0];
+            TargetAddr::Ip(to).encode_socks5(&mut r).unwrap();
+            r
+        })
+        .await;
+        assert!(
+            socks[0].starts_with("inbound/mixed[mx-socks]: inbound connection from "),
+            "{socks:?}"
+        );
+        let http = mixed_inbound_log_lines("mx-http", |to| {
+            format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\n\r\n").into_bytes()
+        })
+        .await;
+        assert!(
+            http[0].starts_with("inbound/mixed[mx-http]: inbound connection from "),
+            "{http:?}"
+        );
+        let plain = mixed_inbound_log_lines("mx-plain", |to| {
+            format!("GET http://{to}/ HTTP/1.1\r\nHost: {to}\r\n\r\n").into_bytes()
+        })
+        .await;
+        assert!(
+            plain[0].starts_with("inbound/mixed[mx-plain]: inbound connection from "),
+            "{plain:?}"
+        );
+    }
 
     #[test]
     fn http_proxy_auth_enforced_strictly() {

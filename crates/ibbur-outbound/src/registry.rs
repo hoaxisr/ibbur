@@ -435,7 +435,7 @@ impl OutboundRegistry {
         self.types.get(tag).map(String::as_str)
     }
 
-    fn real_tag(&self, tag: &str) -> Option<String> {
+    pub fn real_tag(&self, tag: &str) -> Option<String> {
         let mut cur = tag.to_string();
         for _ in 0..=self.order.len() {
             match self.get(&cur)?.selected() {

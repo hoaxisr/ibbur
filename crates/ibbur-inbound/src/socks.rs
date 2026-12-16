@@ -114,6 +114,7 @@ pub async fn handle_socks5_stream(
                 Resume::default(),
             );
             if matches!(step, RouteStep::Done(d) if d.action == RouteAction::Reject) {
+                crate::relay::ConnLog::open(&cfg.inbound_type, &cfg.tag, peer, &target);
                 let _ = stream
                     .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
@@ -122,7 +123,7 @@ pub async fn handle_socks5_stream(
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            relay_tcp(rt, &cfg.tag, "socks", peer, stream, target, None).await
+            relay_tcp(rt, &cfg.tag, &cfg.inbound_type, peer, stream, target, None).await
         }
         0x03 => handle_socks5_udp_associate(stream, peer, cfg, rt).await,
         other => {
@@ -476,6 +477,50 @@ mod tests {
             .unwrap()
             .unwrap()
             .1
+    }
+
+    #[tokio::test]
+    async fn a_rejected_connect_still_logs_its_inbound_lines() {
+        crate::relay::tests::captured_logs();
+        let cfg: InboundConfig =
+            serde_json::from_str(r#"{"type":"socks","tag":"rej-log","listen_port":1}"#).unwrap();
+        let ac = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"action":"reject"}]}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_socks5_stream(s, peer, &cfg, rt, false).await;
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(&[5, 1, 0, 5, 1, 0, 1, 192, 0, 2, 7, 0, 82])
+            .await
+            .unwrap();
+        let mut r = [0u8; 12];
+        c.read_exact(&mut r).await.unwrap();
+        assert_eq!(r[3], 2);
+        let lines: Vec<String> = crate::relay::tests::logged(log::Level::Info, "[rej-log]")
+            .iter()
+            .filter_map(|m| crate::relay::tests::split_prefix(m).map(|(_, r)| r.to_string()))
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                format!(
+                    "inbound/socks[rej-log]: inbound connection from {}",
+                    c.local_addr().unwrap()
+                ),
+                "inbound/socks[rej-log]: inbound connection to 192.0.2.7:82".to_string(),
+            ]
+        );
     }
 
     async fn connect_reply(rules: &str) -> u8 {

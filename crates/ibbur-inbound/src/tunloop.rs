@@ -13,8 +13,8 @@ use ibbur_proto::stats::ActiveConnection;
 use ibbur_proto::{BoxFuture, ProxyStream, TargetAddr};
 
 use crate::relay::{
-    ConnGuard, InboundRuntime, Planned, TcpPlan, dial_upstream, handle_hijacked_tcp_dns, plan_tcp,
-    track,
+    ConnGuard, ConnLog, InboundRuntime, Planned, TcpPlan, dial_upstream, handle_hijacked_tcp_dns,
+    plan_tcp, track,
 };
 
 const RING_CAP: usize = 64 * 1024;
@@ -76,6 +76,7 @@ enum Conn {
 }
 
 struct Flow {
+    log: ConnLog,
     key: Key,
     conn: Conn,
     waker: Waker,
@@ -502,6 +503,7 @@ impl Engine {
             self.flows.insert(
                 id,
                 Flow {
+                    log: ConnLog::open("tun", &self.opts.tag, s.key.0, &TargetAddr::Ip(s.key.1)),
                     key: s.key,
                     conn: Conn::Waiting(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT))),
                     born: Instant::now(),
@@ -709,7 +711,7 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
     let dns = o.dns_hijack.contains(&f.key.1.ip()).then_some("dns");
-    match plan_tcp(rt, &o.tag, peer, target, &f.up, expired, dns) {
+    match plan_tcp(rt, &f.log, &o.tag, peer, target, &f.up, expired, dns) {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
             Dial::Drop
@@ -1459,16 +1461,38 @@ mod tests {
             "route":{"final":"tun-dial-probe"}}"#;
         let (peer, _rt) = start_with(cfg, to).await;
         open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
-        let want = format!("open connection to {to} using outbound/direct[tun-dial-probe]: ");
-        within(async {
-            while !crate::relay::tests::logged(log::Level::Error, "tun-dial-probe")
-                .iter()
-                .any(|m| m.starts_with(&want))
-            {
+        let want =
+            format!("connection: open connection to {to} using outbound/direct[tun-dial-probe]: ");
+        let id = within(async {
+            loop {
+                if let Some(id) = crate::relay::tests::logged(log::Level::Error, "tun-dial-probe")
+                    .iter()
+                    .filter_map(|m| crate::relay::tests::split_prefix(m))
+                    .find(|(_, rest)| rest.starts_with(&want))
+                    .map(|(id, _)| id)
+                {
+                    break id;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
+        let inbound: Vec<_> = crate::relay::tests::logged(log::Level::Info, "inbound/tun[tun-in]")
+            .iter()
+            .filter_map(|m| crate::relay::tests::split_prefix(m).map(|(i, r)| (i, r.to_string())))
+            .filter(|(i, _)| *i == id)
+            .map(|(_, r)| r)
+            .collect();
+        assert_eq!(
+            inbound,
+            vec![
+                format!(
+                    "inbound/tun[tun-in]: inbound connection from {}",
+                    peer.key.0
+                ),
+                format!("inbound/tun[tun-in]: inbound connection to {to}"),
+            ]
+        );
     }
 
     #[tokio::test]
