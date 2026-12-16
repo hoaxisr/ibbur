@@ -1,0 +1,44 @@
+[package]
+name = "ibbur-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ibbur"
+path = "src/main.rs"
+
+[features]
+default = ["full"]
+full = ["servers", "scout", "desync"]
+lite = []
+servers = ["dep:ibbur-servers"]
+scout = ["dep:ibbur-scout", "ibbur-api/scout"]
+desync = ["dep:ibbur-desync", "dep:tokio-rustls", "ibbur-outbound/desync", "ibbur-api/desync"]
+aws-lc = ["ibbur-crypto/aws-lc"]
+
+[dependencies]
+anyhow.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+ipnet.workspace = true
+portable-atomic.workspace = true
+sha2.workspace = true
+ibbur-proto.workspace = true
+ibbur-crypto.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+ibbur-router.workspace = true
+ibbur-outbound = { workspace = true, default-features = false }
+ibbur-inbound.workspace = true
+ibbur-api = { workspace = true, default-features = false }
+ibbur-servers = { workspace = true, optional = true }
+ibbur-scout = { workspace = true, optional = true }
+ibbur-desync = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true

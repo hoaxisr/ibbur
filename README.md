@@ -1,0 +1,118 @@
+# ibbur
+
+Единое статическое Rust-ядро для роутеров Keenetic (Entware: `aarch64`, `mipsel`, `mips`), созданное как drop-in замена сразу нескольких тяжёлых бинарников в экосистеме `awg-manager`: `sing-box`, `usque` (WARP MASQUE), `amneziawg-go` (с поддержкой AWG 3.0 / 3.1), сканера `awgm-warpscout`, а также прокси/VPN-серверов (`VLESS XHTTP`, `REALITY`, `FiniteProto`, `Telegram MTProto/WebProxy`).
+
+> **Статус:** `v0.1.0-preview` — рабочий preview-снимок, проверенный вживую на Keenetic Giga KN-1010 (MT7621 MIPS32 880 МГц, 256 МБ RAM, KeeneticOS 5.1.10).
+
+---
+
+## Что умеет один бинарник `ibbur`
+
+### Режимы запуска (подкоманды)
+- **`ibbur run -c <file> | -C <config.d>`** и **`ibbur check -c <file> | -C <config.d>`** — drop-in замена `sing-box`:
+  - загрузка фрагментов `00-base.json` … `99-defaults.json`, TPROXY / REDIRECT / TUN / SOCKS / HTTP / Mixed inbounds;
+  - роутер с правилами, `.srs` (binary rulesets), FakeIP + DNS, автогруппами `urltest`/`selector`/`fallback`;
+  - Clash API + WebSocket-стриминг трафика, логов и соединений;
+  - прямой **L3-bypass TUN** (`TUN ↔ WG / AWG 3.0 / AWG 3.1 / MASQUE`, без терминации TCP, с привязкой к NDMS `OpkgTunN` через `external_configuration: true`).
+- **`ibbur scout`** — встроенный сканер WARP (WG/AWG), WARP MASQUE (H3/H2) и ProtonVPN (WG handshake + trace) с JSONL-протоколом.
+- **`ibbur servers`** — нативные серверы в одном процессе (с единым контрольным API, горячей перезагрузкой, учётом трафика/квот и IP-guard):
+  - `VLESS XHTTP`, `VLESS REALITY`, `FiniteProto (FP01 / fp/1)` (включая мультиплексирование на одном порту),
+  - `Telegram MTProto` (FakeTLS / DD / Raw) и `Telegram WebProxy`.
+- **`ibbur desync`** — модуль обхода DPI (TCP/QUIC desync + фоновый подбор стратегий `BackgroundLearner` + fallback).
+
+### Поддерживаемые клиентские протоколы и транспорты
+- **VLESS** (TCP, XTLS-Vision, WS, HTTPUpgrade, gRPC, XHTTP `stream-one` / `packet-up`, TLS / REALITY / uTLS / ECH / PQ)
+- **VMess** (JSON и URL-формат `vmess://uuid@host:port?...`, TCP / WS / HTTPUpgrade / gRPC)
+- **Trojan** (TCP / WS / gRPC)
+- **Shadowsocks** (AEAD + **Shadowsocks 2022** BLAKE3 AES-128/256-GCM, ChaCha20)
+- **Hysteria2** (вкл. Salamander obfs)
+- **TUIC v5** (QUIC BBR/Cubic, native/quic UDP relay)
+- **AnyTLS**
+- **NaiveProxy** (`naive+https://` HTTP/2 и `naive+quic://` HTTP/3)
+- **Mieru** (TCP и UDP, вкл. `mierus://` и диапазоны `server_ports`)
+- **TrustTunnel** (HTTP/2 и HTTP/3, вкл. `tt://`)
+- **WireGuard / AmneziaWG 1.5 / 2.0 / 3.0 / 3.1** (I1–I5, S1–S4, H1–H4, `HeaderProtectionKey`, `ContentPaddingAddition`, `RandomTrailers`, `DisableCookies`, `sendmmsg`/`recvmmsg` batching)
+- **Cloudflare WARP MASQUE** (HTTP/3 и HTTP/2, встроенный L3-туннель)
+- **SOCKS5 / HTTP / HTTPS / Desync**
+
+---
+
+## Структура воркспейса
+
+```text
+crates/
+├── ibbur-core/ # CLI, sing-box drop-in (run/check), scout/servers/desync
+├── ibbur-proto/     # Конфиги (sing-box JSON), парсер share-ссылок (link.rs), общие трейты
+├── ibbur-crypto/    # TLS/uTLS/ECH, REALITY, XTLS-Vision, QUIC/Mieru/AEAD (aws-lc на ARM64, pure-Rust на MIPS)
+├── ibbur-inbound/   # TUN (L3-bypass + собственная терминация TCP), TPROXY, REDIRECT, SOCKS5, HTTP, Mixed, L3 NAT
+├── ibbur-outbound/  # Реализации всех клиентских протоколов, WG/AWG 3.1, MASQUE, транспорты, автогруппы
+├── ibbur-router/    # Маршрутизация, .srs rulesets, DNS, FakeIP, автолисты
+├── ibbur-api/       # Clash API, WebSocket-стриминг, API сканера/автолистов
+├── ibbur-desync/    # TCP/QUIC DPI desync, фоновый learner и redial/fallback
+├── ibbur-scout/     # Сканер WARP / MASQUE / ProtonVPN
+└── ibbur-servers/   # Серверы: VLESS XHTTP, REALITY, FiniteProto, Telegram MTProto/WebProxy, ACL & guard
+```
+
+---
+
+## Замеры на реальном железе (Keenetic Giga KN-1010, MT7621 MIPS32 880 МГц, 256 МБ RAM)
+
+- **Размер статического бинарника (full-профиль со всеми модулями):**
+  - `aarch64` (с `aws-lc` ARMv8-CE/NEON): **~10.6 МБ**
+  - `mipsel` / `mips` (pure-Rust, musl static): **~13.6 МБ**
+  - Для сравнения: один `sing-box` занимает ~55 МБ (без `usque`, `tunvless`, `telemt` и сканера).
+- **Потребление памяти (VmRSS на MIPS32):**
+  - `sing-box`-режим (26 прокси-туннелей, Clash API, TPROXY/FakeIP): **~10–14 МБ**
+  - WARP MASQUE туннель: **~5–6 МБ** (вместо 14–19 МБ у отдельного Go-процесса `usque`)
+  - Автономный L3-туннель AWG 3.0 / 3.1 (`OpkgTunN`, без `amneziawg.ko`): **~5.4–6.3 МБ**
+- **Пропускная способность на MT7621 (MIPS32, 1 поток, 10 МБ HTTP с VPS):**
+  - Проверены все 26 клиентских протоколов в `sing-box`-режиме (включая `VMess`, `Mieru TCP/UDP`, `Naive H2/H3`, `TUIC v5`, `Hysteria2`, `AnyTLS`, `TrustTunnel H2/H3`, `VLESS REALITY/XHTTP`).
+  - L3 AWG 3.0 / 3.1 в userspace на MIPS32 (pure-Rust ChaCha20-Poly1305 без SIMD): **25–29 Мбит/с**, TTFB **35–38 мс** (на ARM64 с аппаратным `aws-lc` кратно быстрее; на MIPS32 при наличии ядерного `amneziawg.ko` ядро по-прежнему даёт 110–125 Мбит/с).
+
+---
+
+## Быстрая проверка на роутере Keenetic (Entware)
+
+Скачайте бинарник под свою архитектуру из [Releases](https://github.com/hoaxisr/ibbur/releases) и положите в `/opt/bin/ibbur`:
+
+```sh
+chmod +x /opt/bin/ibbur
+
+# Версия, сборка и поддерживаемые возможности
+/opt/bin/ibbur --version
+/opt/bin/ibbur version --json
+
+# Валидация существующей конфигурации sing-box из awg-manager
+/opt/bin/ibbur check -C /opt/etc/awg-manager/singbox/config.d
+```
+
+---
+
+## Сборка из исходников
+
+Для хоста (x86_64/arm64 Linux, юнит- и интеграционные тесты):
+
+```bash
+cargo test --workspace
+```
+
+Кросс-сборка статических бинарников для всех 3 архитектур Keenetic (`aarch64`, `mipsel`, `mips`):
+
+```bash
+# Требуются musl cross-тулчейны (см. переменные AARCH64_CC / MIPSEL_CC / MIPS_CC в скрипте)
+# и Rust nightly + rust-src для mipsel/mips (-Z build-std)
+./scripts/build-keenetic.sh all
+
+# Lite-профиль (без servers/scout, для роутеров с малой flash)
+IBBUR_PROFILE=lite ./scripts/build-keenetic.sh all
+```
+
+---
+
+## Лицензия
+
+[GPL-3.0-or-later](LICENSE).
+
+Код первого превью распространялся под MIT, его уведомление сохранено в
+[LICENSE-MIT](LICENSE-MIT). `vendor/quinn-proto` остаётся под своей лицензией
+(MIT OR Apache-2.0).
