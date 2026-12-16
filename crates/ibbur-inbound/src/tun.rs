@@ -17,7 +17,6 @@ use crate::relay::{InboundRuntime, normalize_sockaddr};
 #[cfg(target_os = "linux")]
 use crate::tunloop::Engine;
 
-const MAX_TUN_UDP_FLOWS: usize = 1024;
 const MAX_L3_PINNED_FLOWS: usize = 4096;
 const MAX_L3_STAGED_PACKETS: usize = 32;
 #[cfg(target_os = "linux")]
@@ -69,10 +68,7 @@ pub async fn run_tun_inbound(
             tag: cfg.tag.clone(),
             dns_hijack: dns_hijack_addrs(&cfg),
             udp_timeout: cfg.udp_timeout.unwrap_or(Duration::from_secs(300)),
-            udp_nat_max: match cfg.udp_nat_max {
-                0 => MAX_TUN_UDP_FLOWS,
-                n => n as usize,
-            },
+            udp_nat_max: crate::relay::udp_nat_max(&cfg),
         },
         rt,
         ready.take(),

@@ -16,8 +16,6 @@ use ibbur_router::RouteAction;
 
 use crate::relay::{InboundRuntime, UdpInbox, normalize_sockaddr, parse_listen_addr, relay_tcp};
 
-const MAX_TPROXY_UDP_SESSIONS: usize = 512;
-
 pub async fn run_tproxy_inbound(
     cfg: InboundConfig,
     rt: Arc<InboundRuntime>,
@@ -135,6 +133,36 @@ struct TproxyUdpSession {
     last_active_secs: Arc<AtomicU64>,
 }
 
+struct UdpSessions {
+    map: HashMap<(SocketAddr, SocketAddr), TproxyUdpSession>,
+    max: usize,
+}
+
+impl UdpSessions {
+    fn new(cfg: &InboundConfig) -> Self {
+        Self {
+            map: HashMap::new(),
+            max: crate::relay::udp_nat_max(cfg),
+        }
+    }
+
+    fn make_room(&mut self) {
+        if self.map.len() < self.max {
+            return;
+        }
+        self.map.retain(|_, s| !s.tx.is_closed());
+        if self.map.len() >= self.max
+            && let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
+                .map(|(k, _)| *k)
+        {
+            self.map.remove(&oldest);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 async fn run_tproxy_udp(
     bind_addr: SocketAddr,
@@ -174,7 +202,7 @@ async fn run_tproxy_udp(
         reply_mark
     );
 
-    let mut sessions: HashMap<(SocketAddr, SocketAddr), TproxyUdpSession> = HashMap::new();
+    let mut table = UdpSessions::new(&cfg);
     let start_instant = Instant::now();
     let mut last_sweep = Instant::now();
     let mut buf = vec![0u8; 65_535];
@@ -205,35 +233,25 @@ async fn run_tproxy_udp(
         let now_secs = start_instant.elapsed().as_secs();
 
         if last_sweep.elapsed() >= Duration::from_secs(10) {
-            sessions.retain(|_, s| !s.tx.is_closed());
+            table.map.retain(|_, s| !s.tx.is_closed());
             last_sweep = Instant::now();
         }
 
-        if let Some(entry) = sessions.get_mut(&key) {
+        if let Some(entry) = table.map.get_mut(&key) {
             if !entry.tx.is_closed() {
                 entry.last_active_secs.store(now_secs, Ordering::Relaxed);
                 let _ = entry.tx.try_send(payload);
                 continue;
             }
-            sessions.remove(&key);
+            table.map.remove(&key);
         }
 
-        if sessions.len() >= MAX_TPROXY_UDP_SESSIONS {
-            sessions.retain(|_, s| !s.tx.is_closed());
-            if sessions.len() >= MAX_TPROXY_UDP_SESSIONS
-                && let Some(oldest_key) = sessions
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                    .map(|(k, _)| *k)
-            {
-                sessions.remove(&oldest_key);
-            }
-        }
+        table.make_room();
 
         let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
         let _ = tx.try_send(payload);
         let last_active_secs = Arc::new(AtomicU64::new(now_secs));
-        sessions.insert(
+        table.map.insert(
             key,
             TproxyUdpSession {
                 tx,
@@ -682,6 +700,61 @@ mod tests {
         }
     }
     use super::*;
+
+    fn session(last: u64) -> (TproxyUdpSession, mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = mpsc::channel(1);
+        let s = TproxyUdpSession {
+            tx,
+            last_active_secs: Arc::new(AtomicU64::new(last)),
+        };
+        (s, rx)
+    }
+
+    fn tproxy_cfg(extra: &str) -> InboundConfig {
+        serde_json::from_str(&format!(
+            r#"{{"type":"tproxy","tag":"tp","listen_port":1{extra}}}"#
+        ))
+        .unwrap()
+    }
+
+    fn key(port: u16) -> (SocketAddr, SocketAddr) {
+        (
+            SocketAddr::from(([10, 0, 0, 1], port)),
+            "1.1.1.1:53".parse().unwrap(),
+        )
+    }
+
+    #[test]
+    fn udp_nat_max_caps_the_sessions_and_evicts_the_least_recent() {
+        let mut t = UdpSessions::new(&tproxy_cfg(r#","udp_nat_max":2"#));
+        let (old, old_rx) = session(1);
+        let (new, _new_rx) = session(5);
+        t.map.insert(key(1), old);
+        t.map.insert(key(2), new);
+        t.make_room();
+        assert_eq!(t.map.len(), 1);
+        assert!(t.map.contains_key(&key(2)));
+        assert!(old_rx.is_closed());
+    }
+
+    #[test]
+    fn without_udp_nat_max_tproxy_keeps_as_many_sessions_as_tun() {
+        let mut t = UdpSessions::new(&tproxy_cfg(""));
+        let mut rxs = Vec::new();
+        for p in 0..1023 {
+            let (s, rx) = session(p as u64);
+            t.map.insert(key(p), s);
+            rxs.push(rx);
+        }
+        t.make_room();
+        assert_eq!(t.map.len(), 1023);
+        let (s, rx) = session(2000);
+        t.map.insert(key(5000), s);
+        rxs.push(rx);
+        t.make_room();
+        assert_eq!(t.map.len(), 1023);
+        assert!(!t.map.contains_key(&key(0)));
+    }
 
     #[test]
     fn sender_matches_expected_handles_v4_v6_and_domain() {

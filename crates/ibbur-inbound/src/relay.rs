@@ -281,6 +281,13 @@ pub(crate) fn dial_upstream(
     }
 }
 
+pub(crate) fn udp_nat_max(cfg: &ibbur_proto::config::InboundConfig) -> usize {
+    match cfg.udp_nat_max {
+        0 => 1024,
+        n => n as usize,
+    }
+}
+
 fn outbound(rt: &InboundRuntime, tag: &str) -> Result<OutboundRef> {
     rt.outbounds
         .get(tag)
