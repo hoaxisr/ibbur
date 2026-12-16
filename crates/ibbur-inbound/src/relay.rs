@@ -264,6 +264,23 @@ pub(crate) fn plan_tcp(
     }
 }
 
+pub(crate) fn dial_upstream(
+    rt: &InboundRuntime,
+    d: &TcpDial,
+) -> impl std::future::Future<Output = Result<ProxyStream>> + Send + 'static {
+    let (ob, identity, target) = (Arc::clone(&d.ob), d.identity.clone(), d.dial_target.clone());
+    let using = format!(
+        "outbound/{}[{}]",
+        rt.outbounds.type_of(&d.outbound_tag).unwrap_or_default(),
+        d.outbound_tag
+    );
+    async move {
+        ibbur_proto::with_learning_identity(identity, ob.dial_tcp(&target))
+            .await
+            .inspect_err(|e| log::error!("open connection to {target} using {using}: {e:#}"))
+    }
+}
+
 fn outbound(rt: &InboundRuntime, tag: &str) -> Result<OutboundRef> {
     rt.outbounds
         .get(tag)
@@ -380,11 +397,7 @@ async fn relay_tcp_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut upstream: ProxyStream = ibbur_proto::with_learning_identity(
-        dial.identity.clone(),
-        dial.ob.dial_tcp(&dial.dial_target),
-    )
-    .await?;
+    let mut upstream: ProxyStream = dial_upstream(&rt, &dial).await?;
     let (conn, _guard) = track(&rt, inbound_tag, inbound_type, peer_addr, &dial);
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),
@@ -759,7 +772,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -771,6 +784,79 @@ mod tests {
         assert!(parse_listen_addr("fe80::1%no-such-if0", 1).is_err());
         assert!(parse_listen_addr("[::1]", 1).is_err());
         assert!(parse_listen_addr("1.2.3.4%lo", 1).is_err());
+    }
+
+    pub(crate) struct Capture(std::sync::Mutex<Vec<(log::Level, String)>>);
+
+    impl log::Log for Capture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((r.level(), r.args().to_string()));
+        }
+        fn flush(&self) {}
+    }
+
+    pub(crate) fn captured_logs() -> &'static Capture {
+        static CAP: std::sync::OnceLock<&'static Capture> = std::sync::OnceLock::new();
+        CAP.get_or_init(|| {
+            let cap: &'static Capture = Box::leak(Box::new(Capture(Default::default())));
+            let _ = log::set_logger(cap);
+            log::set_max_level(log::LevelFilter::Trace);
+            cap
+        })
+    }
+
+    pub(crate) fn logged(level: log::Level, needle: &str) -> Vec<String> {
+        captured_logs()
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, m)| *l == level && m.contains(needle))
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_is_logged_as_an_error_naming_the_outbound() {
+        captured_logs();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        let cfg = ibbur_proto::Config::from_json_str(&format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"dial-log-probe","server":"127.0.0.1","server_port":{port}}}],"route":{{"final":"dial-log-probe"}}}}"#
+        ))
+        .unwrap();
+        let rt = InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: StatsRegistry::new(),
+        };
+        let target = TargetAddr::Domain("probe.example".into(), 443);
+        let d = TcpDial {
+            ob: rt.outbounds.get("dial-log-probe").unwrap(),
+            target: target.clone(),
+            dial_target: target,
+            identity: None,
+            outbound_tag: "dial-log-probe".into(),
+            rule_name: String::new(),
+            rule_payload: String::new(),
+        };
+        assert!(dial_upstream(&rt, &d).await.is_err());
+        let errs = logged(log::Level::Error, "dial-log-probe");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(
+            errs[0].starts_with(
+                "open connection to probe.example:443 using outbound/socks[dial-log-probe]: "
+            ),
+            "{errs:?}"
+        );
     }
 
     fn sniff_rt(rules: &str) -> Arc<InboundRuntime> {

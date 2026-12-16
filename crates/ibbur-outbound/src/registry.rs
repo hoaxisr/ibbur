@@ -63,6 +63,7 @@ pub struct ProxyDelayResult {
 pub struct OutboundRegistry {
     map: Arc<RwLock<HashMap<String, OutboundRef>>>,
     order: Vec<String>,
+    types: HashMap<String, String>,
     history: Arc<RwLock<HashMap<String, Vec<DelayHistoryEntry>>>>,
     auto_groups: Vec<Arc<AutoGroupOutbound>>,
     domain_resolver: DomainResolverSlot,
@@ -96,6 +97,7 @@ impl OutboundRegistry {
         Arc::new(Self {
             map: Arc::new(RwLock::new(map)),
             order,
+            types: HashMap::new(),
             history: Arc::new(RwLock::new(HashMap::new())),
             auto_groups: Vec::new(),
             domain_resolver: Arc::new(RwLock::new(None)),
@@ -294,9 +296,20 @@ impl OutboundRegistry {
                 }
             }
         }
+        let types = cfg
+            .endpoints
+            .iter()
+            .map(|e| (e.tag.clone(), e.endpoint_type.clone()))
+            .chain(
+                cfg.outbounds
+                    .iter()
+                    .map(|o| (o.tag.clone(), o.outbound_type.clone())),
+            )
+            .collect();
         Ok(Arc::new(Self {
             map,
             order,
+            types,
             history,
             auto_groups,
             domain_resolver,
@@ -416,6 +429,10 @@ impl OutboundRegistry {
             all: ob.all_members(),
             history: hist,
         })
+    }
+
+    pub fn type_of(&self, tag: &str) -> Option<&str> {
+        self.types.get(tag).map(String::as_str)
     }
 
     fn real_tag(&self, tag: &str) -> Option<String> {

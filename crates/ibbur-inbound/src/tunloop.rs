@@ -13,7 +13,8 @@ use ibbur_proto::stats::ActiveConnection;
 use ibbur_proto::{BoxFuture, ProxyStream, TargetAddr};
 
 use crate::relay::{
-    ConnGuard, InboundRuntime, Planned, TcpPlan, handle_hijacked_tcp_dns, plan_tcp, track,
+    ConnGuard, InboundRuntime, Planned, TcpPlan, dial_upstream, handle_hijacked_tcp_dns, plan_tcp,
+    track,
 };
 
 const RING_CAP: usize = 64 * 1024;
@@ -726,13 +727,7 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
         }
         Ok(Planned::Ready(TcpPlan::Dial(d))) => {
             f.stat = Some(track(rt, &o.tag, "tun", peer, &d));
-            Dial::Go(Conn::Dialing(Box::pin(async move {
-                ibbur_proto::with_learning_identity(
-                    d.identity.clone(),
-                    d.ob.dial_tcp(&d.dial_target),
-                )
-                .await
-            })))
+            Dial::Go(Conn::Dialing(Box::pin(dial_upstream(rt, &d))))
         }
     }
 }
@@ -1452,6 +1447,28 @@ mod tests {
         within(l.accept()).await.unwrap();
         let waited = t0.elapsed();
         assert!(waited >= Duration::from_millis(350), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_tun_dial_is_logged_as_an_error_naming_the_outbound() {
+        crate::relay::tests::captured_logs();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = dead.local_addr().unwrap();
+        drop(dead);
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"tun-dial-probe"}],
+            "route":{"final":"tun-dial-probe"}}"#;
+        let (peer, _rt) = start_with(cfg, to).await;
+        open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        let want = format!("open connection to {to} using outbound/direct[tun-dial-probe]: ");
+        within(async {
+            while !crate::relay::tests::logged(log::Level::Error, "tun-dial-probe")
+                .iter()
+                .any(|m| m.starts_with(&want))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
