@@ -1,6 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, bail};
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -28,7 +29,10 @@ pub struct FakeIpPool {
     inner: Mutex<PoolInner>,
     v4_net: Ipv4Net,
     v6_net: Ipv6Net,
+    dirty: AtomicBool,
 }
+
+const SNAPSHOT_MAGIC: &[u8] = b"fakeip 1\n";
 
 impl FakeIpPool {
     pub fn from_config(cfg: &FakeIpConfig) -> Result<Self> {
@@ -66,6 +70,7 @@ impl FakeIpPool {
         Ok(Self {
             v4_net,
             v6_net,
+            dirty: AtomicBool::new(false),
             inner: Mutex::new(PoolInner {
                 v4_net,
                 v4_base,
@@ -130,6 +135,7 @@ impl FakeIpPool {
             g.v4_to_domain.pop(&evicted_ip);
         }
         let _ = g.v4_net;
+        self.dirty.store(true, Ordering::Release);
         ip
     }
 
@@ -173,7 +179,67 @@ impl FakeIpPool {
             g.v6_to_domain.pop(&evicted_ip);
         }
         let _ = g.v6_net;
+        self.dirty.store(true, Ordering::Release);
         ip
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn snapshot(&self) -> Vec<u8> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = SNAPSHOT_MAGIC.to_vec();
+        for net in [self.v4_net.to_string(), self.v6_net.to_string()] {
+            put_bytes(&mut out, net.as_bytes());
+        }
+        out.extend_from_slice(&(g.v4_to_domain.len() as u32).to_be_bytes());
+        for (ip, d) in g.v4_to_domain.iter().rev() {
+            out.extend_from_slice(&ip.octets());
+            put_bytes(&mut out, d.as_bytes());
+        }
+        out.extend_from_slice(&(g.v6_to_domain.len() as u32).to_be_bytes());
+        for (ip, d) in g.v6_to_domain.iter().rev() {
+            out.extend_from_slice(&ip.octets());
+            put_bytes(&mut out, d.as_bytes());
+        }
+        out
+    }
+
+    pub fn restore(&self, bytes: &[u8]) -> bool {
+        let mut r = Reader(bytes);
+        let parsed = (|| {
+            r.0 = r.0.strip_prefix(SNAPSHOT_MAGIC)?;
+            if r.bytes()? != self.v4_net.to_string().as_bytes()
+                || r.bytes()? != self.v6_net.to_string().as_bytes()
+            {
+                return None;
+            }
+            let mut v4 = Vec::new();
+            for _ in 0..u32::from_be_bytes(r.array()?) {
+                let ip = Ipv4Addr::from(r.array::<4>()?);
+                v4.push((ip, String::from_utf8(r.bytes()?.to_vec()).ok()?));
+            }
+            let mut v6 = Vec::new();
+            for _ in 0..u32::from_be_bytes(r.array()?) {
+                let ip = Ipv6Addr::from(r.array::<16>()?);
+                v6.push((ip, String::from_utf8(r.bytes()?.to_vec()).ok()?));
+            }
+            r.0.is_empty().then_some((v4, v6))
+        })();
+        let Some((v4, v6)) = parsed else {
+            return false;
+        };
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (ip, d) in v4 {
+            g.v4_to_domain.push(ip, d.clone());
+            g.domain_to_v4.push(d, ip);
+        }
+        for (ip, d) in v6 {
+            g.v6_to_domain.push(ip, d.clone());
+            g.domain_to_v6.push(d, ip);
+        }
+        true
     }
 
     pub fn lookup_domain(&self, ip: IpAddr) -> Option<String> {
@@ -193,6 +259,28 @@ impl FakeIpPool {
                 Some(d)
             }
         }
+    }
+}
+
+fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let (head, rest) = self.0.split_first_chunk::<N>()?;
+        self.0 = rest;
+        Some(*head)
+    }
+
+    fn bytes(&mut self) -> Option<&'a [u8]> {
+        let len = u32::from_be_bytes(self.array()?) as usize;
+        let (head, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(head)
     }
 }
 
@@ -268,6 +356,90 @@ mod tests {
             pool.lookup_domain(IpAddr::V4(hot_ip)).as_deref(),
             Some("d0.example.test")
         );
+    }
+
+    fn small_pool(v4: &str) -> FakeIpPool {
+        FakeIpPool::from_config(&FakeIpConfig {
+            enabled: true,
+            inet4_range: v4.to_string(),
+            inet6_range: "fc00::/120".to_string(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_restored_pool_keeps_every_mapping_and_continues_after_them() {
+        let a = small_pool("198.18.0.0/27");
+        let ips: Vec<_> = ["a.test", "b.test", "c.test"]
+            .iter()
+            .map(|d| a.allocate_v4(d))
+            .collect();
+        let v6 = a.allocate_v6("six.test");
+        let b = small_pool("198.18.0.0/27");
+        assert!(b.restore(&a.snapshot()));
+        for (d, ip) in ["a.test", "b.test", "c.test"].iter().zip(&ips) {
+            assert_eq!(b.lookup_domain(IpAddr::V4(*ip)).as_deref(), Some(*d));
+            assert_eq!(b.allocate_v4(d), *ip);
+        }
+        assert_eq!(b.lookup_domain(IpAddr::V6(v6)).as_deref(), Some("six.test"));
+        assert_eq!(b.allocate_v4("d.test"), a.allocate_v4("d.test"));
+        assert!(!ips.contains(&b.allocate_v4("d.test")));
+    }
+
+    #[test]
+    fn a_restored_pool_evicts_in_the_same_order() {
+        let a = small_pool("198.18.0.0/27");
+        let cap = (0..).take_while(|i| {
+            a.allocate_v4(&format!("d{i}.test"));
+            a.inner.lock().unwrap().v4_to_domain.len() == i + 1
+        });
+        let n = cap.count();
+        let first = a.allocate_v4("d0.test");
+        let b = small_pool("198.18.0.0/27");
+        assert!(b.restore(&a.snapshot()));
+        let fresh = b.allocate_v4("new.test");
+        assert_eq!(fresh, a.allocate_v4("new.test"));
+        assert_eq!(
+            b.lookup_domain(IpAddr::V4(first)).as_deref(),
+            Some("d0.test")
+        );
+        assert!(n > 2);
+    }
+
+    #[test]
+    fn a_snapshot_of_another_range_is_ignored() {
+        let a = small_pool("198.18.0.0/27");
+        let ip = a.allocate_v4("a.test");
+        let b = small_pool("198.18.1.0/27");
+        assert!(!b.restore(&a.snapshot()));
+        assert!(!b.restore(b"garbage"));
+        let other_v6 = FakeIpPool::from_config(&FakeIpConfig {
+            enabled: true,
+            inet4_range: "198.18.0.0/27".to_string(),
+            inet6_range: "fc00::1:0/120".to_string(),
+        })
+        .unwrap();
+        assert!(!other_v6.restore(&a.snapshot()));
+        let same = small_pool("198.18.0.0/27");
+        let snap = a.snapshot();
+        assert!(!same.restore(&[snap.as_slice(), &[0]].concat()));
+        assert!(!same.restore(&snap[..snap.len() - 1]));
+        assert_eq!(b.lookup_domain(IpAddr::V4(ip)), None);
+        assert_eq!(other_v6.lookup_domain(IpAddr::V4(ip)), None);
+        assert_eq!(same.lookup_domain(IpAddr::V4(ip)), None);
+    }
+
+    #[test]
+    fn only_a_new_mapping_marks_the_pool_dirty() {
+        let a = small_pool("198.18.0.0/27");
+        assert!(!a.take_dirty());
+        a.allocate_v4("a.test");
+        assert!(a.take_dirty());
+        assert!(!a.take_dirty());
+        a.allocate_v4("a.test");
+        assert!(!a.take_dirty());
+        a.allocate_v6("a.test");
+        assert!(a.take_dirty());
     }
 
     #[test]

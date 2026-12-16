@@ -242,6 +242,8 @@ pub struct CacheFileConfig {
     pub enabled: bool,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub store_fakeip: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

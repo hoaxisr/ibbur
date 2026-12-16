@@ -957,20 +957,61 @@ fn build_fakeip_pool(cfg: &Config) -> Result<Option<Arc<FakeIpPool>>> {
     Ok(Some(Arc::new(FakeIpPool::from_config(&fip)?)))
 }
 
-async fn start_instance(cfg: Config) -> Result<()> {
+fn fakeip_store(cfg: &Config) -> Option<Arc<ibbur_proto::cache_file::CacheFile>> {
+    let stored = cfg
+        .experimental
+        .as_ref()
+        .and_then(|e| e.cache_file.as_ref())
+        .is_some_and(|c| c.store_fakeip);
+    stored
+        .then(|| ibbur_proto::cache_file::CacheFile::from_config(cfg))
+        .flatten()
+        .map(Arc::new)
+}
+
+fn load_fakeip(store: Option<&ibbur_proto::cache_file::CacheFile>, pool: Option<&FakeIpPool>) {
+    if let (Some(store), Some(pool)) = (store, pool)
+        && let Some(bytes) = store.get("fakeip", "pool")
+    {
+        pool.restore(&bytes);
+    }
+}
+
+fn save_fakeip(store: Option<&ibbur_proto::cache_file::CacheFile>, pool: Option<&FakeIpPool>) {
+    if let (Some(store), Some(pool)) = (store, pool)
+        && pool.take_dirty()
+        && let Err(e) = store.put("fakeip", "pool", &pool.snapshot())
+    {
+        log::warn!("save fakeip cache: {e}");
+    }
+}
+
+async fn start_instance(
+    cfg: Config,
+    fakeip: Option<Arc<FakeIpPool>>,
+    fakeip_store: Option<Arc<ibbur_proto::cache_file::CacheFile>>,
+) -> Result<()> {
     if let Some(log_cfg) = &cfg.log {
         init_logger(&log_cfg.level, log_cfg.disabled);
     } else {
         init_logger("info", false);
     }
 
-    let fakeip = build_fakeip_pool(&cfg)?;
-
     let router = Arc::new(Router::from_config(&cfg, fakeip.clone())?);
     let outbounds = OutboundRegistry::from_config(&cfg)?;
     let stats = StatsRegistry::new();
 
     let mut bg_tasks = Vec::new();
+    if fakeip_store.is_some() {
+        let (store, pool) = (fakeip_store.clone(), fakeip.clone());
+        bg_tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(10));
+            loop {
+                tick.tick().await;
+                save_fakeip(store.as_deref(), pool.as_deref());
+            }
+        }));
+    }
     let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
     let default_interface = cfg.route.as_ref().and_then(|r| r.default_bind_interface());
     let has_hijack_dns = cfg.route.as_ref().is_some_and(|r| {
@@ -1155,7 +1196,10 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         let instance = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        instance.block_on(start_instance(cfg))?;
+        let fakeip = build_fakeip_pool(&cfg)?;
+        let store = fakeip_store(&cfg);
+        load_fakeip(store.as_deref(), fakeip.as_deref());
+        instance.block_on(start_instance(cfg, fakeip.clone(), store.clone()))?;
         let next = loop {
             match control.block_on(signals.next()) {
                 RunSignal::Stop => break None,
@@ -1168,6 +1212,7 @@ fn run_with_reload(args: &[String]) -> Result<()> {
             }
         };
         instance.shutdown_timeout(std::time::Duration::from_secs(5));
+        save_fakeip(store.as_deref(), fakeip.as_deref());
         match next {
             Some(c) => cfg = c,
             None => {
@@ -1185,7 +1230,8 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         .enable_all()
         .build()?;
     rt.block_on(async {
-        start_instance(cfg).await?;
+        let fakeip = build_fakeip_pool(&cfg)?;
+        start_instance(cfg, fakeip, None).await?;
         wait_for_shutdown_signal().await;
         Ok(())
     })
@@ -1356,6 +1402,48 @@ fn real_main(args: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn fakeip_cfg(path: &std::path::Path, store: bool) -> Config {
+        Config::from_json_str(&format!(
+            r#"{{"dns":{{"servers":[{{"type":"fakeip","tag":"f","inet4_range":"198.18.0.0/15"}}]}},
+              "experimental":{{"cache_file":{{"enabled":true,"path":"{}","store_fakeip":{store}}}}}}}"#,
+            path.display()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn store_fakeip_carries_the_pool_over_a_restart() {
+        let path = std::env::temp_dir().join(format!("ibbur-fakeip-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg = fakeip_cfg(&path, true);
+        let first = build_fakeip_pool(&cfg).unwrap();
+        let ip = first.as_ref().unwrap().allocate_v4("kept.test");
+        save_fakeip(fakeip_store(&cfg).as_deref(), first.as_deref());
+        let second = build_fakeip_pool(&cfg).unwrap();
+        load_fakeip(fakeip_store(&cfg).as_deref(), second.as_deref());
+        assert_eq!(
+            second
+                .unwrap()
+                .lookup_domain(std::net::IpAddr::V4(ip))
+                .as_deref(),
+            Some("kept.test")
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn without_store_fakeip_nothing_is_written() {
+        let path = std::env::temp_dir().join(format!("ibbur-nofakeip-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg = fakeip_cfg(&path, false);
+        let pool = build_fakeip_pool(&cfg).unwrap();
+        pool.as_ref().unwrap().allocate_v4("x.test");
+        save_fakeip(fakeip_store(&cfg).as_deref(), pool.as_deref());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn startup_lifts_the_open_files_soft_limit_to_the_hard_one() {
         let get = || {
@@ -1377,8 +1465,6 @@ mod tests {
         lift_nofile();
         assert_eq!(get().rlim_cur, hard);
     }
-
-    use super::*;
 
     fn strs(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
