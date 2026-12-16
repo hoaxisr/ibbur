@@ -229,6 +229,7 @@ impl StreamTransport {
         tr_opt: Option<&TransportConfig>,
         tls: Option<&TlsConfig>,
         default_host: &str,
+        port: u16,
     ) -> Result<Self> {
         let Some(tr) = tr_opt else {
             return Ok(StreamTransport::None);
@@ -323,31 +324,13 @@ impl StreamTransport {
                     headers: custom_headers,
                 }))
             }
-            "grpc" => {
-                let authority = tr
-                    .host
-                    .0
-                    .first()
-                    .filter(|s| !s.is_empty())
-                    .map(String::as_str)
-                    .or(sni_host)
-                    .unwrap_or(default_host)
-                    .to_string();
-                let service_name = tr
-                    .service_name
-                    .as_deref()
-                    .or(tr.path.as_deref())
-                    .map(|s| s.trim().trim_matches('/').to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "GunService".to_string());
-                if service_name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-                    bail!("invalid gRPC service_name '{service_name}'");
-                }
-                Ok(StreamTransport::Grpc(GrpcConfig {
-                    authority,
-                    service_name,
-                }))
-            }
+            "grpc" => Ok(StreamTransport::Grpc(GrpcConfig {
+                authority: format!(
+                    "{}:{port}",
+                    format_uri_host(sni_host.unwrap_or(default_host))
+                ),
+                service_name: go_path_escape(tr.service_name.as_deref().unwrap_or("")),
+            })),
             other => bail!("unsupported transport type '{other}'"),
         }
     }
@@ -1615,6 +1598,18 @@ pub async fn connect_httpupgrade(
 
 // ---- gRPC (Xray / sing-box Gun over HTTP/2) ----
 
+fn go_path_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~$&+:=@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub(crate) fn format_uri_host(host: &str) -> String {
     let trimmed = host.trim();
     if trimmed.starts_with('[') && trimmed.contains("]:") {
@@ -1787,14 +1782,13 @@ pub async fn connect_grpc(transport: ProxyStream, cfg: &GrpcConfig) -> Result<Pr
     });
 
     let mut ready = h2_send.ready().await.context("gRPC H2 not ready")?;
-    let uri_host = format_uri_host(&cfg.authority);
-    let uri = format!("https://{uri_host}/{}/Tun", cfg.service_name);
+    let uri = format!("https://{}/{}/Tun", cfg.authority, cfg.service_name);
     let req = Request::builder()
         .method(Method::POST)
         .uri(uri)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
-        .header("user-agent", "grpc-go/1.64.0")
+        .header("user-agent", "grpc-go/1.48.0")
         .body(())?;
 
     let (resp_fut, send_stream) = ready
@@ -2183,7 +2177,7 @@ mod tests {
     async fn ws_request_head(tr: serde_json::Value, early: &[u8]) -> (String, usize) {
         let tr: TransportConfig = serde_json::from_value(tr).unwrap();
         let StreamTransport::Ws(cfg) =
-            StreamTransport::from_config(Some(&tr), None, "srv.example").unwrap()
+            StreamTransport::from_config(Some(&tr), None, "srv.example", 443).unwrap()
         else {
             panic!("not ws")
         };
@@ -2376,11 +2370,59 @@ mod tests {
         t.await.unwrap();
     }
 
+    fn grpc_of(
+        tr: serde_json::Value,
+        tls: Option<serde_json::Value>,
+        host: &str,
+        port: u16,
+    ) -> GrpcConfig {
+        let tr: TransportConfig = serde_json::from_value(tr).unwrap();
+        let tls: Option<TlsConfig> = tls.map(|t| serde_json::from_value(t).unwrap());
+        match StreamTransport::from_config(Some(&tr), tls.as_ref(), host, port).unwrap() {
+            StreamTransport::Grpc(c) => c,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn grpc_authority_and_path_follow_the_reference_lite_client() {
+        let c = grpc_of(
+            serde_json::json!({"type": "grpc", "service_name": "a b/c"}),
+            Some(serde_json::json!({"enabled": true, "server_name": "front.example"})),
+            "10.0.0.1",
+            8443,
+        );
+        assert_eq!(
+            (c.authority.as_str(), c.service_name.as_str()),
+            ("front.example:8443", "a%20b%2Fc")
+        );
+        let c = grpc_of(
+            serde_json::json!({"type": "grpc", "host": "ignored.example"}),
+            None,
+            "2001:db8::1",
+            443,
+        );
+        assert_eq!(
+            (c.authority.as_str(), c.service_name.as_str()),
+            ("[2001:db8::1]:443", "")
+        );
+        let c = grpc_of(
+            serde_json::json!({"type": "grpc", "service_name": "Az09-_.~$&+:=@;,?#%"}),
+            Some(serde_json::json!({"enabled": false, "server_name": "front.example"})),
+            "srv.example",
+            2053,
+        );
+        assert_eq!(
+            (c.authority.as_str(), c.service_name.as_str()),
+            ("srv.example:2053", "Az09-_.~$&+:=@%3B%2C%3F%23%25")
+        );
+    }
+
     #[tokio::test]
     async fn grpc_stream_end_to_end_over_h2() {
         let (srv_io, cli_io) = tokio::io::duplex(65_536);
         let cfg = GrpcConfig {
-            authority: "grpc.example.com".to_string(),
+            authority: "grpc.example.com:443".to_string(),
             service_name: "myservice".to_string(),
         };
 
@@ -2390,6 +2432,11 @@ mod tests {
             while let Some(Ok((req, mut respond))) = conn.accept().await {
                 handlers.push(tokio::spawn(async move {
                     assert_eq!(req.uri().path(), "/myservice/Tun");
+                    assert_eq!(
+                        req.uri().authority().unwrap().as_str(),
+                        "grpc.example.com:443"
+                    );
+                    assert_eq!(req.headers().get("user-agent").unwrap(), "grpc-go/1.48.0");
                     assert_eq!(
                         req.headers().get("content-type").unwrap(),
                         "application/grpc"
@@ -2461,16 +2508,16 @@ mod tests {
         let mut p = 0;
         assert!(decode_proto_varint_u64(&[0x80; 10], &mut p).is_none());
 
-        // Trailing slash in gRPC service_name trimmed cleanly, and ALPN auto-selected
+        // Slashes in gRPC service_name are path-escaped, and ALPN auto-selected
         let tr = TransportConfig {
             transport_type: "grpc".to_string(),
             service_name: Some("/svc/".to_string()),
             ..Default::default()
         };
-        let st = StreamTransport::from_config(Some(&tr), None, "example.com").unwrap();
+        let st = StreamTransport::from_config(Some(&tr), None, "example.com", 443).unwrap();
         assert_eq!(st.preferred_alpn(), Some("h2"));
         if let StreamTransport::Grpc(gc) = st {
-            assert_eq!(gc.service_name, "svc");
+            assert_eq!(gc.service_name, "%2Fsvc%2F");
         } else {
             panic!("expected grpc transport");
         }
@@ -2492,6 +2539,7 @@ mod tests {
             }),
             None,
             "2001:db8::1",
+            443,
         )
         .unwrap();
         assert!(matches!(ws_v6, StreamTransport::Ws(c) if c.host == "[2001:db8::1]"));
@@ -2503,6 +2551,7 @@ mod tests {
             }),
             None,
             "2001:db8::1",
+            443,
         )
         .unwrap();
         assert!(matches!(hu_v6, StreamTransport::HttpUpgrade(c) if c.host == "[2001:db8::1]"));
@@ -2665,7 +2714,7 @@ mod tests {
             path: Some(" /abc ".to_string()),
             ..Default::default()
         };
-        match StreamTransport::from_config(Some(&ok_tr), None, "fallback.com").unwrap() {
+        match StreamTransport::from_config(Some(&ok_tr), None, "fallback.com", 443).unwrap() {
             StreamTransport::Xhttp(cfg) => {
                 assert_eq!(cfg.host, "example.com");
                 assert_eq!(cfg.path, "/abc");
@@ -2678,14 +2727,14 @@ mod tests {
             path: Some("/bad path".to_string()),
             ..Default::default()
         };
-        assert!(StreamTransport::from_config(Some(&bad_path), None, "example.com").is_err());
+        assert!(StreamTransport::from_config(Some(&bad_path), None, "example.com", 443).is_err());
 
         let bad_host = TransportConfig {
             transport_type: "xhttp".to_string(),
             host: ibbur_proto::config::StringOrVec(vec!["bad\r\nhost".to_string()]),
             ..Default::default()
         };
-        assert!(StreamTransport::from_config(Some(&bad_host), None, "example.com").is_err());
+        assert!(StreamTransport::from_config(Some(&bad_host), None, "example.com", 443).is_err());
 
         for invalid in [
             "bad host",
@@ -2703,7 +2752,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                StreamTransport::from_config(Some(&tr), None, "fallback.com").is_err(),
+                StreamTransport::from_config(Some(&tr), None, "fallback.com", 443).is_err(),
                 "expected invalid XHTTP host '{invalid}' to be rejected"
             );
         }
@@ -2716,7 +2765,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                StreamTransport::from_config(Some(&tr), None, "example.com").is_err(),
+                StreamTransport::from_config(Some(&tr), None, "example.com", 443).is_err(),
                 "expected invalid XHTTP path '{invalid_path}' to be rejected"
             );
         }
@@ -2729,7 +2778,7 @@ mod tests {
                 ..Default::default()
             };
             assert!(
-                StreamTransport::from_config(Some(&tr), None, "example.com").is_ok(),
+                StreamTransport::from_config(Some(&tr), None, "example.com", 443).is_ok(),
                 "expected valid XHTTP path '{valid_path}' to be accepted"
             );
         }
@@ -2744,8 +2793,13 @@ mod tests {
             transport_type: "xhttp".to_string(),
             ..Default::default()
         };
-        match StreamTransport::from_config(Some(&ipv6_tr), Some(&ws_sni_tls), "[2001:db8::1]:8443")
-            .unwrap()
+        match StreamTransport::from_config(
+            Some(&ipv6_tr),
+            Some(&ws_sni_tls),
+            "[2001:db8::1]:8443",
+            443,
+        )
+        .unwrap()
         {
             StreamTransport::Xhttp(cfg) => assert_eq!(cfg.host, "[2001:db8::1]:8443"),
             other => panic!("expected Xhttp, got {other:?}"),

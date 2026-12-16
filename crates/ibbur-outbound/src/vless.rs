@@ -58,7 +58,7 @@ impl VlessOutbound {
                 anyhow::anyhow!("vless '{}' transport must be a transport object", cfg.tag)
             })?),
         };
-        let transport = StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host)
+        let transport = StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host, port)
             .with_context(|| format!("vless '{}' transport config invalid", cfg.tag))?;
         let security = StreamSecurity::from_config_with(
             cfg.tls.as_ref(),

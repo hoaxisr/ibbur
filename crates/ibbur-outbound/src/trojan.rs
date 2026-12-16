@@ -56,8 +56,9 @@ impl TrojanOutbound {
                 anyhow::anyhow!("trojan '{}' transport must be a transport object", cfg.tag)
             })?),
         };
-        let transport = StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host)
-            .with_context(|| format!("trojan '{}' transport config invalid", cfg.tag))?;
+        let transport =
+            StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host, port)
+                .with_context(|| format!("trojan '{}' transport config invalid", cfg.tag))?;
         let security = StreamSecurity::from_config(cfg.tls.as_ref(), host, &transport)
             .with_context(|| format!("trojan '{}' TLS/REALITY config invalid", cfg.tag))?;
 

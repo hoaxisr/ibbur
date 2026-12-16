@@ -1743,7 +1743,9 @@ mod tests {
 
     fn xcfg(t: serde_json::Value) -> XhttpConfig {
         let t: ibbur_proto::config::TransportConfig = serde_json::from_value(t).unwrap();
-        match crate::transport::StreamTransport::from_config(Some(&t), None, "main.test").unwrap() {
+        match crate::transport::StreamTransport::from_config(Some(&t), None, "main.test", 443)
+            .unwrap()
+        {
             crate::transport::StreamTransport::Xhttp(c) => c,
             other => panic!("{other:?}"),
         }

@@ -1629,7 +1629,7 @@ impl VmessOutbound {
             })?),
             None => None,
         };
-        let transport = StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host)?;
+        let transport = StreamTransport::from_config(transport_cfg, cfg.tls.as_ref(), host, port)?;
         let stream_security = StreamSecurity::from_config(cfg.tls.as_ref(), host, &transport)?;
         let mux = match &cfg.multiplex {
             Some(m) => MuxOptions::from_config(m)?.map(|o| Arc::new(MuxPool::new(o))),
