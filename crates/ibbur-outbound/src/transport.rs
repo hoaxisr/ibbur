@@ -123,6 +123,7 @@ pub enum StreamTransport {
     Ws(WsConfig),
     HttpUpgrade(HttpUpgradeConfig),
     Grpc(GrpcConfig),
+    Http(crate::v2http::HttpConfig),
 }
 
 fn xhttp_endpoint(raw_host: &str, raw_path: &str) -> Result<(String, String, String)> {
@@ -221,6 +222,7 @@ impl StreamTransport {
         match self {
             StreamTransport::Xhttp(_) | StreamTransport::Grpc(_) => Some("h2"),
             StreamTransport::Ws(_) | StreamTransport::HttpUpgrade(_) => Some("http/1.1"),
+            StreamTransport::Http(c) => c.h2.then_some("h2"),
             StreamTransport::None => None,
         }
     }
@@ -331,6 +333,13 @@ impl StreamTransport {
                 ),
                 service_name: go_path_escape(tr.service_name.as_deref().unwrap_or("")),
             })),
+            "http" => Ok(StreamTransport::Http(
+                crate::v2http::HttpConfig::from_config(
+                    tr,
+                    tls.is_some_and(|t| t.enabled),
+                    default_host,
+                )?,
+            )),
             other => bail!("unsupported transport type '{other}'"),
         }
     }
@@ -405,6 +414,23 @@ impl StreamTransport {
             .with_context(|| format!("{label} transport handshake failed"))?;
             return Ok((s, 0));
         }
+        if let StreamTransport::Http(cfg) = self
+            && cfg.h2
+        {
+            let send = crate::v2http::pooled(&cfg.pool, || async {
+                let tcp = crate::direct::dial_tcp_stream(server, opts)
+                    .await
+                    .with_context(|| format!("{label} dial server {server}"))?;
+                security
+                    .wrap_stream_with_resolver(tcp, Some(opts), timeout, label)
+                    .await
+            });
+            let s = tokio::time::timeout(timeout, async { cfg.h2_open(send.await?).await })
+                .await
+                .context("HTTP/2 handshake timeout")?
+                .with_context(|| format!("{label} transport handshake failed"))?;
+            return Ok((s, 0));
+        }
         let tcp = crate::direct::dial_tcp_stream(server, opts)
             .await
             .with_context(|| format!("{label} dial server {server}"))?;
@@ -442,6 +468,13 @@ impl StreamTransport {
                     .context("gRPC handshake timeout")??;
                 Ok((s, 0))
             }
+            StreamTransport::Http(cfg) => Ok((
+                Box::new(crate::sip003::Framed::new(
+                    stream,
+                    crate::v2http::H1Codec::new(cfg.h1_head()),
+                )),
+                0,
+            )),
         }
     }
 }
@@ -905,7 +938,7 @@ fn strip_ed_query_param(raw: &str) -> (String, Option<usize>) {
     (raw.to_string(), None)
 }
 
-fn normalize_http_path(p: &str) -> Result<String> {
+pub(crate) fn normalize_http_path(p: &str) -> Result<String> {
     let trimmed = p.trim();
     if trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
         bail!("invalid whitespace or control char in HTTP transport path '{p}'");
@@ -954,9 +987,9 @@ pub(crate) fn validate_header_val(name: &str, v: &str) -> Result<()> {
     Ok(())
 }
 
-type ExtractedHeaders = (Option<String>, Vec<(String, String)>);
+pub(crate) type ExtractedHeaders = (Option<String>, Vec<(String, String)>);
 
-fn extract_headers(
+pub(crate) fn extract_headers(
     map: &HashMap<String, ibbur_proto::config::StringOrVec>,
 ) -> Result<ExtractedHeaders> {
     let mut host = None;
@@ -2145,6 +2178,65 @@ pub(crate) mod tests {
         assert!(!flag(
             serde_json::json!({"enabled": true, "public_key": pk, "support_x25519mlkem768": false})
         ));
+    }
+
+    #[tokio::test]
+    async fn http_transport_dials_http1_without_tls_and_pooled_h2_with_it() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = ibbur_proto::TargetAddr::from_host_port("127.0.0.1", port);
+        let tr: TransportConfig =
+            serde_json::from_value(serde_json::json!({"type": "http"})).unwrap();
+        let t = StreamTransport::from_config(Some(&tr), None, "127.0.0.1", port).unwrap();
+        assert_eq!(t.preferred_alpn(), None);
+        let opts = crate::direct::DialOptions::default();
+        let srv = tokio::spawn(async move {
+            let (mut c, _) = l.accept().await.unwrap();
+            let mut got = vec![0u8; 64];
+            let n = c.read(&mut got).await.unwrap();
+            got.truncate(n);
+            (got, l)
+        });
+        let (mut s, _) = t
+            .dial(&server, &StreamSecurity::None, &opts, "t", None)
+            .await
+            .unwrap();
+        s.write_all(b"abc").await.unwrap();
+        let (got, l) = srv.await.unwrap();
+        assert_eq!(got, b"PUT / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nabc");
+
+        let tls: TlsConfig = serde_json::from_value(serde_json::json!({"enabled": true})).unwrap();
+        let t2 = StreamTransport::from_config(Some(&tr), Some(&tls), "127.0.0.1", port).unwrap();
+        assert_eq!(t2.preferred_alpn(), Some("h2"));
+        let StreamTransport::Http(mut cfg) = t2 else {
+            panic!("not http")
+        };
+        assert!(cfg.h2);
+        cfg.path = "/h2".into();
+        let t2 = StreamTransport::Http(cfg);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let (c, _) = l.accept().await.unwrap();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut srv = h2::server::handshake(c).await.unwrap();
+                    while let Some(Ok((req, _resp))) = srv.accept().await {
+                        let _ = tx.send(req.uri().path().to_string());
+                    }
+                });
+            }
+        });
+        let _a = t2
+            .dial(&server, &StreamSecurity::None, &opts, "t", None)
+            .await
+            .unwrap();
+        let _b = t2
+            .dial(&server, &StreamSecurity::None, &opts, "t", None)
+            .await
+            .unwrap();
+        assert_eq!(rx.recv().await.unwrap(), "/h2");
+        assert_eq!(rx.recv().await.unwrap(), "/h2");
     }
 
     pub(crate) async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin>(srv: &mut S) -> String {

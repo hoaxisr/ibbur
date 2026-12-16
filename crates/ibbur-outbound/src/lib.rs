@@ -27,6 +27,7 @@ pub mod trojan;
 pub mod trusttunnel;
 pub mod tuic;
 pub mod uot;
+mod v2http;
 pub mod vless;
 pub mod vmess;
 pub mod wireguard;

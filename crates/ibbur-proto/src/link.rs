@@ -228,8 +228,28 @@ fn xhttp_extra_headers(
 
 fn build_transport_from_params(params: &HashMap<String, String>) -> Option<TransportField> {
     let net_type = param(params, "type").unwrap_or("tcp").to_ascii_lowercase();
+    let http = |default_method: Option<&str>| {
+        Some(TransportField::Config(Box::new(TransportConfig {
+            transport_type: "http".to_string(),
+            host: param(params, "host")
+                .map(|h| StringOrVec(vec![h.to_string()]))
+                .unwrap_or_default(),
+            path: param(params, "path").map(str::to_string),
+            method: param(params, "method")
+                .map(|m| m.trim().to_ascii_uppercase())
+                .filter(|m| !m.is_empty())
+                .or(default_method.map(str::to_string)),
+            ..Default::default()
+        })))
+    };
     match net_type.as_str() {
+        "tcp" | "raw"
+            if param(params, "headertype").is_some_and(|h| h.eq_ignore_ascii_case("http")) =>
+        {
+            http(Some("GET"))
+        }
         "" | "tcp" | "raw" | "none" => None,
+        "h2" | "http" => http(None),
         "ws" | "websocket" => {
             let mut headers = HashMap::new();
             if let Some(h) = param(params, "host") {
@@ -2232,6 +2252,47 @@ mod tests {
         assert!(
             format!("{e:#}").contains("finalmask: mask \"header-custom\" is not supported"),
             "{e:#}"
+        );
+    }
+
+    #[test]
+    fn http_and_header_obfuscation_links_become_the_http_transport() {
+        let tr = |q: &str| {
+            let o = parse_proxy_link(
+                &format!("vless://8f7d3b1a-2c4e-4f60-9a81-b5d7e6c30124@10.0.0.1:443?{q}#n"),
+                None,
+            )
+            .unwrap()
+            .remove(0)
+            .outbound;
+            match o.transport {
+                Some(TransportField::Config(t)) => (t.transport_type, t.host.0, t.path, t.method),
+                _ => panic!("no transport for {q}"),
+            }
+        };
+        for net in ["h2", "http"] {
+            assert_eq!(
+                tr(&format!("type={net}&security=tls&host=h.test&path=%2Fp")),
+                (
+                    "http".to_string(),
+                    vec!["h.test".to_string()],
+                    Some("/p".to_string()),
+                    None
+                )
+            );
+        }
+        assert_eq!(
+            tr("type=tcp&headerType=http&host=h.test&path=%2Fp"),
+            (
+                "http".to_string(),
+                vec!["h.test".to_string()],
+                Some("/p".to_string()),
+                Some("GET".to_string())
+            )
+        );
+        assert_eq!(
+            tr("type=http&security=tls&method=post").3,
+            Some("POST".to_string())
         );
     }
 

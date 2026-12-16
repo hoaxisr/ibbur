@@ -905,6 +905,39 @@ impl AsyncWrite for SettingsSniff {
     }
 }
 
+pub(crate) fn poll_h2_write(
+    send: &mut SendStream<Bytes>,
+    cx: &mut TaskContext<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    let chunk_len = buf.len().min(16_384);
+    loop {
+        send.reserve_capacity(chunk_len);
+        match send.poll_capacity(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(None) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "H2 send stream closed",
+                )));
+            }
+            Poll::Ready(Some(Err(e))) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    e.to_string(),
+                )));
+            }
+            Poll::Ready(Some(Ok(0))) => continue,
+            Poll::Ready(Some(Ok(cap))) => {
+                let n = cap.min(chunk_len);
+                send.send_data(Bytes::copy_from_slice(&buf[..n]), false)
+                    .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
+                return Poll::Ready(Ok(n));
+            }
+        }
+    }
+}
+
 struct XhttpStream {
     send: UpWrite,
     read: DownRead,
@@ -931,35 +964,9 @@ impl AsyncWrite for XhttpStream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let send = match &mut this.send {
-            UpWrite::H1(w) => return Pin::new(w).poll_write(cx, buf),
-            UpWrite::H2(s) => s,
-        };
-        let chunk_len = buf.len().min(16_384);
-        loop {
-            send.reserve_capacity(chunk_len);
-            match send.poll_capacity(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        "H2 send stream closed",
-                    )));
-                }
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        e.to_string(),
-                    )));
-                }
-                Poll::Ready(Some(Ok(0))) => continue,
-                Poll::Ready(Some(Ok(cap))) => {
-                    let n = cap.min(chunk_len);
-                    send.send_data(Bytes::copy_from_slice(&buf[..n]), false)
-                        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-                    return Poll::Ready(Ok(n));
-                }
-            }
+        match &mut this.send {
+            UpWrite::H1(w) => Pin::new(w).poll_write(cx, buf),
+            UpWrite::H2(s) => poll_h2_write(s, cx, buf),
         }
     }
 
@@ -1108,7 +1115,8 @@ impl AsyncWrite for H2PacketUp {
     }
 }
 
-struct H2ReadState {
+pub(crate) struct H2ReadState {
+    status_err: fn(http::StatusCode) -> Option<io::Error>,
     resp_fut: Option<Pin<Box<h2::client::ResponseFuture>>>,
     recv: Option<RecvStream>,
     rx_chunk: Bytes,
@@ -1119,7 +1127,22 @@ struct H2ReadState {
 
 impl H2ReadState {
     fn new(resp_fut: h2::client::ResponseFuture) -> Self {
+        Self::with_status_check(resp_fut, |status| {
+            (!status.is_success()).then(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("XHTTP server returned HTTP {status}"),
+                )
+            })
+        })
+    }
+
+    pub(crate) fn with_status_check(
+        resp_fut: h2::client::ResponseFuture,
+        status_err: fn(http::StatusCode) -> Option<io::Error>,
+    ) -> Self {
         Self {
+            status_err,
             resp_fut: Some(Box::pin(resp_fut)),
             recv: None,
             rx_chunk: Bytes::new(),
@@ -1129,7 +1152,7 @@ impl H2ReadState {
         }
     }
 
-    fn poll_read(
+    pub(crate) fn poll_read(
         &mut self,
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
@@ -1175,12 +1198,9 @@ impl H2ReadState {
                 }
                 Poll::Ready(Ok(resp)) => {
                     self.resp_fut = None;
-                    if !resp.status().is_success() {
+                    if let Some(e) = (self.status_err)(resp.status()) {
                         self.read_eof = true;
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("XHTTP server returned HTTP {}", resp.status()),
-                        )));
+                        return Poll::Ready(Err(e));
                     }
                     self.recv = Some(resp.into_body());
                 }
