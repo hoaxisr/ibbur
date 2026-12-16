@@ -32,7 +32,6 @@ const MAX_TCP_PDU: usize = 32_768;
 const PACKET_OVERHEAD: usize = MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN + MIERU_TAG_LEN; // 88
 const MAX_UDP_WINDOW: u16 = 512;
 const MAX_UDP_RECV_BUF: usize = 1024;
-const UNDERLAY_IDLE_TTL_SECS: u64 = 60;
 
 #[inline]
 fn seq_lt(a: u32, b: u32) -> bool {
@@ -124,7 +123,8 @@ pub struct MieruOutbound {
     transport: MieruTransport,
     username: String,
     hashed_password: [u8; 32],
-    max_sessions_per_underlay: usize,
+    factor: usize,
+    idle_time: Duration,
     mtu: usize,
     shape: Arc<crate::mieru_tp::Shape>,
     dial_opts: DialOptions,
@@ -154,6 +154,187 @@ impl UnderlayHandle {
             UnderlayHandle::Udp(u) => u.evict_from_pool(),
         }
     }
+}
+
+pub(crate) struct Sched {
+    st: std::sync::Mutex<SchedState>,
+    in_bytes: AtomicU64,
+    out_bytes: AtomicU64,
+}
+
+#[derive(Default)]
+struct SchedState {
+    pending: i64,
+    last: Option<tokio::time::Instant>,
+    disable: Option<tokio::time::Instant>,
+}
+
+impl Sched {
+    fn new() -> Self {
+        Self {
+            st: Default::default(),
+            in_bytes: AtomicU64::new(0),
+            out_bytes: AtomicU64::new(0),
+        }
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, SchedState> {
+        self.st.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn inc_pending(&self) -> bool {
+        let mut st = self.lock();
+        let now = tokio::time::Instant::now();
+        if st.disable.is_some_and(|d| now > d) {
+            return false;
+        }
+        st.pending += 1;
+        st.last = Some(now);
+        true
+    }
+    fn dec_pending(&self) {
+        let mut st = self.lock();
+        st.pending -= 1;
+        st.last = Some(tokio::time::Instant::now());
+    }
+    fn is_disabled(&self) -> bool {
+        self.lock()
+            .disable
+            .is_some_and(|d| tokio::time::Instant::now() > d)
+    }
+    fn idle(&self, t: Duration) -> bool {
+        let st = self.lock();
+        let now = tokio::time::Instant::now();
+        let since = |i: Option<tokio::time::Instant>| {
+            i.map_or(Duration::MAX, |i| now.saturating_duration_since(i))
+        };
+        st.disable.is_some_and(|d| d + t < now) && since(st.last) > t
+    }
+    fn try_disable_idle(&self, t: Duration) -> bool {
+        let mut st = self.lock();
+        let now = tokio::time::Instant::now();
+        if st.disable.is_some() || st.pending > 0 {
+            return false;
+        }
+        if st
+            .last
+            .is_some_and(|l| now.saturating_duration_since(l) < t)
+        {
+            return false;
+        }
+        st.disable = Some(now);
+        true
+    }
+    fn set_remaining(&self, d: Duration) {
+        let mut st = self.lock();
+        if st.disable.is_none() {
+            st.disable = Some(tokio::time::Instant::now() + d);
+        }
+    }
+}
+
+struct Counted<T> {
+    inner: T,
+    sched: Arc<Sched>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Counted<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let r = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let n = (buf.filled().len() - before) as u64;
+        self.sched.in_bytes.fetch_add(n, Ordering::Relaxed);
+        r
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Counted<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let r = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = r {
+            self.sched.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        }
+        r
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+trait PoolUnderlay {
+    fn sched(&self) -> &Sched;
+    fn session_count(&self) -> usize;
+    fn usable(&self) -> bool;
+    fn evict_from_pool(&self);
+}
+
+macro_rules! pool_underlay {
+    ($t:ty) => {
+        impl PoolUnderlay for $t {
+            fn sched(&self) -> &Sched {
+                &self.sched
+            }
+            fn session_count(&self) -> usize {
+                <$t>::session_count(self)
+            }
+            fn usable(&self) -> bool {
+                self.is_pool_eligible()
+            }
+            fn evict_from_pool(&self) {
+                <$t>::evict_from_pool(self)
+            }
+        }
+    };
+}
+
+pool_underlay!(TcpUnderlay);
+pool_underlay!(UdpUnderlay);
+
+fn pick_index(len: usize, factor: usize, n: usize) -> Option<usize> {
+    (n < len * factor).then(|| n / factor)
+}
+
+fn pick_underlay<U: PoolUnderlay>(pool: &[Arc<U>], factor: usize) -> Option<Arc<U>> {
+    let active: Vec<&Arc<U>> = pool
+        .iter()
+        .filter(|u| u.usable() && !u.sched().is_disabled())
+        .collect();
+    let mut r = [0u8; 8];
+    let _ = random_bytes(&mut r);
+    let n = (u64::from_le_bytes(r) % (active.len() * factor + 1) as u64) as usize;
+    pick_index(active.len(), factor, n).map(|i| Arc::clone(active[i]))
+}
+
+fn clean_pool<U: PoolUnderlay>(pool: &mut Vec<Arc<U>>, factor: usize, idle: Duration) {
+    let limit = (512u64 * 1024 * 1024) << factor;
+    pool.retain(|u| {
+        if !u.usable() {
+            return false;
+        }
+        let sched = u.sched();
+        let keep = !(u.session_count() == 0 && sched.idle(idle));
+        if !keep {
+            u.evict_from_pool();
+        }
+        if u.session_count() == 0 {
+            sched.try_disable_idle(idle);
+        }
+        if sched.in_bytes.load(Ordering::Relaxed) > limit
+            || sched.out_bytes.load(Ordering::Relaxed) > limit
+        {
+            sched.set_remaining(Duration::ZERO);
+        }
+        keep
+    });
 }
 
 impl MieruOutbound {
@@ -239,13 +420,6 @@ impl MieruOutbound {
         }
         let hashed_password = hash_password(password.as_bytes(), username.as_bytes());
 
-        let max_sessions_per_underlay = match cfg.multiplexing.as_deref() {
-            Some("MULTIPLEXING_OFF") => 1,
-            Some("MULTIPLEXING_MIDDLE") => 32,
-            Some("MULTIPLEXING_HIGH") => 64,
-            _ => 16,
-        };
-
         let mut pattern = crate::mieru_tp::Pattern::default();
         if let Some(tp) = cfg.traffic_pattern.as_deref().filter(|s| !s.is_empty()) {
             pattern = crate::mieru_tp::decode(tp).map_err(|e| {
@@ -274,7 +448,15 @@ impl MieruOutbound {
             transport,
             username,
             hashed_password,
-            max_sessions_per_underlay,
+            factor: match cfg.multiplexing.as_deref() {
+                Some("MULTIPLEXING_OFF") => 0,
+                Some("MULTIPLEXING_MIDDLE") => 2,
+                Some("MULTIPLEXING_HIGH") => 3,
+                _ => 1,
+            },
+            idle_time: Duration::from_secs(
+                120 + crate::mieru_tp::fixed_int_v(61, &crate::mieru_tp::hostname()) as u64,
+            ),
             mtu,
             shape,
             dial_opts,
@@ -312,86 +494,67 @@ impl MieruOutbound {
         }
     }
 
+    async fn new_tcp_underlay(&self, epoch: u32) -> Result<Arc<TcpUnderlay>> {
+        let target = self.next_server_target();
+        let u = TcpUnderlay::connect(
+            &target,
+            &self.dial_opts,
+            self.username.clone(),
+            self.hashed_password,
+            Arc::clone(&self.shape),
+            epoch,
+        )
+        .await?;
+        if self.net_epoch.load(Ordering::Acquire) == epoch {
+            self.tcp_underlays.lock().await.push(Arc::clone(&u));
+        }
+        Ok(u)
+    }
+
+    async fn new_udp_underlay(&self, epoch: u32) -> Result<Arc<UdpUnderlay>> {
+        let target = self.next_server_target();
+        let u = UdpUnderlay::connect(
+            &target,
+            &self.dial_opts,
+            self.username.clone(),
+            self.hashed_password,
+            self.mtu,
+            Arc::clone(&self.shape),
+            epoch,
+        )
+        .await?;
+        if self.net_epoch.load(Ordering::Acquire) == epoch {
+            self.udp_underlays.lock().await.push(Arc::clone(&u));
+        }
+        Ok(u)
+    }
+
     async fn open_tcp_session(
         &self,
         initial_payload: Vec<u8>,
     ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        let underlay = if self.max_sessions_per_underlay <= 1 {
-            // MULTIPLEXING_OFF: dial directly without holding the pool lock across connect.
-            let target = self.next_server_target();
-            TcpUnderlay::connect(
-                &target,
-                &self.dial_opts,
-                self.username.clone(),
-                self.hashed_password,
-                Arc::clone(&self.shape),
-                dial_epoch,
-            )
-            .await?
-        } else {
-            let candidate = {
-                let mut pool = self.tcp_underlays.lock().await;
-                let now = unix_now_secs();
-                let mut idle_kept = 0usize;
-                pool.retain(|u| {
-                    if !u.is_pool_eligible() || u.epoch != dial_epoch {
-                        return false;
-                    }
-                    if u.session_count() == 0 {
-                        if now.saturating_sub(u.last_rx_secs()) > UNDERLAY_IDLE_TTL_SECS
-                            || idle_kept >= 1
-                        {
-                            return false;
-                        }
-                        idle_kept += 1;
-                    }
-                    true
-                });
-                // Prefer packing onto existing non-full underlays so excess ones drain and get pruned.
-                pool.iter()
-                    .filter(|u| u.session_count() < self.max_sessions_per_underlay)
-                    .max_by_key(|u| u.session_count())
-                    .cloned()
-            };
-            if let Some(u) = candidate {
-                u
-            } else {
-                // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
-                // self-deadlock `tcp_underlays`.
-                let target = self.next_server_target();
-                let u = TcpUnderlay::connect(
-                    &target,
-                    &self.dial_opts,
-                    self.username.clone(),
-                    self.hashed_password,
-                    Arc::clone(&self.shape),
-                    dial_epoch,
-                )
-                .await?;
-                let mut pool = self.tcp_underlays.lock().await;
-                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-                pool.retain(|x| x.is_pool_eligible() && x.epoch == cur_epoch);
-                if cur_epoch == dial_epoch {
-                    pool.push(Arc::clone(&u));
-                }
-                u
-            }
+        let epoch = self.net_epoch.load(Ordering::Acquire);
+        let picked = {
+            let mut pool = self.tcp_underlays.lock().await;
+            pool.retain(|u| u.epoch == epoch);
+            clean_pool(&mut pool, self.factor, self.idle_time);
+            pick_underlay(&pool, self.factor)
         };
-
+        let mut underlay = match picked {
+            Some(u) => u,
+            None => self.new_tcp_underlay(epoch).await?,
+        };
+        if !underlay.sched.inc_pending() {
+            underlay = self.new_tcp_underlay(epoch).await?;
+            underlay.sched.inc_pending();
+        }
         let rx_before = underlay.rx_count();
         let sid = self.alloc_session_id();
-        let sess = match underlay
+        let res = underlay
             .create_session(sid, initial_payload, self.dial_opts.connect_timeout)
-            .await
-        {
-            Ok(s) => s,
-            Err(e) => {
-                // Evict wedged/blackholed underlay from pool without tearing down live siblings.
-                underlay.evict_from_pool();
-                return Err(e);
-            }
-        };
+            .await;
+        underlay.sched.dec_pending();
+        let sess = res.inspect_err(|_| underlay.evict_from_pool())?;
         Ok((
             Box::new(sess) as ProxyStream,
             UnderlayHandle::Tcp(underlay),
@@ -403,72 +566,26 @@ impl MieruOutbound {
         &self,
         initial_payload: Vec<u8>,
     ) -> Result<(ProxyStream, UnderlayHandle, u64)> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        let underlay = if self.max_sessions_per_underlay <= 1 {
-            let target = self.next_server_target();
-            UdpUnderlay::connect(
-                &target,
-                &self.dial_opts,
-                self.username.clone(),
-                self.hashed_password,
-                self.mtu,
-                Arc::clone(&self.shape),
-                dial_epoch,
-            )
-            .await?
-        } else {
-            let candidate = {
-                let mut pool = self.udp_underlays.lock().await;
-                let now = unix_now_secs();
-                let mut idle_kept = 0usize;
-                pool.retain(|u| {
-                    if !u.is_pool_eligible() || u.epoch != dial_epoch {
-                        return false;
-                    }
-                    if u.session_count() == 0 {
-                        if now.saturating_sub(u.last_rx_secs()) > UNDERLAY_IDLE_TTL_SECS
-                            || idle_kept >= 1
-                        {
-                            return false;
-                        }
-                        idle_kept += 1;
-                    }
-                    true
-                });
-                pool.iter()
-                    .filter(|u| u.session_count() < self.max_sessions_per_underlay)
-                    .max_by_key(|u| u.session_count())
-                    .cloned()
-            };
-            if let Some(u) = candidate {
-                u
-            } else {
-                // Connect outside the pool lock so a cyclic `domain_resolver` detour cannot
-                // self-deadlock `udp_underlays`.
-                let target = self.next_server_target();
-                let u = UdpUnderlay::connect(
-                    &target,
-                    &self.dial_opts,
-                    self.username.clone(),
-                    self.hashed_password,
-                    self.mtu,
-                    Arc::clone(&self.shape),
-                    dial_epoch,
-                )
-                .await?;
-                let mut pool = self.udp_underlays.lock().await;
-                let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-                pool.retain(|x| x.is_pool_eligible() && x.epoch == cur_epoch);
-                if cur_epoch == dial_epoch {
-                    pool.push(Arc::clone(&u));
-                }
-                u
-            }
+        let epoch = self.net_epoch.load(Ordering::Acquire);
+        let picked = {
+            let mut pool = self.udp_underlays.lock().await;
+            pool.retain(|u| u.epoch == epoch);
+            clean_pool(&mut pool, self.factor, self.idle_time);
+            pick_underlay(&pool, self.factor)
         };
-
+        let mut underlay = match picked {
+            Some(u) => u,
+            None => self.new_udp_underlay(epoch).await?,
+        };
+        if !underlay.sched.inc_pending() {
+            underlay = self.new_udp_underlay(epoch).await?;
+            underlay.sched.inc_pending();
+        }
         let rx_before = underlay.rx_count();
         let sid = self.alloc_session_id();
-        let sess = underlay.create_session(sid, initial_payload)?;
+        let res = underlay.create_session(sid, initial_payload);
+        underlay.sched.dec_pending();
+        let sess = res?;
         Ok((
             Box::new(sess) as ProxyStream,
             UnderlayHandle::Udp(underlay),
@@ -1184,12 +1301,12 @@ impl Drop for SessionRegGuard {
 
 struct TcpUnderlay {
     epoch: u32,
+    sched: Arc<Sched>,
     max_chunk: usize,
     writer_tx: mpsc::Sender<TcpOutFrame>,
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
     evicted: Arc<AtomicBool>,
-    last_rx: Arc<AtomicU64>,
     rx_count: Arc<AtomicU64>,
     stop_writer: Arc<Notify>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -1247,6 +1364,15 @@ impl TcpUnderlay {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        let sched = Arc::new(Sched::new());
+        let rx = Counted {
+            inner: rx,
+            sched: Arc::clone(&sched),
+        };
+        let tx = Counted {
+            inner: tx,
+            sched: Arc::clone(&sched),
+        };
         let now = unix_now_secs();
         let keys = derive_time_keys(&hashed_password, now);
         let tx_cipher =
@@ -1297,12 +1423,12 @@ impl TcpUnderlay {
 
         Arc::new(Self {
             epoch,
+            sched,
             max_chunk,
             writer_tx,
             sessions,
             alive,
             evicted,
-            last_rx,
             rx_count,
             stop_writer,
             reader_task,
@@ -1318,10 +1444,6 @@ impl TcpUnderlay {
 
     fn is_pool_eligible(&self) -> bool {
         self.is_alive() && !self.evicted.load(Ordering::Acquire)
-    }
-
-    fn last_rx_secs(&self) -> u64 {
-        self.last_rx.load(Ordering::Relaxed)
     }
 
     fn rx_count(&self) -> u64 {
@@ -1861,6 +1983,7 @@ struct CachedEpochKeys {
 
 struct UdpUnderlay {
     epoch: u32,
+    sched: Arc<Sched>,
     sock: Arc<UdpSocket>,
     username: String,
     hashed_password: [u8; 32],
@@ -1871,7 +1994,6 @@ struct UdpUnderlay {
     sessions: Arc<RwLock<HashMap<u32, mpsc::Sender<IncomingSeg>>>>,
     alive: Arc<AtomicBool>,
     evicted: Arc<AtomicBool>,
-    last_rx: Arc<AtomicU64>,
     rx_count: Arc<AtomicU64>,
     reader_task: tokio::task::JoinHandle<()>,
 }
@@ -1926,6 +2048,9 @@ impl UdpUnderlay {
         epoch: u32,
     ) -> Arc<Self> {
         let sock = Arc::new(sock);
+        let sched = Arc::new(Sched::new());
+        sched.set_remaining(Duration::from_secs(60));
+        let sched_bg = Arc::clone(&sched);
         let now = unix_now_secs();
         let key_cache = std::sync::Mutex::new(CachedEpochKeys {
             epoch: round_time_2min(now),
@@ -1953,6 +2078,7 @@ impl UdpUnderlay {
                 let Ok(n) = sock_bg.recv(&mut buf).await else {
                     break;
                 };
+                sched_bg.in_bytes.fetch_add(n as u64, Ordering::Relaxed);
                 if n < MIERU_NONCE_LEN + METADATA_LEN + MIERU_TAG_LEN {
                     continue;
                 }
@@ -2077,6 +2203,7 @@ impl UdpUnderlay {
 
         Arc::new(Self {
             epoch,
+            sched,
             sock,
             username,
             hashed_password,
@@ -2087,7 +2214,6 @@ impl UdpUnderlay {
             sessions,
             alive,
             evicted,
-            last_rx,
             rx_count,
             reader_task,
         })
@@ -2099,10 +2225,6 @@ impl UdpUnderlay {
 
     fn is_pool_eligible(&self) -> bool {
         self.is_alive() && !self.evicted.load(Ordering::Acquire)
-    }
-
-    fn last_rx_secs(&self) -> u64 {
-        self.last_rx.load(Ordering::Relaxed)
     }
 
     fn rx_count(&self) -> u64 {
@@ -2156,7 +2278,8 @@ impl UdpUnderlay {
             cipher.encrypt_with_nonce(&nonce, payload, &mut wire)?;
         }
         wire.extend_from_slice(&pad);
-        self.sock.send(&wire).await?;
+        let n = self.sock.send(&wire).await?;
+        self.sched.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2181,7 +2304,8 @@ impl UdpUnderlay {
             encode_low_entropy_ciphertext(&mut wire, from, le);
         }
         wire.extend_from_slice(&pad2);
-        self.sock.send(&wire).await?;
+        let n = self.sock.send(&wire).await?;
+        self.sched.out_bytes.fetch_add(n as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -4315,6 +4439,181 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn multiplexing_levels_map_to_the_reference_factors() {
+        for (level, want) in [
+            (None, 1),
+            (Some("MULTIPLEXING_DEFAULT"), 1),
+            (Some("MULTIPLEXING_OFF"), 0),
+            (Some("MULTIPLEXING_LOW"), 1),
+            (Some("MULTIPLEXING_MIDDLE"), 2),
+            (Some("MULTIPLEXING_HIGH"), 3),
+        ] {
+            let mut v = serde_json::json!({"type": "mieru", "tag": "m", "server": "203.0.113.10", "server_port": 443, "transport": "TCP", "username": "u", "password": "p"});
+            if let Some(l) = level {
+                v["multiplexing"] = l.into();
+            }
+            let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
+            let ob = MieruOutbound::from_config(&cfg, DialOptions::default()).unwrap();
+            assert_eq!(ob.factor, want, "{level:?}");
+            let host = crate::mieru_tp::hostname();
+            assert_eq!(
+                ob.idle_time,
+                Duration::from_secs(120 + crate::mieru_tp::fixed_int_v(61, &host) as u64)
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_underlay_is_drawn_at_random_weighted_by_the_factor() {
+        let all = |len: usize, factor: usize| {
+            (0..=len * factor)
+                .map(|n| pick_index(len, factor, n))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(all(2, 0), vec![None]);
+        assert_eq!(all(0, 3), vec![None]);
+        assert_eq!(all(2, 1), vec![Some(0), Some(1), None]);
+        assert_eq!(all(2, 2), vec![Some(0), Some(0), Some(1), Some(1), None]);
+        assert_eq!(all(1, 3), vec![Some(0), Some(0), Some(0), None]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_scheduler_disables_idle_underlays_like_the_reference() {
+        let idle = Duration::from_secs(10);
+        let s = Sched::new();
+        assert!(s.try_disable_idle(idle));
+        assert!(!s.try_disable_idle(idle));
+        assert!(!s.is_disabled());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(s.is_disabled());
+        assert!(!s.inc_pending());
+
+        let s = Sched::new();
+        assert!(s.inc_pending());
+        assert!(!s.try_disable_idle(idle));
+        s.dec_pending();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(!s.try_disable_idle(idle));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(s.try_disable_idle(idle));
+        assert!(!s.idle(idle));
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(s.idle(idle));
+
+        let s = Sched::new();
+        assert!(s.inc_pending());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(!s.try_disable_idle(idle));
+        s.set_remaining(Duration::ZERO);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        s.dec_pending();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(!s.idle(idle));
+        tokio::time::advance(Duration::from_secs(6)).await;
+        assert!(s.idle(idle));
+
+        let s = Sched::new();
+        s.set_remaining(Duration::from_secs(60));
+        s.set_remaining(Duration::from_secs(0));
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!s.is_disabled());
+        assert!(s.inc_pending());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(s.is_disabled());
+    }
+
+    fn pooled_tcp() -> (Arc<TcpUnderlay>, tokio::io::DuplexStream) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let hpw = hash_password(b"secret-pass", b"alice");
+        (
+            TcpUnderlay::from_io(cr, cw, "alice".to_string(), hpw),
+            server_io,
+        )
+    }
+
+    #[tokio::test]
+    async fn cleaning_disables_then_closes_idle_underlays_and_rotates_heavy_ones() {
+        let idle = Duration::from_secs(10);
+        let (u, _srv) = pooled_tcp();
+        let (busy, _srv2) = pooled_tcp();
+        let _sess = busy
+            .create_session(10, b"open".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        assert!(u.sched.inc_pending());
+        u.sched.dec_pending();
+        let mut pool = vec![Arc::clone(&u), Arc::clone(&busy)];
+        tokio::time::advance(Duration::from_secs(5)).await;
+        clean_pool(&mut pool, 1, idle);
+        assert_eq!(pool.len(), 2);
+        assert!(!u.sched.is_disabled());
+        tokio::time::advance(Duration::from_secs(6)).await;
+        clean_pool(&mut pool, 1, idle);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(u.sched.is_disabled());
+        assert!(!busy.sched.is_disabled());
+        assert_eq!(pool.len(), 2);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        clean_pool(&mut pool, 1, idle);
+        assert_eq!(pool.len(), 1);
+        assert!(Arc::ptr_eq(&pool[0], &busy));
+        assert!(!u.is_pool_eligible());
+
+        busy.sched.out_bytes.store(3 << 29, Ordering::Relaxed);
+        clean_pool(&mut pool, 2, idle);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(!busy.sched.is_disabled());
+        clean_pool(&mut pool, 1, idle);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(busy.sched.is_disabled());
+        assert_eq!(pool.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn underlays_count_their_wire_bytes() {
+        let (u, mut srv) = pooled_tcp();
+        let _sess = u
+            .create_session(10, b"open".to_vec(), Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut got = vec![0u8; 4096];
+        let n = srv.read(&mut got).await.unwrap();
+        assert!(n > 0);
+        let mut out = u.sched.out_bytes.load(Ordering::Relaxed) as usize;
+        for _ in 0..100 {
+            if out >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            out = u.sched.out_bytes.load(Ordering::Relaxed) as usize;
+        }
+        assert!(out >= n, "{out} < {n}");
+        srv.write_all(&[0u8; 300]).await.unwrap();
+        for _ in 0..100 {
+            if u.sched.in_bytes.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(u.sched.in_bytes.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn a_udp_underlay_stops_taking_sessions_when_its_key_expires() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect("127.0.0.1:9").await.unwrap();
+        let hpw = hash_password(b"p", b"u");
+        let u = UdpUnderlay::from_socket(sock, "u".into(), hpw, 1400);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!u.sched.is_disabled());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(u.sched.is_disabled());
     }
 
     #[test]
