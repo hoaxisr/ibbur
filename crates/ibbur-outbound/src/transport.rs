@@ -291,13 +291,7 @@ impl StreamTransport {
                     .map(|s| s.trim_matches(|c| c == ' ' || c == '\t'))
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| {
-                        if max_early_data > 0 {
-                            "Sec-WebSocket-Protocol".to_string()
-                        } else {
-                            String::new()
-                        }
-                    });
+                    .unwrap_or_default();
                 if !early_data_header_name.is_empty() {
                     validate_header_name(&early_data_header_name)?;
                 }
@@ -1046,27 +1040,40 @@ pub async fn connect_ws(
     sha1.update(WS_GUID.as_bytes());
     let expected_accept = base64::engine::general_purpose::STANDARD.encode(sha1.finalize());
 
+    let mut early_consumed = 0usize;
+    let mut path_ed = String::new();
+    let mut header_ed = String::new();
+    if cfg.max_early_data > 0
+        && let Some(ed) = early_data
+        && !ed.is_empty()
+    {
+        let take = ed.len().min(cfg.max_early_data);
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&ed[..take]);
+        if cfg.early_data_header_name.is_empty() {
+            path_ed = encoded;
+        } else {
+            header_ed = format!("{}: {}\r\n", cfg.early_data_header_name, encoded);
+        }
+        early_consumed = take;
+    }
+
     let mut req = String::with_capacity(512);
     req.push_str(&format!(
-        "GET {} HTTP/1.1\r\n\
+        "GET {}{} HTTP/1.1\r\n\
          Host: {}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Key: {}\r\n\
          Sec-WebSocket-Version: 13\r\n",
-        cfg.path, cfg.host, ws_key
+        cfg.path, path_ed, cfg.host, ws_key
     ));
-
-    let mut early_consumed = 0usize;
-    if cfg.max_early_data > 0
-        && !cfg.early_data_header_name.is_empty()
-        && let Some(ed) = early_data
-        && !ed.is_empty()
+    req.push_str(&header_ed);
+    if !cfg
+        .headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
     {
-        let take = ed.len().min(cfg.max_early_data).min(2048);
-        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&ed[..take]);
-        req.push_str(&format!("{}: {}\r\n", cfg.early_data_header_name, encoded));
-        early_consumed = take;
+        req.push_str("User-Agent: Go-http-client/1.1\r\n");
     }
 
     for (k, v) in &cfg.headers {
@@ -1582,7 +1589,7 @@ pub async fn connect_httpupgrade(
         cfg.path, cfg.host
     );
     if !has_ua {
-        req.push_str("User-Agent: Mozilla/5.0\r\n");
+        req.push_str("User-Agent: Go-http-client/1.1\r\n");
     }
     for (k, v) in &cfg.headers {
         req.push_str(&format!("{k}: {v}\r\n"));
@@ -2171,6 +2178,96 @@ mod tests {
             *b ^= mask[i & 3];
         }
         (opcode, body)
+    }
+
+    async fn ws_request_head(tr: serde_json::Value, early: &[u8]) -> (String, usize) {
+        let tr: TransportConfig = serde_json::from_value(tr).unwrap();
+        let StreamTransport::Ws(cfg) =
+            StreamTransport::from_config(Some(&tr), None, "srv.example").unwrap()
+        else {
+            panic!("not ws")
+        };
+        let (mut srv, cli) = tokio::io::duplex(65_536);
+        let server = tokio::spawn(async move {
+            let (head, _) = read_http_upgrade_headers(&mut srv).await.unwrap();
+            let key = head
+                .split("\r\n")
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .unwrap();
+            let mut sha1 = Sha1::new();
+            sha1.update(key.as_bytes());
+            sha1.update(WS_GUID.as_bytes());
+            let accept = base64::engine::general_purpose::STANDARD.encode(sha1.finalize());
+            srv.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())
+                .await
+                .unwrap();
+            (head, srv)
+        });
+        let (_ws, consumed) = connect_ws(Box::new(cli), &cfg, Some(early)).await.unwrap();
+        (server.await.unwrap().0, consumed)
+    }
+
+    #[tokio::test]
+    async fn ws_early_data_without_a_header_name_is_appended_to_the_path() {
+        let early = vec![0xABu8; 3000];
+        let (head, consumed) = ws_request_head(
+            serde_json::json!({"type": "ws", "path": "/ws", "max_early_data": 4096}),
+            &early,
+        )
+        .await;
+        let ed = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&early);
+        assert!(
+            head.starts_with(&format!("GET /ws{ed} HTTP/1.1\r\n")),
+            "{head}"
+        );
+        assert!(!head.to_ascii_lowercase().contains("sec-websocket-protocol"));
+        assert_eq!(consumed, 3000);
+    }
+
+    #[tokio::test]
+    async fn ws_sends_the_go_user_agent_unless_one_is_configured() {
+        let (head, _) =
+            ws_request_head(serde_json::json!({"type": "ws", "path": "/ws"}), b"").await;
+        assert!(
+            head.split("\r\n")
+                .any(|l| l == "User-Agent: Go-http-client/1.1"),
+            "{head}"
+        );
+        let (head, _) = ws_request_head(
+            serde_json::json!({"type": "ws", "path": "/ws", "headers": {"User-Agent": "Mine"}}),
+            b"",
+        )
+        .await;
+        assert_eq!(head.matches("User-Agent:").count(), 1, "{head}");
+        assert!(head.contains("User-Agent: Mine"));
+    }
+
+    #[tokio::test]
+    async fn httpupgrade_sends_the_go_user_agent_by_default() {
+        let (mut srv, cli) = tokio::io::duplex(4096);
+        let cfg = HttpUpgradeConfig {
+            host: "up.example.com".to_string(),
+            path: "/t".to_string(),
+            headers: vec![],
+        };
+        let t = tokio::spawn(async move {
+            let (head, _) = read_http_upgrade_headers(&mut srv).await.unwrap();
+            srv.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+                .await
+                .unwrap();
+            (head, srv)
+        });
+        let _s = connect_httpupgrade(Box::new(cli), &cfg).await.unwrap();
+        let head = t.await.unwrap().0;
+        assert!(
+            head.split("\r\n")
+                .any(|l| l == "User-Agent: Go-http-client/1.1"),
+            "{head}"
+        );
     }
 
     #[tokio::test]
