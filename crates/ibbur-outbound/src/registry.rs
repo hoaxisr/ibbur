@@ -399,11 +399,14 @@ impl OutboundRegistry {
     pub fn snapshot_one(&self, tag: &str) -> Option<ProxySnapshot> {
         let ob = self.get(tag)?;
         let hist = self
-            .history
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(tag)
-            .cloned()
+            .real_tag(tag)
+            .and_then(|leaf| {
+                self.history
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&leaf)
+                    .cloned()
+            })
             .unwrap_or_default();
         Some(ProxySnapshot {
             name: ob.tag().to_string(),
@@ -413,6 +416,17 @@ impl OutboundRegistry {
             all: ob.all_members(),
             history: hist,
         })
+    }
+
+    fn real_tag(&self, tag: &str) -> Option<String> {
+        let mut cur = tag.to_string();
+        for _ in 0..=self.order.len() {
+            match self.get(&cur)?.selected() {
+                Some(next) => cur = next,
+                None => return Some(cur),
+            }
+        }
+        None
     }
 
     pub fn snapshot_all(&self) -> HashMap<String, ProxySnapshot> {
@@ -543,9 +557,13 @@ impl OutboundRegistry {
         let mut out = HashMap::new();
         let _ = tokio::time::timeout(budget, async {
             while let Some(r) = probes.join_next().await {
-                if let Ok((m, Ok(ms))) = r {
-                    record_delay_history(&self.history, &m, ms);
-                    out.insert(m, ms);
+                match r {
+                    Ok((m, Ok(ms))) => {
+                        record_delay_history(&self.history, &m, ms);
+                        out.insert(m, ms);
+                    }
+                    Ok((m, Err(_))) => forget_delay_history(&self.history, &m),
+                    Err(_) => {}
                 }
             }
         })
@@ -557,9 +575,17 @@ impl OutboundRegistry {
         let ob = self
             .get(tag)
             .ok_or_else(|| anyhow::anyhow!("proxy '{tag}' not found"))?;
-        let ms = probe_outbound_delay(ob, url, timeout_ms).await?;
-        record_delay_history(&self.history, tag, ms);
-        Ok(ms)
+        let leaf = self.real_tag(tag).unwrap_or_else(|| tag.to_string());
+        match probe_outbound_delay(ob, url, timeout_ms).await {
+            Ok(ms) => {
+                record_delay_history(&self.history, &leaf, ms);
+                Ok(ms)
+            }
+            Err(e) => {
+                forget_delay_history(&self.history, &leaf);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -575,14 +601,22 @@ pub(crate) fn record_delay_history(
     ms: u32,
 ) {
     if let Ok(mut h) = history.write() {
-        let entry = h.entry(tag.to_string()).or_default();
-        entry.push(DelayHistoryEntry {
-            time: format_rfc3339_utc_now(),
-            delay: ms,
-        });
-        if entry.len() > 10 {
-            entry.remove(0);
-        }
+        h.insert(
+            tag.to_string(),
+            vec![DelayHistoryEntry {
+                time: format_rfc3339_utc_now(),
+                delay: ms,
+            }],
+        );
+    }
+}
+
+pub(crate) fn forget_delay_history(
+    history: &RwLock<HashMap<String, Vec<DelayHistoryEntry>>>,
+    tag: &str,
+) {
+    if let Ok(mut h) = history.write() {
+        h.remove(tag);
     }
 }
 
@@ -1214,6 +1248,97 @@ mod tests {
         assert_eq!(keys, ["a", "b"]);
         assert!(reg.test_group_delay("a", &url, 3000).await.is_none());
         assert!(reg.test_group_delay("nope", &url, 3000).await.is_none());
+    }
+
+    async fn web_204() -> String {
+        let web = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = web.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = web.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 1024];
+                    let _ = s.read(&mut b).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{port}/generate_204")
+    }
+
+    fn dead_url() -> String {
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        format!("http://127.0.0.1:{port}/generate_204")
+    }
+
+    fn history_registry() -> Arc<OutboundRegistry> {
+        let cfg: Config = serde_json::from_str(
+            r#"{"outbounds":[
+                {"type":"direct","tag":"a"},
+                {"type":"direct","tag":"b"},
+                {"type":"selector","tag":"inner","outbounds":["a","b"]},
+                {"type":"selector","tag":"outer","outbounds":["inner","b"]}
+            ]}"#,
+        )
+        .unwrap();
+        OutboundRegistry::from_config(&cfg).unwrap()
+    }
+
+    #[tokio::test]
+    async fn delay_history_keeps_only_the_latest_result_and_a_failure_clears_it() {
+        let reg = history_registry();
+        let (live, dead) = (web_204().await, dead_url());
+        reg.test_delay("a", &live, 3000).await.unwrap();
+        let second = reg.test_delay("a", &live, 3000).await.unwrap();
+        let h = reg.snapshot_one("a").unwrap().history;
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].delay, second);
+        assert!(reg.test_delay("a", &dead, 3000).await.is_err());
+        assert!(reg.snapshot_one("a").unwrap().history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn group_snapshot_shows_the_history_of_its_selected_leaf() {
+        let reg = history_registry();
+        let live = web_204().await;
+        let ms = reg.test_delay("a", &live, 3000).await.unwrap();
+        for tag in ["inner", "outer"] {
+            let h = reg.snapshot_one(tag).unwrap().history;
+            assert_eq!(h.len(), 1, "{tag}");
+            assert_eq!(h[0].delay, ms, "{tag}");
+        }
+        assert!(reg.snapshot_one("b").unwrap().history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_group_delay_clears_the_history_of_its_members() {
+        let reg = history_registry();
+        let (live, dead) = (web_204().await, dead_url());
+        reg.test_delay("a", &live, 3000).await.unwrap();
+        reg.test_delay("b", &live, 3000).await.unwrap();
+        let got = reg.test_group_delay("inner", &dead, 3000).await.unwrap();
+        assert!(got.is_empty());
+        assert!(reg.snapshot_one("a").unwrap().history.is_empty());
+        assert!(reg.snapshot_one("b").unwrap().history.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_urltest_probe_clears_the_history_of_its_members() {
+        let (live, dead) = (web_204().await, dead_url());
+        let cfg: Config = serde_json::from_str(&format!(
+            r#"{{"outbounds":[
+                {{"type":"direct","tag":"a"}},
+                {{"type":"urltest","tag":"auto","outbounds":["a"],"url":"{dead}"}}
+            ]}}"#
+        ))
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        reg.test_delay("a", &live, 3000).await.unwrap();
+        reg.test_group_delay("auto", &dead, 3000).await.unwrap();
+        assert!(reg.snapshot_one("a").unwrap().history.is_empty());
     }
 
     #[tokio::test]

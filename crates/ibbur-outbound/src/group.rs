@@ -10,7 +10,9 @@ use tokio::task::JoinHandle;
 use ibbur_proto::traits::OutboundRef;
 use ibbur_proto::{BoxFuture, L3Channel, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::registry::{DelayHistoryEntry, probe_outbound_delay, record_delay_history};
+use crate::registry::{
+    DelayHistoryEntry, forget_delay_history, probe_outbound_delay, record_delay_history,
+};
 
 const MAX_GROUP_DEPTH: usize = 8;
 pub const DEFAULT_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
@@ -683,6 +685,7 @@ impl AutoGroupOutbound {
                             .entry(member_tag.clone())
                             .or_insert(0);
                         *fails = (*fails).max(FAILOVER_THRESHOLD);
+                        forget_delay_history(&self.history, &member_tag);
                         log::debug!("group '{}' probe '{}' failed: {e:#}", self.tag, member_tag);
                     }
                 }
