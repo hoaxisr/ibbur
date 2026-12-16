@@ -20,7 +20,7 @@ jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install "$STABLE" --profile minimal -c rustfmt,clippy && rustup default "$STABLE"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -32,7 +32,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install "$STABLE" --profile minimal && rustup default "$STABLE"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -51,7 +51,7 @@ jobs:
   cross-aarch64:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install "$STABLE" --profile minimal -t aarch64-unknown-linux-musl && rustup default "$STABLE"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -64,7 +64,7 @@ jobs:
     env:
       MCC: ${{ github.workspace }}/../mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-gcc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: rustup toolchain install "$NIGHTLY" --profile minimal -c rust-src && rustup default "$NIGHTLY"
       - uses: Swatinem/rust-cache@v2
         with:
@@ -78,8 +78,10 @@ jobs:
           key: mipsel-linux-muslsf-cross-0d42ee6f
       - if: steps.tc.outputs.cache-hit != 'true'
         working-directory: ${{ github.workspace }}/..
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -fsSLo tc.tgz https://musl.cc/mipsel-linux-muslsf-cross.tgz
+          gh release download toolchains-1 -R "$GITHUB_REPOSITORY" -p mipsel-linux-muslsf-cross.tgz -O tc.tgz
           echo "0d42ee6f9d9fe844875d9031bdfe05cf4cb6e80c7d669452295d1b2d5e14e98a0b59aa4b06be4ac0567dfebdf4bf007fbd62ec29d4b7bf677461e132e54345a8  tc.tgz" | sha512sum -c
           tar xzf tc.tgz && rm tc.tgz
       - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends qemu-user-static
