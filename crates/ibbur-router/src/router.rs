@@ -28,6 +28,7 @@ pub struct MatchContext {
     /// Domain sniffed from TLS SNI / HTTP Host even when `sniff_override_destination` is false.
     pub sniffed_domain: Option<String>,
     pub client: Option<String>,
+    pub auth_user: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +129,7 @@ struct SimplePredicate {
     networks: HashSet<String>,
     protocols: HashSet<String>,
     clients: HashSet<String>,
+    auth_users: HashSet<String>,
     domains: HashSet<String>,
     domain_suffixes: HashSet<String>,
     domain_keywords: Vec<String>,
@@ -265,6 +267,7 @@ impl CompiledRule {
                 || !r.network.0.is_empty()
                 || !r.protocol.0.is_empty()
                 || !r.client.0.is_empty()
+                || !r.auth_user.0.is_empty()
                 || !r.domain.0.is_empty()
                 || !r.domain_suffix.0.is_empty()
                 || !r.domain_keyword.0.is_empty()
@@ -374,6 +377,7 @@ impl CompiledRule {
                 networks,
                 protocols,
                 clients: r.client.0.iter().cloned().collect(),
+                auth_users: r.auth_user.0.iter().cloned().collect(),
                 domains,
                 domain_suffixes,
                 domain_keywords,
@@ -478,6 +482,16 @@ impl CompiledRule {
                         if !d_ok {
                             ok = false;
                         }
+                    }
+
+                    if ok
+                        && !p.auth_users.is_empty()
+                        && !ctx
+                            .auth_user
+                            .as_ref()
+                            .is_some_and(|u| p.auth_users.contains(u))
+                    {
+                        ok = false;
                     }
 
                     if ok && !p.ip_cidrs.is_empty() {
@@ -924,6 +938,7 @@ fn rule_payload(r: &RouteRuleConfig) -> String {
             list_item("inbound", &r.inbound.0, None),
             r.ip_version.map(|v| format!("ip_version={v}")),
             list_item("network", &r.network.0, None),
+            list_item("auth_user", &r.auth_user.0, None),
             list_item("protocol", &r.protocol.0, None),
             list_item("client", &r.client.0, None),
             list_item("domain", &r.domain.0, Some("...")),
@@ -1036,6 +1051,52 @@ mod tests {
     }
 
     #[test]
+    fn auth_user_rules_print_and_match_like_the_reference() {
+        let cfg = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "alt"}], "route": {"rules": [{"inbound": "in", "network": "tcp", "auth_user": ["a"], "protocol": "tls", "outbound": "alt"}, {"auth_user": ["b", "c"], "outbound": "alt"}], "final": "direct"}}"#).unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        let payloads: Vec<String> = router.rules_info().into_iter().map(|r| r.payload).collect();
+        assert_eq!(
+            payloads,
+            [
+                "inbound=in network=tcp auth_user=a protocol=tls",
+                "auth_user=[b c]"
+            ]
+        );
+        let route = |user: Option<&str>| {
+            router
+                .route(&MatchContext {
+                    inbound: "other".into(),
+                    network: Network::Udp,
+                    source_ip: None,
+                    target: TargetAddr::from_host_port("192.0.2.1", 53),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                    auth_user: user.map(str::to_string),
+                })
+                .outbound
+        };
+        assert_eq!(route(Some("c")), "alt");
+        assert_eq!(route(Some("b")), "alt");
+        assert_eq!(route(Some("a")), "direct");
+        assert_eq!(route(None), "direct");
+        assert_eq!(route(Some("")), "direct");
+        let cfg = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "alt"}], "route": {"rules": [{"network": "udp", "outbound": "alt"}], "final": "direct"}}"#).unwrap();
+        let plain = Router::from_config(&cfg, None).unwrap();
+        let ctx = MatchContext {
+            inbound: "other".into(),
+            network: Network::Udp,
+            source_ip: None,
+            target: TargetAddr::from_host_port("192.0.2.1", 53),
+            protocol: None,
+            sniffed_domain: None,
+            client: None,
+            auth_user: Some("a".into()),
+        };
+        assert_eq!(plain.route(&ctx).outbound, "alt");
+    }
+
+    #[test]
     fn empty_domain_items_fail_like_sing_box() {
         let err = |rules: serde_json::Value| {
             let cfg = Config::from_json_str(
@@ -1110,6 +1171,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(decision.outbound, "block");
         assert_eq!(decision.resolved_domain.as_deref(), Some("sub.blocked.org"));
@@ -1123,6 +1185,7 @@ mod tests {
             protocol: Some("tls".to_string()),
             sniffed_domain: Some("www.blocked.org".to_string()),
             client: None,
+            auth_user: None,
         });
         assert_eq!(sniff_dec.outbound, "block");
         assert!(sniff_dec.resolved_domain.is_none());
@@ -1149,6 +1212,7 @@ mod tests {
                     protocol: None,
                     sniffed_domain: None,
                     client: None,
+                    auth_user: None,
                 })
                 .outbound
         };
@@ -1176,6 +1240,7 @@ mod tests {
                     protocol: None,
                     sniffed_domain: None,
                     client: None,
+                    auth_user: None,
                 })
                 .outbound
         };
@@ -1253,6 +1318,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(dns_port.action, RouteAction::HijackDns);
 
@@ -1265,6 +1331,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(v6_dec.action, RouteAction::Reject);
 
@@ -1277,6 +1344,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(single_label.outbound, "lan");
 
@@ -1289,6 +1357,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(priv_dec.outbound, "lan");
 
@@ -1301,6 +1370,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(pub_dec.outbound, "direct");
 
@@ -1313,6 +1383,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(mapped_dec.action, RouteAction::Route);
         assert_eq!(mapped_dec.outbound, "direct");
@@ -1354,6 +1425,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(fip_v6_dec.outbound, "proxy");
         assert_eq!(
@@ -1371,6 +1443,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(fip_v4_mapped_dec.outbound, "proxy");
         assert_eq!(
@@ -1389,6 +1462,7 @@ mod tests {
             protocol: Some("tls".to_string()),
             sniffed_domain: Some("evicted.public.test".to_string()),
             client: None,
+            auth_user: None,
         });
         assert_eq!(stale_dec.outbound, "proxy");
 
@@ -1443,6 +1517,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(d3.outbound, "proxy");
         assert_eq!(d3.rule_name, "RuleSet");
@@ -1454,6 +1529,7 @@ mod tests {
             protocol: None,
             sniffed_domain: Some("ya.ru".to_string()),
             client: None,
+            auth_user: None,
         });
         assert_eq!(
             d3_ru.outbound, "direct",
@@ -1503,6 +1579,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(before.outbound, "direct");
         assert_eq!(before.rule_name, "Match");
@@ -1524,6 +1601,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(after.outbound, "vpn-main");
         assert_eq!(after.rule_name, "Autolist");
@@ -1539,6 +1617,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(fip_dec.outbound, "vpn-main");
         assert_eq!(fip_dec.rule_name, "Autolist");
@@ -1556,6 +1635,7 @@ mod tests {
             protocol: Some("quic".to_string()),
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(quic_dec.action, RouteAction::Reject);
 
@@ -1567,6 +1647,7 @@ mod tests {
             protocol: Some("dns".to_string()),
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(dns_dec.action, RouteAction::HijackDns);
 
@@ -1579,6 +1660,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(block_sub.outbound, "block");
         assert_eq!(block_sub.rule_name, "DomainSuffix");
@@ -1593,6 +1675,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(ru_dec.outbound, "vpn-main");
         assert_eq!(ru_dec.rule_name, "Autolist");
@@ -1633,6 +1716,7 @@ mod tests {
             protocol: protocol.map(str::to_string),
             sniffed_domain: domain.map(str::to_string),
             client: None,
+            auth_user: None,
         }
     }
 
@@ -1645,6 +1729,7 @@ mod tests {
             protocol: protocol.map(str::to_string),
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         }
     }
 
@@ -1663,6 +1748,7 @@ mod tests {
             let ctx = MatchContext {
                 network,
                 client: client.map(str::to_string),
+                auth_user: None,
                 ..udp_ctx(443, Some("quic"))
             };
             r.route(&ctx).outbound

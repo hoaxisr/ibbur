@@ -407,7 +407,6 @@ impl Doc {
 }
 
 const UNMODELLED_EVERYWHERE: &[&str] = &[
-    "auth_user",
     "clash_mode",
     "default_interface_address",
     "dns_search_domain",
@@ -441,6 +440,7 @@ const UNMODELLED_EVERYWHERE: &[&str] = &[
 const UNMODELLED_ROUTE: &[&str] = &["rule_set_ip_cidr_match_source"];
 
 const UNMODELLED_DNS: &[&str] = &[
+    "auth_user",
     "inbound",
     "ip_accept_any",
     "ip_is_private",
@@ -603,9 +603,14 @@ mod tests {
             r#"{"route":{"rules":[{"type":"logical","mode":"or","rules":[{"port":[53]}],"outbound":"d"}]}}"#,
             r#"{"dns":{"rules":[{"type":"default","domain":["a"],"server":"s"},{"match_response":true,"response_answer":["a. IN A 1.1.1.1"],"action":"respond"}]}}"#,
             r#"{"route":{"rule_set":[{"type":"inline","tag":"t","rules":[{"process_name":["x"]}]}]}}"#,
+            r#"{"route":{"rules":[{"inbound":"i","auth_user":["u"],"outbound":"d"}]}}"#,
         ] {
             assert!(mark(ok).0.is_empty(), "{ok}");
         }
+        assert_eq!(
+            mark(r#"{"dns":{"rules":[{"auth_user":["u"],"server":"s"}]}}"#).0,
+            ["dns.rules[0].auth_user"]
+        );
     }
 
     fn rejects(raw: &str, want: &str) {

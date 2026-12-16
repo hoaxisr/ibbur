@@ -60,7 +60,7 @@ pub async fn handle_socks5_stream(
     version_already_read: bool,
 ) -> Result<()> {
     // L4: Bound the entire SOCKS5 greeting/auth/request handshake by timeout.
-    let (cmd, target) = tokio::time::timeout(SOCKS_HANDSHAKE_TIMEOUT, async {
+    let (cmd, target, user) = tokio::time::timeout(SOCKS_HANDSHAKE_TIMEOUT, async {
         if !version_already_read {
             let ver = stream.read_u8().await?;
             if ver != 0x05 {
@@ -71,6 +71,7 @@ pub async fn handle_socks5_stream(
         let mut methods = vec![0u8; nmethods];
         stream.read_exact(&mut methods).await?;
 
+        let mut user = None;
         let need_auth = !cfg.users.is_empty();
         if need_auth {
             if !methods.contains(&0x02) {
@@ -78,7 +79,7 @@ pub async fn handle_socks5_stream(
                 bail!("socks5 client does not support username/password auth");
             }
             stream.write_all(&[0x05, 0x02]).await?;
-            verify_socks5_auth(&mut stream, &cfg.users).await?;
+            user = Some(verify_socks5_auth(&mut stream, &cfg.users).await?);
         } else {
             if !methods.contains(&0x00) {
                 stream.write_all(&[0x05, 0xFF]).await?;
@@ -94,7 +95,7 @@ pub async fn handle_socks5_stream(
         }
         let cmd = hdr[1];
         let target = TargetAddr::decode_socks5_async(&mut stream).await?;
-        Ok::<(u8, TargetAddr), anyhow::Error>((cmd, target))
+        Ok::<(u8, TargetAddr, Option<String>), anyhow::Error>((cmd, target, user))
     })
     .await
     .context("socks5 handshake timeout")??;
@@ -110,11 +111,18 @@ pub async fn handle_socks5_stream(
                     protocol: None,
                     sniffed_domain: None,
                     client: None,
+                    auth_user: user.clone(),
                 },
                 Resume::default(),
             );
             if matches!(step, RouteStep::Done(d) if d.action == RouteAction::Reject) {
-                crate::relay::ConnLog::open(&cfg.inbound_type, &cfg.tag, peer, &target);
+                crate::relay::ConnLog::open(
+                    &cfg.inbound_type,
+                    &cfg.tag,
+                    peer,
+                    &target,
+                    user.as_deref(),
+                );
                 let _ = stream
                     .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
@@ -123,9 +131,19 @@ pub async fn handle_socks5_stream(
             stream
                 .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
-            relay_tcp(rt, &cfg.tag, &cfg.inbound_type, peer, stream, target, None).await
+            relay_tcp(
+                rt,
+                &cfg.tag,
+                &cfg.inbound_type,
+                peer,
+                stream,
+                target,
+                None,
+                user.as_deref(),
+            )
+            .await
         }
-        0x03 => handle_socks5_udp_associate(stream, peer, cfg, rt).await,
+        0x03 => handle_socks5_udp_associate(stream, peer, cfg, rt, user).await,
         other => {
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -135,7 +153,7 @@ pub async fn handle_socks5_stream(
     }
 }
 
-async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Result<()> {
+async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Result<String> {
     let ver = stream.read_u8().await?;
     if ver != 0x01 {
         bail!("unsupported socks5 auth subnegotiation version {ver}");
@@ -156,7 +174,7 @@ async fn verify_socks5_auth(stream: &mut TcpStream, users: &[InboundUser]) -> Re
     });
     if ok {
         stream.write_all(&[0x01, 0x00]).await?;
-        Ok(())
+        Ok(String::from_utf8_lossy(&ubuf).into_owned())
     } else {
         let _ = stream.write_all(&[0x01, 0x01]).await;
         bail!("socks5 auth rejected");
@@ -174,6 +192,7 @@ async fn handle_socks5_udp_associate(
     peer: SocketAddr,
     cfg: &InboundConfig,
     rt: Arc<InboundRuntime>,
+    user: Option<String>,
 ) -> Result<()> {
     let peer = normalize_sockaddr(peer);
     let udp_bind = udp_relay_bind(tcp_ctrl.local_addr()?);
@@ -247,7 +266,15 @@ async fn handle_socks5_udp_associate(
                 let payload = &buf[3 + consumed..n];
 
                 let Ok(decision) =
-                    route_udp(&rt.router, &cfg.tag, peer.ip(), &target, &[payload], false)
+                    route_udp(
+                        &rt.router,
+                        &cfg.tag,
+                        user.as_deref(),
+                        peer.ip(),
+                        &target,
+                        &[payload],
+                        false,
+                    )
                 else {
                     continue;
                 };
@@ -552,6 +579,55 @@ mod tests {
         let mut r = [0u8; 10];
         ctrl.read_exact(&mut r).await.unwrap();
         r[1]
+    }
+
+    async fn udp_reached_as(user: &str) -> bool {
+        let cfg: InboundConfig = serde_json::from_str(
+            r#"{"type":"socks","tag":"su","listen_port":1,"users":[{"username":"u1","password":"p"},{"username":"u2","password":"p"}]}"#,
+        )
+        .unwrap();
+        let ac = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"auth_user":["u1"],"outbound":"direct"},{"action":"reject"}]}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_socks5_stream(s, peer, &cfg, rt, false).await;
+        });
+        let mut ctrl = TcpStream::connect(addr).await.unwrap();
+        let mut hello = vec![5, 1, 2, 1, user.len() as u8];
+        hello.extend_from_slice(user.as_bytes());
+        hello.extend_from_slice(&[1, b'p', 5, 3, 0, 1, 0, 0, 0, 0, 0, 0]);
+        ctrl.write_all(&hello).await.unwrap();
+        let mut r = [0u8; 14];
+        ctrl.read_exact(&mut r).await.unwrap();
+        let relay = SocketAddr::from((
+            [r[8], r[9], r[10], r[11]],
+            u16::from_be_bytes([r[12], r[13]]),
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        send(&client, relay, echo.local_addr().unwrap(), b"x").await;
+        let mut b = [0u8; 8];
+        let reached = tokio::time::timeout(Duration::from_millis(500), echo.recv_from(&mut b))
+            .await
+            .is_ok();
+        drop(ctrl);
+        reached
+    }
+
+    #[tokio::test]
+    async fn udp_associate_routes_by_the_authenticated_user() {
+        assert!(udp_reached_as("u1").await);
+        assert!(!udp_reached_as("u2").await);
     }
 
     #[tokio::test]

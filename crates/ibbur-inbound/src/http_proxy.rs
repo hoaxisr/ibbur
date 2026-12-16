@@ -85,39 +85,31 @@ async fn handle_mixed_stream(
 }
 
 /// Constant-time HTTP `Proxy-Authorization: Basic <b64>` validator (C1).
-pub(crate) fn verify_http_proxy_auth(auth_header: Option<&str>, users: &[InboundUser]) -> bool {
-    if users.is_empty() {
-        return true;
-    }
-    let Some(hdr) = auth_header else {
-        return false;
-    };
-    let mut parts = hdr.split_whitespace();
-    let Some(scheme) = parts.next() else {
-        return false;
-    };
-    let Some(token) = parts.next() else {
-        return false;
-    };
+pub(crate) fn http_proxy_user<'a>(
+    auth_header: Option<&str>,
+    users: &'a [InboundUser],
+) -> Option<&'a str> {
+    let mut parts = auth_header?.split_whitespace();
+    let scheme = parts.next()?;
+    let token = parts.next()?;
     if !scheme.eq_ignore_ascii_case("basic") {
-        return false;
+        return None;
     }
-    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(token.trim()) else {
-        return false;
-    };
-    let Ok(cred) = std::str::from_utf8(&decoded) else {
-        return false;
-    };
-    let Some((user, pass)) = cred.split_once(':') else {
-        return false;
-    };
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(token.trim())
+        .ok()?;
+    let cred = std::str::from_utf8(&decoded).ok()?;
+    let (user, pass) = cred.split_once(':')?;
     let ub = user.as_bytes();
     let pb = pass.as_bytes();
-    users.iter().any(|u| {
-        let eu = u.username.as_bytes();
-        let ep = u.password.as_bytes();
-        ub.len() == eu.len() && pb.len() == ep.len() && bool::from(ub.ct_eq(eu) & pb.ct_eq(ep))
-    })
+    users
+        .iter()
+        .find(|u| {
+            let eu = u.username.as_bytes();
+            let ep = u.password.as_bytes();
+            ub.len() == eu.len() && pb.len() == ep.len() && bool::from(ub.ct_eq(eu) & pb.ct_eq(ep))
+        })
+        .map(|u| u.username.as_str())
 }
 
 async fn handle_http_stream(
@@ -168,6 +160,7 @@ async fn handle_http_stream(
         .ok_or_else(|| anyhow::anyhow!("empty HTTP request"))?;
 
     // C1: Enforce Proxy-Authorization when `users` is configured on HTTP or Mixed inbound.
+    let mut user = None;
     if !cfg.users.is_empty() {
         let mut proxy_auth: Option<&str> = None;
         for line in head_str.split("\r\n").skip(1) {
@@ -178,7 +171,8 @@ async fn handle_http_stream(
                 break;
             }
         }
-        if !verify_http_proxy_auth(proxy_auth, &cfg.users) {
+        user = http_proxy_user(proxy_auth, &cfg.users);
+        if user.is_none() {
             let _ = stream
                 .write_all(
                     b"HTTP/1.1 407 Proxy Authentication Required\r\n\
@@ -207,7 +201,17 @@ async fn handle_http_stream(
         } else {
             Some(leftover)
         };
-        return relay_tcp(rt, &cfg.tag, &cfg.inbound_type, peer, stream, target, init).await;
+        return relay_tcp(
+            rt,
+            &cfg.tag,
+            &cfg.inbound_type,
+            peer,
+            stream,
+            target,
+            init,
+            user,
+        )
+        .await;
     }
 
     let (host_port, origin_path) = if let Some(rest) = target_str.strip_prefix("http://") {
@@ -267,6 +271,7 @@ async fn handle_http_stream(
         guarded,
         target,
         Some(rebuilt),
+        user,
     )
     .await
 }
@@ -779,6 +784,73 @@ mod tests {
         );
     }
 
+    async fn reached_as(tag: &'static str, user: &str, http: bool) -> (bool, Vec<String>) {
+        crate::relay::tests::captured_logs();
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = target.local_addr().unwrap();
+        let cfg: InboundConfig = serde_json::from_str(&format!(
+            r#"{{"type":"mixed","tag":"{tag}","listen_port":1,"users":[{{"username":"u1","password":"p"}},{{"username":"u2","password":"p"}},{{"username":"u3","password":"p"}}]}}"#
+        ))
+        .unwrap();
+        let ac = ibbur_proto::Config::from_json_str(&format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":[{{"inbound":"{tag}","auth_user":["u1","u3"],"outbound":"direct"}},{{"action":"reject"}}]}}}}"#
+        ))
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_mixed_stream(s, peer, &cfg, rt).await;
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        if http {
+            let cred = base64::engine::general_purpose::STANDARD.encode(format!("{user}:p"));
+            c.write_all(
+                format!("CONNECT {to} HTTP/1.1\r\nHost: {to}\r\nProxy-Authorization: Basic {cred}\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        } else {
+            let mut r = vec![5, 1, 2, 1, user.len() as u8];
+            r.extend_from_slice(user.as_bytes());
+            r.extend_from_slice(&[1, b'p', 5, 1, 0]);
+            TargetAddr::Ip(to).encode_socks5(&mut r).unwrap();
+            c.write_all(&r).await.unwrap();
+        }
+        let reached = tokio::time::timeout(std::time::Duration::from_millis(500), target.accept())
+            .await
+            .is_ok();
+        let lines = crate::relay::tests::logged(log::Level::Info, &format!("[{tag}]"))
+            .iter()
+            .filter_map(|m| crate::relay::tests::split_prefix(m).map(|(_, r)| r.to_string()))
+            .filter(|l| l.contains("inbound connection to"))
+            .collect();
+        (reached, lines)
+    }
+
+    #[tokio::test]
+    async fn auth_user_rules_route_by_the_authenticated_user() {
+        for (tag, http) in [("au-socks", false), ("au-http", true)] {
+            let (reached, lines) = reached_as(tag, "u1", http).await;
+            assert!(reached, "{tag}");
+            assert!(
+                lines.iter().any(|l| l.starts_with(&format!(
+                    "inbound/mixed[{tag}]: [u1] inbound connection to 127.0.0.1:"
+                ))),
+                "{lines:?}"
+            );
+            assert!(reached_as(tag, "u3", http).await.0, "{tag}");
+            assert!(!reached_as(tag, "u2", http).await.0, "{tag}");
+        }
+    }
+
     #[test]
     fn http_proxy_auth_enforced_strictly() {
         let users = vec![InboundUser {
@@ -793,11 +865,10 @@ mod tests {
             "Basic {}",
             base64::engine::general_purpose::STANDARD.encode("admin:wrong")
         );
-        assert!(verify_http_proxy_auth(Some(&good), &users));
-        assert!(!verify_http_proxy_auth(Some(&bad), &users));
-        assert!(!verify_http_proxy_auth(None, &users));
-        assert!(!verify_http_proxy_auth(Some("Bearer xyz"), &users));
-        assert!(verify_http_proxy_auth(None, &[]));
+        assert_eq!(http_proxy_user(Some(&good), &users), Some("admin"));
+        assert_eq!(http_proxy_user(Some(&bad), &users), None);
+        assert_eq!(http_proxy_user(None, &users), None);
+        assert_eq!(http_proxy_user(Some("Bearer xyz"), &users), None);
     }
 
     #[test]

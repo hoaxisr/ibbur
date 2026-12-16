@@ -815,6 +815,7 @@ fn select_l3_bypass_leaf(
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         },
         ibbur_router::Resume::default(),
     ) else {

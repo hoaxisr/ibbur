@@ -503,7 +503,13 @@ impl Engine {
             self.flows.insert(
                 id,
                 Flow {
-                    log: ConnLog::open("tun", &self.opts.tag, s.key.0, &TargetAddr::Ip(s.key.1)),
+                    log: ConnLog::open(
+                        "tun",
+                        &self.opts.tag,
+                        s.key.0,
+                        &TargetAddr::Ip(s.key.1),
+                        None,
+                    ),
                     key: s.key,
                     conn: Conn::Waiting(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT))),
                     born: Instant::now(),
@@ -711,7 +717,7 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
     let dns = o.dns_hijack.contains(&f.key.1.ip()).then_some("dns");
-    match plan_tcp(rt, &f.log, &o.tag, peer, target, &f.up, expired, dns) {
+    match plan_tcp(rt, &f.log, &o.tag, None, peer, target, &f.up, expired, dns) {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
             Dial::Drop

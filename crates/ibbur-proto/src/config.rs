@@ -1570,6 +1570,8 @@ pub struct RouteRuleConfig {
     #[serde(default)]
     pub source_ip_cidr: StringOrVec,
     #[serde(default)]
+    pub auth_user: StringOrVec,
+    #[serde(default)]
     pub ip_is_private: bool,
     #[serde(default)]
     pub ip_version: Option<u8>,

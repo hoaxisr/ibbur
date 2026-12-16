@@ -83,7 +83,13 @@ pub(crate) struct ConnLog {
 }
 
 impl ConnLog {
-    pub(crate) fn open(kind: &str, tag: &str, peer: SocketAddr, target: &TargetAddr) -> Self {
+    pub(crate) fn open(
+        kind: &str,
+        tag: &str,
+        peer: SocketAddr,
+        target: &TargetAddr,
+        user: Option<&str>,
+    ) -> Self {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -93,7 +99,8 @@ impl ConnLog {
         };
         let p = me.prefix();
         log::info!("{p}inbound/{kind}[{tag}]: inbound connection from {peer}");
-        log::info!("{p}inbound/{kind}[{tag}]: inbound connection to {target}");
+        let u = user.map(|u| format!("[{u}] ")).unwrap_or_default();
+        log::info!("{p}inbound/{kind}[{tag}]: {u}inbound connection to {target}");
         me
     }
 
@@ -163,7 +170,7 @@ impl UdpInbox {
         let mut may_wait = true;
         loop {
             let pkts: Vec<&[u8]> = self.held.iter().map(Vec::as_slice).collect();
-            match route_udp(router, inbound_tag, source, target, &pkts, may_wait) {
+            match route_udp(router, inbound_tag, None, source, target, &pkts, may_wait) {
                 Ok(d) => return d,
                 Err(limit) => match tokio::time::timeout(limit, self.rx.recv()).await {
                     Ok(Some(p)) => self.held.push_back(p),
@@ -177,6 +184,7 @@ impl UdpInbox {
 pub(crate) fn route_udp(
     router: &Router,
     inbound_tag: &str,
+    auth_user: Option<&str>,
     source: IpAddr,
     target: &TargetAddr,
     pkts: &[&[u8]],
@@ -190,6 +198,7 @@ pub(crate) fn route_udp(
         protocol: None,
         sniffed_domain: None,
         client: None,
+        auth_user: auth_user.map(str::to_string),
     };
     let mut start = ibbur_router::Resume::default();
     loop {
@@ -221,6 +230,7 @@ pub(crate) fn plan_tcp(
     rt: &InboundRuntime,
     log: &ConnLog,
     inbound_tag: &str,
+    auth_user: Option<&str>,
     peer_addr: SocketAddr,
     target: TargetAddr,
     data: &[u8],
@@ -235,6 +245,7 @@ pub(crate) fn plan_tcp(
         protocol: protocol.map(str::to_string),
         sniffed_domain: None,
         client: None,
+        auth_user: auth_user.map(str::to_string),
     };
     let mut start = ibbur_router::Resume::default();
     let decision = loop {
@@ -398,12 +409,13 @@ pub async fn relay_tcp<S>(
     mut client: S,
     target: TargetAddr,
     initial_data: Option<Vec<u8>>,
+    auth_user: Option<&str>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut pre_buf = initial_data.unwrap_or_default();
-    let log = ConnLog::open(inbound_type, inbound_tag, peer_addr, &target);
+    let log = ConnLog::open(inbound_type, inbound_tag, peer_addr, &target, auth_user);
     let started = tokio::time::Instant::now();
     let mut expired = false;
     let plan = loop {
@@ -411,6 +423,7 @@ where
             &rt,
             &log,
             inbound_tag,
+            auth_user,
             peer_addr,
             target.clone(),
             &pre_buf,
@@ -903,7 +916,7 @@ pub(crate) mod tests {
         };
         let target = TargetAddr::Domain("probe.example".into(), 443);
         let d = TcpDial {
-            log: ConnLog::open("t", "in", "10.0.0.2:5000".parse().unwrap(), &target),
+            log: ConnLog::open("t", "in", "10.0.0.2:5000".parse().unwrap(), &target, None),
             ob: rt.outbounds.get("dial-log-probe").unwrap(),
             target: target.clone(),
             dial_target: target,
@@ -986,6 +999,7 @@ pub(crate) mod tests {
             theirs,
             TargetAddr::Ip(to),
             None,
+            None,
         ));
         let _accepted = l.accept().await.unwrap();
         let lines: Vec<String> = logged(log::Level::Info, "")
@@ -1039,6 +1053,7 @@ pub(crate) mod tests {
             route_udp(
                 &rt.router,
                 "in",
+                None,
                 "10.0.0.2".parse().unwrap(),
                 &TargetAddr::Ip("192.0.2.9:443".parse().unwrap()),
                 &[p],
@@ -1062,11 +1077,13 @@ pub(crate) mod tests {
             "in",
             "10.0.0.2:5000".parse().unwrap(),
             &TargetAddr::Domain("x".into(), 1),
+            None,
         );
         let plan = |target: TargetAddr| match plan_tcp(
             &rt,
             &log,
             "in",
+            None,
             "10.0.0.2:5000".parse().unwrap(),
             target,
             &hello,
@@ -1094,12 +1111,14 @@ pub(crate) mod tests {
             "in",
             "10.0.0.2:5000".parse().unwrap(),
             &TargetAddr::Domain("x".into(), 1),
+            None,
         );
         let plan = |data: &[u8]| {
             plan_tcp(
                 &rt,
                 &log,
                 "in",
+                None,
                 "10.0.0.2:5000".parse().unwrap(),
                 TargetAddr::Ip("192.0.2.9:22".parse().unwrap()),
                 data,
@@ -1129,6 +1148,7 @@ pub(crate) mod tests {
                 "10.0.0.2:5000".parse().unwrap(),
                 theirs,
                 target,
+                None,
                 None,
             )
             .await

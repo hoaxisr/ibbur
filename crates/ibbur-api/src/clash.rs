@@ -2628,6 +2628,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(dec.outbound, "vpn-main");
         assert_eq!(dec.rule_name, "Autolist");
@@ -2696,6 +2697,7 @@ mod tests {
             protocol: None,
             sniffed_domain: None,
             client: None,
+            auth_user: None,
         });
         assert_eq!(dec_after_del.outbound, "direct");
 

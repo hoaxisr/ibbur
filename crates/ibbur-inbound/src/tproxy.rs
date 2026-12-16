@@ -120,7 +120,8 @@ async fn run_tproxy_tcp(
         let rt_c = Arc::clone(&rt);
         tokio::spawn(async move {
             let target = TargetAddr::Ip(orig_dst);
-            if let Err(e) = relay_tcp(rt_c, &cfg_c.tag, "tproxy", peer, stream, target, None).await
+            if let Err(e) =
+                relay_tcp(rt_c, &cfg_c.tag, "tproxy", peer, stream, target, None, None).await
             {
                 log::debug!("tproxy {} -> {} error: {e:#}", peer, orig_dst);
             }
