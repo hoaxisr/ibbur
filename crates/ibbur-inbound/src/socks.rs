@@ -30,7 +30,7 @@ pub async fn run_socks_inbound(
         .ok_or_else(|| anyhow::anyhow!("socks inbound '{}' missing listen_port", cfg.tag))?;
     let bind_addr = parse_listen_addr(host, port)?;
 
-    let listener = crate::manager::listen_tcp(bind_addr)
+    let listener = crate::manager::listen_tcp(bind_addr, cfg.bind_interface.as_deref())
         .await
         .with_context(|| format!("bind socks inbound {} on {}", cfg.tag, bind_addr))?;
     ready.done();

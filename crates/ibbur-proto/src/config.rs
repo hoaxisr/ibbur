@@ -553,6 +553,8 @@ pub struct InboundConfig {
     #[serde(default)]
     pub routing_mark: Option<u32>,
     #[serde(default)]
+    pub bind_interface: Option<String>,
+    #[serde(default)]
     pub external_configuration: bool,
 }
 

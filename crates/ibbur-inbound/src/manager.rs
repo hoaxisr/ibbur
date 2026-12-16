@@ -19,6 +19,11 @@ type ReadyTx = oneshot::Sender<Result<String>>;
 pub struct Ready(Arc<Mutex<Option<ReadyTx>>>);
 
 impl Ready {
+    #[cfg(test)]
+    pub(crate) fn idle() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
     pub fn take(&self) -> Option<ReadyTx> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
@@ -82,10 +87,26 @@ pub async fn start_inbounds(
 
 pub(crate) async fn listen_tcp(
     addr: std::net::SocketAddr,
+    iface: Option<&str>,
 ) -> std::io::Result<tokio::net::TcpListener> {
-    let l = tokio::net::TcpListener::bind(addr).await?;
+    let s = if addr.is_ipv6() {
+        tokio::net::TcpSocket::new_v6()?
+    } else {
+        tokio::net::TcpSocket::new_v4()?
+    };
+    s.set_reuseaddr(true)?;
+    bind_device(socket2::SockRef::from(&s), iface)?;
+    s.bind(addr)?;
+    let l = s.listen(1024)?;
     ibbur_outbound::direct::enable_keepalive(socket2::SockRef::from(&l))?;
     Ok(l)
+}
+
+pub(crate) fn bind_device(s: socket2::SockRef<'_>, iface: Option<&str>) -> std::io::Result<()> {
+    match iface.filter(|i| !i.is_empty()) {
+        Some(i) => s.bind_device(Some(i.as_bytes())),
+        None => Ok(()),
+    }
 }
 
 pub(crate) async fn accept_with_backoff<T, F, Fut>(tag: &str, mut accept: F) -> T
@@ -112,6 +133,22 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn tcp_listeners_bind_to_the_inbound_interface() {
+        let any = "127.0.0.1:0".parse().unwrap();
+        let lo = super::listen_tcp(any, Some("lo")).await.unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&lo).device().unwrap().as_deref(),
+            Some(&b"lo"[..])
+        );
+        let free = super::listen_tcp(any, None).await.unwrap();
+        assert_eq!(socket2::SockRef::from(&free).device().unwrap(), None);
+        let err = super::listen_tcp(any, Some("ibbur-nope0"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENODEV));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn accept_errors_back_off_like_the_reference() {
         let mut fails = 10;
@@ -132,7 +169,7 @@ mod tests {
 
     #[tokio::test]
     async fn accepted_tcp_keeps_alive_like_the_reference() {
-        let l = super::listen_tcp("127.0.0.1:0".parse().unwrap())
+        let l = super::listen_tcp("127.0.0.1:0".parse().unwrap(), None)
             .await
             .unwrap();
         let _c = tokio::net::TcpStream::connect(l.local_addr().unwrap())

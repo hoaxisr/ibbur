@@ -90,6 +90,7 @@ async fn run_tproxy_tcp(
     sock.set_reuse_address(true)?;
     sock.set_nonblocking(true)?;
     set_ip_transparent(&sock, bind_addr.is_ipv6())?;
+    crate::manager::bind_device((&sock).into(), cfg.bind_interface.as_deref())?;
     ibbur_outbound::direct::enable_keepalive(socket2::SockRef::from(&sock))?;
     sock.bind(&bind_addr.into())?;
     sock.listen(1024)?;
@@ -184,6 +185,7 @@ async fn run_tproxy_udp(
     sock.set_nonblocking(true)?;
     set_ip_transparent(&sock, bind_addr.is_ipv6())?;
     set_recv_orig_dst_addr(&sock, bind_addr.is_ipv6())?;
+    crate::manager::bind_device((&sock).into(), cfg.bind_interface.as_deref())?;
     if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() {
         // Best-effort enable IPv4 transparent + origdst on dual-stack `[::]` socket.
         let _ = set_ip_transparent(&sock, false);
@@ -261,6 +263,7 @@ async fn run_tproxy_udp(
 
         let rt_c = Arc::clone(&rt);
         let tag_s = cfg.tag.clone();
+        let iface = cfg.bind_interface.clone();
         tokio::spawn(async move {
             let target = TargetAddr::Ip(orig_dst);
             let mut rx = UdpInbox::new(rx);
@@ -273,7 +276,8 @@ async fn run_tproxy_udp(
                 let Some(dns) = &rt_c.dns else {
                     return;
                 };
-                let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark) {
+                let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark, iface.as_deref())
+                {
                     Ok(s) => s,
                     Err(e) => {
                         log::debug!(
@@ -295,7 +299,7 @@ async fn run_tproxy_udp(
                 return;
             }
 
-            let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark) {
+            let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark, iface.as_deref()) {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     log::debug!("tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}");
@@ -397,7 +401,12 @@ struct ReplySock {
 }
 
 impl ReplySock {
-    fn bind(orig_dst: SocketAddr, peer: SocketAddr, mark: Option<u32>) -> Result<Self> {
+    fn bind(
+        orig_dst: SocketAddr,
+        peer: SocketAddr,
+        mark: Option<u32>,
+        iface: Option<&str>,
+    ) -> Result<Self> {
         let src = SocketAddr::new(orig_dst.ip().to_canonical(), orig_dst.port());
         let ipv6 = src.is_ipv6();
         let bind_ip: std::net::IpAddr = if ipv6 {
@@ -421,6 +430,7 @@ impl ReplySock {
             sock.set_mark(m)?;
         }
         set_ip_transparent(&sock, ipv6)?;
+        crate::manager::bind_device((&sock).into(), iface)?;
         sock.bind(&SocketAddr::new(bind_ip, src.port()).into())?;
         let std_udp: std::net::UdpSocket = sock.into();
         Ok(Self {
@@ -684,8 +694,8 @@ mod tests {
             let client = UdpSocket::bind(client).await.unwrap();
             let peer = client.local_addr().unwrap();
             let orig: SocketAddr = orig.parse().unwrap();
-            let a = ReplySock::bind(orig, peer, None).unwrap();
-            let b = ReplySock::bind(orig, peer, None).unwrap();
+            let a = ReplySock::bind(orig, peer, None, None).unwrap();
+            let b = ReplySock::bind(orig, peer, None, None).unwrap();
             for s in [&a, &b] {
                 assert_eq!(s.sock.local_addr().unwrap(), bound.parse().unwrap());
                 assert!(s.sock.peer_addr().is_err());
@@ -700,6 +710,55 @@ mod tests {
         }
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn tproxy_sockets_bind_to_the_inbound_interface() {
+        if std::env::var_os("IBBUR_TUN_TESTS").is_none() {
+            return;
+        }
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let client = UdpSocket::bind("[::1]:0").await.unwrap();
+        let orig: SocketAddr = "[2001:db8::5]:443".parse().unwrap();
+        let peer = client.local_addr().unwrap();
+        let lo = ReplySock::bind(orig, peer, None, Some("lo")).unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&lo.sock)
+                .device()
+                .unwrap()
+                .as_deref(),
+            Some(&b"lo"[..])
+        );
+        assert!(ReplySock::bind(orig, peer, None, Some("ibbur-nope0")).is_err());
+        let ac =
+            ibbur_proto::Config::from_json_str(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#)
+                .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        for net in ["tcp", "udp"] {
+            let cfg: InboundConfig = serde_json::from_str(&format!(
+                r#"{{"type":"tproxy","tag":"t","listen":"::1","listen_port":0,"network":"{net}","bind_interface":"ibbur-nope0"}}"#
+            ))
+            .unwrap();
+            let ready = crate::manager::Ready::idle();
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                run_tproxy_inbound(cfg, Arc::clone(&rt), ready),
+            )
+            .await;
+            assert!(matches!(res, Ok(Err(_))), "{net}");
+        }
+    }
 
     fn session(last: u64) -> (TproxyUdpSession, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel(1);
