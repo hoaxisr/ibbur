@@ -18,7 +18,9 @@ use tokio_rustls::TlsConnector;
 
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config};
-use ibbur_proto::config::{DnsConfig, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr};
+use ibbur_proto::config::{
+    DnsConfig, DnsOptimistic, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr,
+};
 use ibbur_proto::{
     BoxFuture, DomainResolver, OutboundLookup, OutboundRef, ProxyStream, TargetAddr,
 };
@@ -915,9 +917,19 @@ pub struct DnsServer {
     forward_sem: Arc<Semaphore>,
     net_epoch: AtomicU32,
     timeout: Duration,
+    optimistic: Option<Duration>,
+    me: std::sync::OnceLock<std::sync::Weak<DnsServer>>,
+    refreshing: Mutex<HashSet<DnsCacheKey>>,
 }
 
 impl DnsServer {
+    pub fn shared(self) -> Arc<Self> {
+        Arc::new_cyclic(|me| {
+            let _ = self.me.set(me.clone());
+            self
+        })
+    }
+
     async fn bounded<T>(&self, fut: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         DNS_TIMEOUT
             .scope(self.timeout, tokio::time::timeout(self.timeout, fut))
@@ -966,6 +978,32 @@ impl DnsServer {
             DNS_DEFAULT_TIMEOUT
         } else {
             timeout
+        };
+        let optimistic = match &cfg.optimistic {
+            Some(DnsOptimistic::Flag(true)) => Some(None),
+            Some(DnsOptimistic::Options {
+                enabled: true,
+                timeout,
+            }) => Some(timeout.as_deref()),
+            _ => None,
+        };
+        let optimistic = match optimistic {
+            None => None,
+            Some(_) if cfg.disable_cache => bail!("`optimistic` is conflict with `disable_cache`"),
+            Some(raw) => {
+                let window = match raw {
+                    Some(r) => ibbur_proto::duration::parse_go_duration_strict(
+                        r,
+                        "dns.optimistic.timeout",
+                    )?,
+                    None => Duration::ZERO,
+                };
+                Some(if window.is_zero() {
+                    Duration::from_secs(3 * 24 * 3600)
+                } else {
+                    window
+                })
+            }
         };
         let mut servers = Vec::new();
         let mut servers_by_tag = HashMap::new();
@@ -1127,6 +1165,9 @@ impl DnsServer {
             forward_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS)),
             net_epoch: AtomicU32::new(0),
             timeout,
+            optimistic,
+            me: Default::default(),
+            refreshing: Default::default(),
         })
     }
 
@@ -1170,6 +1211,9 @@ impl DnsServer {
             forward_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS)),
             net_epoch: AtomicU32::new(0),
             timeout: DNS_DEFAULT_TIMEOUT,
+            optimistic: None,
+            me: Default::default(),
+            refreshing: Default::default(),
         }
     }
 
@@ -1508,7 +1552,9 @@ impl DnsServer {
             && let Some(hit) = guard.get(key)
         {
             let now = Instant::now();
-            if now < hit.expires_at {
+            let stale =
+                now >= hit.expires_at && self.optimistic.is_some_and(|w| now < hit.expires_at + w);
+            if now < hit.expires_at || stale {
                 let mut reply = hit.wire.clone();
                 if reply.len() >= 2 {
                     reply[0] = query[0];
@@ -1522,13 +1568,71 @@ impl DnsServer {
                 {
                     reply[12..qend].copy_from_slice(&query[12..qend]);
                 }
-                let elapsed = now.saturating_duration_since(hit.inserted_at).as_secs();
-                decrement_dns_ttls(&mut reply, elapsed.min(u32::MAX as u64) as u32);
+                let elapsed = if stale {
+                    u32::MAX
+                } else {
+                    let secs = now.saturating_duration_since(hit.inserted_at).as_secs();
+                    secs.min(u32::MAX as u64) as u32
+                };
+                decrement_dns_ttls(&mut reply, elapsed);
+                drop(guard);
+                if stale {
+                    self.refresh_in_background(server_idx, query, inject_ecs, cache_key);
+                }
                 return Some(reply);
             }
             guard.pop(key);
         }
 
+        self.fetch(server_idx, query, inject_ecs, cache_key).await
+    }
+
+    fn refresh_in_background(
+        &self,
+        server_idx: usize,
+        query: &[u8],
+        inject_ecs: Option<EdnsClientSubnet>,
+        cache_key: Option<DnsCacheKey>,
+    ) {
+        let (Some(me), Some(key)) = (self.me.get().and_then(std::sync::Weak::upgrade), cache_key)
+        else {
+            return;
+        };
+        if !self
+            .refreshing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            return;
+        }
+        let query = query.to_vec();
+        let stack = DNS_RESOLVE_STACK.try_with(Arc::clone).ok();
+        tokio::spawn(async move {
+            let fetch = me.fetch(server_idx, &query, inject_ecs, Some(key.clone()));
+            match stack {
+                Some(s) => {
+                    DNS_RESOLVE_STACK.scope(s, fetch).await;
+                }
+                None => {
+                    fetch.await;
+                }
+            }
+            me.refreshing
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&key);
+        });
+    }
+
+    async fn fetch(
+        &self,
+        server_idx: usize,
+        query: &[u8],
+        inject_ecs: Option<EdnsClientSubnet>,
+        cache_key: Option<DnsCacheKey>,
+    ) -> Option<Vec<u8>> {
+        let srv = self.servers.get(server_idx)?;
         let _permit = self.forward_sem.try_acquire().ok()?;
         let prev_stack = DNS_RESOLVE_STACK
             .try_with(Arc::clone)
@@ -6589,6 +6693,115 @@ mod tests {
                 Some(Arc::downgrade(&lookup)),
             )
             .unwrap();
+        }
+    }
+
+    async fn counting_upstream() -> (u16, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = Arc::clone(&hits);
+        let port = upstream(300, move |_| {
+            Some(if h.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                [1, 1, 1, 1]
+            } else {
+                [2, 2, 2, 2]
+            })
+        })
+        .await;
+        (port, hits)
+    }
+
+    fn optimistic_server(port: u16, optimistic: Option<serde_json::Value>) -> Arc<DnsServer> {
+        let mut cfg = serde_json::json!({
+            "servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": port}],
+            "final": "u"
+        });
+        if let Some(o) = optimistic {
+            cfg["optimistic"] = o;
+        }
+        DnsServer::from_config(&serde_json::from_value(cfg).unwrap(), None, None)
+            .unwrap()
+            .shared()
+    }
+
+    fn age_cache(srv: &DnsServer, by: Duration) {
+        for (_, v) in srv.cache.as_ref().unwrap().lock().unwrap().iter_mut() {
+            v.expires_at = Instant::now() - by;
+        }
+    }
+
+    async fn ask(srv: &DnsServer) -> (Vec<u8>, u32, Duration) {
+        let t = Instant::now();
+        let r = srv
+            .handle_query(&make_query(7, "opt.test", QTYPE_A), None)
+            .await
+            .unwrap();
+        (
+            r[r.len() - 4..].to_vec(),
+            extract_dns_min_ttl(&r).unwrap(),
+            t.elapsed(),
+        )
+    }
+
+    #[tokio::test]
+    async fn optimistic_serves_a_stale_answer_at_once_and_refreshes_it_once() {
+        let (port, hits) = counting_upstream().await;
+        let srv = optimistic_server(port, Some(serde_json::json!(true)));
+        assert_eq!(ask(&srv).await.0, vec![1, 1, 1, 1]);
+        age_cache(&srv, Duration::from_secs(60));
+        let (a, ttl, took) = ask(&srv).await;
+        assert_eq!((a, ttl), (vec![1, 1, 1, 1], 1));
+        assert!(took < Duration::from_millis(150), "{took:?}");
+        assert_eq!(ask(&srv).await.0, vec![1, 1, 1, 1]);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let (a, _, took) = ask(&srv).await;
+        assert_eq!(a, vec![2, 2, 2, 2]);
+        assert!(took < Duration::from_millis(150), "{took:?}");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn without_optimistic_an_expired_answer_is_fetched_again() {
+        let (port, _) = counting_upstream().await;
+        let srv = optimistic_server(port, None);
+        ask(&srv).await;
+        age_cache(&srv, Duration::from_secs(60));
+        assert_eq!(ask(&srv).await.0, vec![2, 2, 2, 2]);
+    }
+
+    #[tokio::test]
+    async fn optimistic_timeout_bounds_how_stale_an_answer_may_be() {
+        let (port, _) = counting_upstream().await;
+        let srv = optimistic_server(
+            port,
+            Some(serde_json::json!({"enabled": true, "timeout": "10s"})),
+        );
+        ask(&srv).await;
+        age_cache(&srv, Duration::from_secs(11));
+        assert_eq!(ask(&srv).await.0, vec![2, 2, 2, 2]);
+        let srv = optimistic_server(port, Some(serde_json::json!(true)));
+        ask(&srv).await;
+        age_cache(&srv, Duration::from_secs(3 * 24 * 3600 - 60));
+        assert_eq!(ask(&srv).await.1, 1);
+    }
+
+    #[test]
+    fn optimistic_conflicts_with_disable_cache() {
+        let cfg = serde_json::json!({"servers": [{"type": "local", "tag": "l"}],
+            "optimistic": true, "disable_cache": true});
+        let err = DnsServer::from_config(&serde_json::from_value(cfg).unwrap(), None, None)
+            .err()
+            .unwrap();
+        assert_eq!(
+            err.to_string(),
+            "`optimistic` is conflict with `disable_cache`"
+        );
+        for off in [
+            serde_json::json!(false),
+            serde_json::json!({"enabled": false}),
+        ] {
+            let cfg = serde_json::json!({"servers": [{"type": "local", "tag": "l"}],
+                "optimistic": off, "disable_cache": true});
+            DnsServer::from_config(&serde_json::from_value(cfg).unwrap(), None, None).unwrap();
         }
     }
 

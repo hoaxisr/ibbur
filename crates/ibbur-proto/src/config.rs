@@ -282,6 +282,20 @@ pub struct DnsConfig {
     pub client_subnet: Option<String>,
     #[serde(default)]
     pub timeout: Option<String>,
+    #[serde(default)]
+    pub optimistic: Option<DnsOptimistic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DnsOptimistic {
+    Flag(bool),
+    Options {
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        timeout: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

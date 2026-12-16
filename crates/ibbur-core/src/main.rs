@@ -983,16 +983,15 @@ async fn start_instance(cfg: Config) -> Result<()> {
     });
     let dns: Option<Arc<DnsServer>> = if let Some(dns_cfg) = &cfg.dns {
         let ob_lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
-        let srv = Arc::new(
-            DnsServer::from_config_with_deps(
-                dns_cfg,
-                fakeip,
-                default_mark,
-                router.rule_sets(),
-                Some(Arc::downgrade(&ob_lookup)),
-            )?
-            .with_default_interface(default_interface.clone()),
-        );
+        let srv = DnsServer::from_config_with_deps(
+            dns_cfg,
+            fakeip,
+            default_mark,
+            router.rule_sets(),
+            Some(Arc::downgrade(&ob_lookup)),
+        )?
+        .with_default_interface(default_interface.clone())
+        .shared();
         // Attach pure-Rust DomainResolver BEFORE starting background probes so `urltest`/`fallback`
         // and all outbounds honor `domain_resolver` / `default_domain_resolver` from the first probe.
         outbounds.set_domain_resolver(Arc::clone(&srv) as Arc<dyn DomainResolver>);
