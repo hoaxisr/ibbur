@@ -47,6 +47,33 @@ pub struct Hysteria2Outbound {
     conn: Mutex<Option<Arc<Hy2Session>>>,
     next_udp_sid: AtomicU32,
     net_epoch: AtomicU32,
+    realm: bool,
+}
+
+fn realm_host<'a>(
+    cfg: &OutboundConfig,
+    realm: &'a ibbur_proto::config::Hysteria2Realm,
+) -> Result<&'a str> {
+    if cfg.server.as_deref().is_some_and(|s| !s.is_empty())
+        || cfg.server_port.is_some_and(|p| p != 0)
+        || !cfg.server_ports.0.is_empty()
+    {
+        bail!("realm conflicts with server, server_port, and server_ports");
+    }
+    let host = realm
+        .server_url
+        .split_once("://")
+        .map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or(""))
+        .map(|auth| auth.rsplit_once('@').map_or(auth, |(_, h)| h))
+        .map(|hp| match hp.strip_prefix('[') {
+            Some(v6) => v6.split(']').next().unwrap_or(""),
+            None => hp.split(':').next().unwrap_or(""),
+        })
+        .unwrap_or("");
+    if host.is_empty() {
+        bail!("missing host in realm server_url");
+    }
+    Ok(host)
 }
 
 struct Hy2Session {
@@ -192,14 +219,17 @@ impl Hysteria2Outbound {
         if dial_opts.detour.is_some() {
             bail!("hysteria2 '{}' does not support detour", cfg.tag);
         }
-        let host = cfg
-            .server
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server", cfg.tag))?;
+        let host = match &cfg.realm {
+            Some(realm) => realm_host(cfg, realm)?,
+            None => cfg
+                .server
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server", cfg.tag))?,
+        };
         let ports: Arc<[u16]> = crate::hy2_socket::parse_ports(&cfg.server_ports.0)?.into();
         let port = match cfg.server_port {
             Some(p) => p,
-            None if !ports.is_empty() => 0,
+            None if !ports.is_empty() || cfg.realm.is_some() => 0,
             None => bail!("hysteria2 '{}' missing server_port", cfg.tag),
         };
         let hop_dur = |raw: &Option<String>, field: &str| -> Result<Duration> {
@@ -252,6 +282,14 @@ impl Hysteria2Outbound {
         }
         let quic = Hy2Quic::from_config(cfg)?;
         quic.transport()?;
+        if let Some(r) = &cfg.realm {
+            if !matches!(r.ip_version, 0 | 4 | 6) {
+                bail!("invalid IP version: {}", r.ip_version);
+            }
+            if r.ip_version == 6 && r.port_mapping.as_ref().is_some_and(|m| m.enabled) {
+                bail!("port mapping requires IPv4");
+            }
+        }
         let send_bps = cfg.up_mbps.unwrap_or(0) * 125_000;
 
         Ok(Self {
@@ -271,10 +309,17 @@ impl Hysteria2Outbound {
             conn: Mutex::new(None),
             next_udp_sid: AtomicU32::new(1),
             net_epoch: AtomicU32::new(0),
+            realm: cfg.realm.is_some(),
         })
     }
 
     async fn get_or_connect(&self) -> Result<Arc<Hy2Session>> {
+        if self.realm {
+            bail!(
+                "hysteria2 '{}': realm is not supported by this build",
+                self.tag
+            );
+        }
         let dial_epoch = self.net_epoch.load(Ordering::Acquire);
         {
             let mut guard = self.conn.lock().await;
@@ -1343,6 +1388,85 @@ mod tests {
         let e = build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": "443"})).err().unwrap();
         assert_eq!(e.to_string(), "bad port range: 443");
         assert!(build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_ports": ["1:2"], "hop_interval": "ten"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn realm_takes_the_place_of_server_with_the_reference_checks() {
+        let realm = serde_json::json!({"server_url": "https://rv.test:8443/x", "token": "t", "realm_id": "id", "stun_servers": ["stun.test:3478"]});
+        let with = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "realm": realm.clone(), "tls": {"enabled": true}});
+            for (k, x) in extra.as_object().unwrap() {
+                v[k] = x.clone();
+            }
+            build(v)
+        };
+        let full = serde_json::json!({"outbounds": [{"type": "direct", "tag": "d"}, {"type": "hysteria2", "tag": "h", "realm": realm.clone(), "tls": {"enabled": true}}]});
+        let ac = ibbur_proto::Config::from_json_str(&full.to_string()).unwrap();
+        assert!(crate::OutboundRegistry::from_config(&ac).is_ok());
+        let ob = with(serde_json::json!({})).unwrap();
+        assert_eq!(ob.sni, "rv.test");
+        let ob =
+            with(serde_json::json!({"tls": {"enabled": true, "server_name": "sni.test"}})).unwrap();
+        assert_eq!(ob.sni, "sni.test");
+        let err = |extra: serde_json::Value| with(extra).err().unwrap().to_string();
+        for conflict in [
+            serde_json::json!({"server": "a.test"}),
+            serde_json::json!({"server_port": 443}),
+            serde_json::json!({"server_ports": ["1:2"]}),
+        ] {
+            assert_eq!(
+                err(conflict),
+                "realm conflicts with server, server_port, and server_ports"
+            );
+        }
+        for (url, host) in [
+            ("https://tok:pw@rv.test:8443/p:1", "rv.test"),
+            ("realm+http://[2001:db8::1]:80/id", "2001:db8::1"),
+            ("https://rv.test?a=b:c", "rv.test"),
+            ("https://rv.test/u@x", "rv.test"),
+        ] {
+            let mut r = realm.clone();
+            r["server_url"] = url.into();
+            assert_eq!(with(serde_json::json!({"realm": r})).unwrap().sni, host);
+        }
+        let mut r = realm.clone();
+        r["port_mapping"] = serde_json::json!({"enabled": true});
+        assert!(with(serde_json::json!({"realm": r})).is_ok());
+        let mut r = realm.clone();
+        r["server_url"] = "".into();
+        assert_eq!(
+            err(serde_json::json!({"realm": r})),
+            "missing host in realm server_url"
+        );
+        r["server_url"] = "/only/path".into();
+        assert_eq!(
+            err(serde_json::json!({"realm": r})),
+            "missing host in realm server_url"
+        );
+        let mut r = realm.clone();
+        r["ip_version"] = 5.into();
+        assert_eq!(
+            err(serde_json::json!({"realm": r})),
+            "invalid IP version: 5"
+        );
+        r["ip_version"] = 6.into();
+        assert!(with(serde_json::json!({"realm": r})).is_ok());
+        r["port_mapping"] = serde_json::json!({"enabled": false});
+        assert!(with(serde_json::json!({"realm": r})).is_ok());
+        r["port_mapping"] = serde_json::json!({"enabled": true});
+        assert_eq!(
+            err(serde_json::json!({"realm": r})),
+            "port mapping requires IPv4"
+        );
+        r["ip_version"] = 4.into();
+        assert!(with(serde_json::json!({"realm": r})).is_ok());
+
+        let ob = with(serde_json::json!({})).unwrap();
+        let e = ob.get_or_connect().await.err().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "hysteria2 'h': realm is not supported by this build"
+        );
     }
 
     #[test]

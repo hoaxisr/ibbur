@@ -402,6 +402,34 @@ impl DnsConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hysteria2Realm {
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub realm_id: String,
+    #[serde(default)]
+    pub stun_servers: StringOrVec,
+    #[serde(default)]
+    pub ip_version: i64,
+    #[serde(default)]
+    pub port_mapping: Option<Hysteria2RealmPortMapping>,
+    #[serde(default)]
+    pub http_client: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Hysteria2RealmPortMapping {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub timeout: Option<String>,
+    #[serde(default)]
+    pub lifetime: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DnsRuleConfig {
     #[serde(
         default,
@@ -904,6 +932,8 @@ pub struct OutboundConfig {
     pub brutal_debug: bool,
     #[serde(default)]
     pub disable_chrome_parrot: bool,
+    #[serde(default)]
+    pub realm: Option<Hysteria2Realm>,
 
     // Native DPI Desync (`type: "desync"` — sing-box / awgm-box & firc compatible flat fields)
     #[serde(default)]
@@ -2271,6 +2301,7 @@ impl OutboundConfig {
                     );
                 }
             }
+            "hysteria2" if ob.realm.is_some() => {}
             "hysteria2" => {
                 if ob.server.as_deref().unwrap_or("").is_empty() {
                     bail!("hysteria2 outbound '{}' missing server", ob.tag);
