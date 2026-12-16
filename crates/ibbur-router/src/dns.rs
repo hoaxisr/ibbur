@@ -1516,12 +1516,24 @@ impl DnsServer {
             DnsUpstream::FakeIp => {
                 let (qname, qtype, qend) = parsed?;
                 if let Some(pool) = &self.fakeip {
-                    if qtype == QTYPE_A {
-                        let ip = pool.allocate_v4(&qname);
-                        return Some(build_fakeip_response(query, qend, QTYPE_A, &ip.octets()));
-                    } else if qtype == QTYPE_AAAA {
-                        let ip = pool.allocate_v6(&qname);
-                        return Some(build_fakeip_response(query, qend, QTYPE_AAAA, &ip.octets()));
+                    let reply = match qtype {
+                        QTYPE_A => Some(build_fakeip_response(
+                            query,
+                            qend,
+                            QTYPE_A,
+                            &pool.allocate_v4(&qname).octets(),
+                        )),
+                        QTYPE_AAAA => Some(build_fakeip_response(
+                            query,
+                            qend,
+                            QTYPE_AAAA,
+                            &pool.allocate_v6(&qname).octets(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some(r) = reply {
+                        log_answer("exchanged", &r);
+                        return Some(r);
                     }
                 }
                 // Non-A/AAAA routed to fakeip returns empty NOERROR (NODATA) without stalling clients
@@ -1576,6 +1588,7 @@ impl DnsServer {
                 };
                 decrement_dns_ttls(&mut reply, elapsed);
                 drop(guard);
+                log_answer(if stale { "optimistic" } else { "cached" }, &reply);
                 if stale {
                     self.refresh_in_background(server_idx, query, inject_ecs, cache_key);
                 }
@@ -1584,7 +1597,8 @@ impl DnsServer {
             guard.pop(key);
         }
 
-        self.fetch(server_idx, query, inject_ecs, cache_key).await
+        self.fetch(server_idx, query, inject_ecs, cache_key, "exchanged")
+            .await
     }
 
     fn refresh_in_background(
@@ -1609,7 +1623,13 @@ impl DnsServer {
         let query = query.to_vec();
         let stack = DNS_RESOLVE_STACK.try_with(Arc::clone).ok();
         tokio::spawn(async move {
-            let fetch = me.fetch(server_idx, &query, inject_ecs, Some(key.clone()));
+            let fetch = me.fetch(
+                server_idx,
+                &query,
+                inject_ecs,
+                Some(key.clone()),
+                "refreshed",
+            );
             match stack {
                 Some(s) => {
                     DNS_RESOLVE_STACK.scope(s, fetch).await;
@@ -1631,6 +1651,7 @@ impl DnsServer {
         query: &[u8],
         inject_ecs: Option<EdnsClientSubnet>,
         cache_key: Option<DnsCacheKey>,
+        verb: &str,
     ) -> Option<Vec<u8>> {
         let srv = self.servers.get(server_idx)?;
         let _permit = self.forward_sem.try_acquire().ok()?;
@@ -1688,6 +1709,7 @@ impl DnsServer {
             }
         }
 
+        log_answer(verb, &reply);
         Some(fit_response_opt(&wire_query, reply))
     }
 
@@ -3869,6 +3891,139 @@ fn is_truncated(resp: &[u8]) -> bool {
 }
 
 /// Parses QNAME, QTYPE, and end offset of the first standard DNS IN query (QR=0, OPCODE=0, QCLASS=IN).
+fn rr_type_name(t: u16) -> String {
+    match t {
+        1 => "A".into(),
+        2 => "NS".into(),
+        5 => "CNAME".into(),
+        6 => "SOA".into(),
+        12 => "PTR".into(),
+        15 => "MX".into(),
+        16 => "TXT".into(),
+        28 => "AAAA".into(),
+        33 => "SRV".into(),
+        64 => "SVCB".into(),
+        65 => "HTTPS".into(),
+        n => format!("TYPE{n}"),
+    }
+}
+
+fn rr_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut end = None;
+    for _ in 0..128 {
+        let len = *pkt.get(pos)? as usize;
+        if len & 0xC0 == 0xC0 {
+            end.get_or_insert(pos + 2);
+            pos = (len & 0x3F) << 8 | *pkt.get(pos + 1)? as usize;
+            continue;
+        }
+        if len == 0 {
+            if out.is_empty() {
+                out.push('.');
+            }
+            return Some((out, end.unwrap_or(pos + 1)));
+        }
+        for &b in pkt.get(pos + 1..pos + 1 + len)? {
+            match b {
+                b'.' | b'\\' | b' ' | b'"' | b';' | b'(' | b')' | b'@' | b'\'' => {
+                    out.push('\\');
+                    out.push(b as char);
+                }
+                0x21..=0x7e => out.push(b as char),
+                _ => out.push_str(&format!("\\{b:03}")),
+            }
+        }
+        out.push('.');
+        pos += 1 + len;
+    }
+    None
+}
+
+fn rr_rdata(pkt: &[u8], ty: u16, start: usize, end: usize) -> Option<String> {
+    let rd = pkt.get(start..end)?;
+    let u32_at = |i: usize| Some(u32::from_be_bytes(rd.get(i..i + 4)?.try_into().ok()?));
+    Some(match ty {
+        1 => Ipv4Addr::from(<[u8; 4]>::try_from(rd).ok()?).to_string(),
+        28 => Ipv6Addr::from(<[u8; 16]>::try_from(rd).ok()?).to_string(),
+        2 | 5 | 12 => rr_name(pkt, start)?.0,
+        15 => format!(
+            "{} {}",
+            u16::from_be_bytes(rd.get(..2)?.try_into().ok()?),
+            rr_name(pkt, start + 2)?.0
+        ),
+        6 => {
+            let (mname, next) = rr_name(pkt, start)?;
+            let (rname, next) = rr_name(pkt, next)?;
+            let o = next - start;
+            let nums: Option<Vec<String>> = (0..5)
+                .map(|i| u32_at(o + 4 * i).map(|n| n.to_string()))
+                .collect();
+            format!("{mname} {rname} {}", nums?.join(" "))
+        }
+        16 => {
+            let mut parts = Vec::new();
+            let mut i = 0;
+            while i < rd.len() {
+                let len = rd[i] as usize;
+                let mut q = String::from("\"");
+                for &b in rd.get(i + 1..i + 1 + len)? {
+                    match b {
+                        b'"' | b'\\' => {
+                            q.push('\\');
+                            q.push(b as char);
+                        }
+                        0x20..=0x7e => q.push(b as char),
+                        _ => q.push_str(&format!("\\{b:03}")),
+                    }
+                }
+                q.push('"');
+                parts.push(q);
+                i += 1 + len;
+            }
+            parts.join(" ")
+        }
+        _ => {
+            let hex: String = rd.iter().map(|b| format!("{b:02x}")).collect();
+            format!("\\# {} {hex}", rd.len())
+        }
+    })
+}
+
+fn log_answer(verb: &str, reply: &[u8]) {
+    if log::log_enabled!(log::Level::Info) {
+        for line in rr_log_lines(reply) {
+            log::info!("dns: {verb} {line}");
+        }
+    }
+}
+
+fn rr_log_lines(pkt: &[u8]) -> Vec<String> {
+    let Some((_, sections)) = rr_spans(pkt) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &(at, fixed, end) in sections.iter().flatten() {
+        let ty = u16::from_be_bytes([pkt[fixed], pkt[fixed + 1]]);
+        if ty == 41 {
+            continue;
+        }
+        let ttl = u32::from_be_bytes([
+            pkt[fixed + 4],
+            pkt[fixed + 5],
+            pkt[fixed + 6],
+            pkt[fixed + 7],
+        ]);
+        let (Some((name, _)), Some(rdata)) = (rr_name(pkt, at), rr_rdata(pkt, ty, fixed + 10, end))
+        else {
+            continue;
+        };
+        let t = rr_type_name(ty);
+        out.push(format!("{t} {name} {ttl} IN {t} {rdata}"));
+    }
+    out
+}
+
 pub fn parse_dns_question(pkt: &[u8]) -> Option<(String, u16, usize)> {
     if pkt.len() < 12 {
         return None;
@@ -6803,6 +6958,143 @@ mod tests {
                 "optimistic": off, "disable_cache": true});
             DnsServer::from_config(&serde_json::from_value(cfg).unwrap(), None, None).unwrap();
         }
+    }
+
+    fn rr(name: &[u8], ty: u16, ttl: u32, rdata: &[u8]) -> Vec<u8> {
+        let mut v = name.to_vec();
+        v.extend_from_slice(&ty.to_be_bytes());
+        v.extend_from_slice(&1u16.to_be_bytes());
+        v.extend_from_slice(&ttl.to_be_bytes());
+        v.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        v.extend_from_slice(rdata);
+        v
+    }
+
+    #[test]
+    fn answer_records_are_written_like_miekg_dns() {
+        let mut p = vec![0, 7, 0x81, 0x80, 0, 1, 0, 6, 0, 1, 0, 2];
+        p.extend_from_slice(b"\x01a\x04test\x00\x00\x01\x00\x01");
+        let at = [0xC0, 12];
+        p.extend(rr(&at, 5, 300, b"\x03cdn\xC0\x0E"));
+        p.extend(rr(&at, 1, 60, &[198, 18, 0, 2]));
+        p.extend(rr(
+            &at,
+            28,
+            60,
+            &[0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
+        ));
+        p.extend(rr(&at, 16, 10, b"\x05hi \"x\x02yo"));
+        p.extend(rr(&at, 15, 10, &[0, 10, 2, b'm', b'x', 0xC0, 14]));
+        p.extend(rr(&at, 65280, 10, b"abc"));
+        p.extend(rr(
+            b"\x00",
+            6,
+            900,
+            &[
+                &b"\x02ns\x00\x04root\x00"[..],
+                &1u32.to_be_bytes(),
+                &2u32.to_be_bytes(),
+                &3u32.to_be_bytes(),
+                &4u32.to_be_bytes(),
+                &5u32.to_be_bytes(),
+            ]
+            .concat(),
+        ));
+        p.extend(rr(b"\x00", 41, 0, b""));
+        p.extend(rr(b"\x04a'$\x01\x00", 1, 7, &[1, 2, 3, 4]));
+        assert_eq!(
+            rr_log_lines(&p),
+            vec![
+                "CNAME a.test. 300 IN CNAME cdn.test.",
+                "A a.test. 60 IN A 198.18.0.2",
+                "AAAA a.test. 60 IN AAAA fc00::2",
+                "TXT a.test. 10 IN TXT \"hi \\\"x\" \"yo\"",
+                "MX a.test. 10 IN MX 10 mx.test.",
+                "TYPE65280 a.test. 10 IN TYPE65280 \\# 3 616263",
+                "SOA . 900 IN SOA ns. root. 1 2 3 4 5",
+                "A a\\'$\\001. 7 IN A 1.2.3.4",
+            ]
+        );
+        assert!(rr_log_lines(&p[..p.len() - 3]).is_empty());
+    }
+
+    struct DnsCapture(Mutex<Vec<(log::Level, String)>>);
+
+    impl log::Log for DnsCapture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, r: &log::Record) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((r.level(), r.args().to_string()));
+        }
+        fn flush(&self) {}
+    }
+
+    fn dns_logs(needle: &str) -> Vec<String> {
+        static CAP: std::sync::OnceLock<&'static DnsCapture> = std::sync::OnceLock::new();
+        let cap = CAP.get_or_init(|| {
+            let cap: &'static DnsCapture = Box::leak(Box::new(DnsCapture(Default::default())));
+            let _ = log::set_logger(cap);
+            log::set_max_level(log::LevelFilter::Trace);
+            cap
+        });
+        cap.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(l, m)| *l == log::Level::Info && m.contains(needle))
+            .map(|(_, m)| m.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn answers_are_logged_as_exchanged_cached_optimistic_and_refreshed() {
+        dns_logs("");
+        let port = upstream(0, |_| Some([1, 2, 3, 4])).await;
+        let srv = optimistic_server(port, Some(serde_json::json!(true)));
+        let q = make_query(7, "logged.test", QTYPE_A);
+        srv.handle_query(&q, None).await.unwrap();
+        srv.handle_query(&q, None).await.unwrap();
+        age_cache(&srv, Duration::from_secs(60));
+        srv.handle_query(&q, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            dns_logs(" logged.test."),
+            vec![
+                "dns: exchanged A logged.test. 5 IN A 1.2.3.4",
+                "dns: cached A logged.test. 5 IN A 1.2.3.4",
+                "dns: optimistic A logged.test. 1 IN A 1.2.3.4",
+                "dns: refreshed A logged.test. 5 IN A 1.2.3.4",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn fakeip_answers_are_logged_as_exchanged() {
+        dns_logs("");
+        let pool = Arc::new(
+            FakeIpPool::from_config(&ibbur_proto::config::FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".into(),
+                inet6_range: "fc00::/18".into(),
+            })
+            .unwrap(),
+        );
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "fakeip", "tag": "f"}], "final": "f"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config(&cfg, Some(pool), None).unwrap();
+        srv.handle_query(&make_query(7, "fake-logged.test", QTYPE_A), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            dns_logs("fake-logged.test"),
+            vec!["dns: exchanged A fake-logged.test. 5 IN A 198.18.0.2"]
+        );
     }
 
     #[tokio::test]
