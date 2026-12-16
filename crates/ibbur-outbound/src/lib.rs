@@ -20,6 +20,7 @@ pub mod multiplex;
 pub mod naive;
 pub mod registry;
 pub mod shadowsocks;
+mod sip003;
 pub mod socks_out;
 pub mod transport;
 pub mod trojan;

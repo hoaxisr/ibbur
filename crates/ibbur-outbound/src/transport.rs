@@ -2118,7 +2118,7 @@ impl AsyncWrite for GrpcStream {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn reality_security(reality: serde_json::Value) -> StreamSecurity {
@@ -2147,7 +2147,27 @@ mod tests {
         ));
     }
 
-    async fn read_masked_ws_frame<R: AsyncRead + Unpin>(r: &mut R) -> (u8, Vec<u8>) {
+    pub(crate) async fn accept_ws<S: AsyncRead + AsyncWrite + Unpin>(srv: &mut S) -> String {
+        let (head, _) = read_http_upgrade_headers(srv).await.unwrap();
+        let key = head
+            .split("\r\n")
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                    .map(|(_, v)| v.trim().to_string())
+            })
+            .unwrap();
+        let mut sha1 = Sha1::new();
+        sha1.update(key.as_bytes());
+        sha1.update(WS_GUID.as_bytes());
+        let accept = base64::engine::general_purpose::STANDARD.encode(sha1.finalize());
+        srv.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        head
+    }
+
+    pub(crate) async fn read_masked_ws_frame<R: AsyncRead + Unpin>(r: &mut R) -> (u8, Vec<u8>) {
         let mut h = [0u8; 2];
         r.read_exact(&mut h).await.unwrap();
         let opcode = h[0] & 0x0F;
@@ -2183,22 +2203,7 @@ mod tests {
         };
         let (mut srv, cli) = tokio::io::duplex(65_536);
         let server = tokio::spawn(async move {
-            let (head, _) = read_http_upgrade_headers(&mut srv).await.unwrap();
-            let key = head
-                .split("\r\n")
-                .find_map(|l| {
-                    l.split_once(':')
-                        .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
-                        .map(|(_, v)| v.trim().to_string())
-                })
-                .unwrap();
-            let mut sha1 = Sha1::new();
-            sha1.update(key.as_bytes());
-            sha1.update(WS_GUID.as_bytes());
-            let accept = base64::engine::general_purpose::STANDARD.encode(sha1.finalize());
-            srv.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes())
-                .await
-                .unwrap();
+            let head = accept_ws(&mut srv).await;
             (head, srv)
         });
         let (_ws, consumed) = connect_ws(Box::new(cli), &cfg, Some(early)).await.unwrap();

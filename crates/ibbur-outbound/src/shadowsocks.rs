@@ -83,6 +83,7 @@ pub struct ShadowsocksOutbound {
     master_key: Arc<Vec<u8>>,
     dial_opts: DialOptions,
     mux: Option<Arc<MuxPool>>,
+    plugin: Option<crate::sip003::Plugin>,
 }
 
 impl ShadowsocksOutbound {
@@ -112,6 +113,17 @@ impl ShadowsocksOutbound {
             password,
             dial_opts,
         )?;
+        if let Some(name) = cfg.plugin.as_deref().filter(|p| !p.is_empty()) {
+            s.plugin = Some(
+                crate::sip003::Plugin::new(
+                    name,
+                    cfg.plugin_opts.as_deref().unwrap_or_default(),
+                    host,
+                    port,
+                )
+                .with_context(|| format!("shadowsocks '{}'", cfg.tag))?,
+            );
+        }
         s.mux = match &cfg.multiplex {
             Some(m) => MuxOptions::from_config(m)?.map(|o| Arc::new(MuxPool::new(o))),
             None => None,
@@ -135,13 +147,19 @@ impl ShadowsocksOutbound {
             master_key,
             dial_opts,
             mux: None,
+            plugin: None,
         })
     }
 
     async fn dial_raw_ss_tcp(&self, target: &TargetAddr) -> Result<ProxyStream> {
-        let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
-            .await
-            .with_context(|| format!("shadowsocks '{}' dial server {}", self.tag, self.server))?;
+        let tcp = match &self.plugin {
+            Some(p) => {
+                let label = format!("shadowsocks '{}'", self.tag);
+                p.dial(&self.server, &self.dial_opts, &label).await
+            }
+            None => dial_tcp_stream(&self.server, &self.dial_opts).await,
+        }
+        .with_context(|| format!("shadowsocks '{}' dial server {}", self.tag, self.server))?;
         let stream = ShadowsocksTcpStream::new(
             tcp,
             self.cipher_kind,
@@ -927,6 +945,7 @@ impl PacketStream for ShadowsocksUdpStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn a_new_tcp_stream_holds_no_buffers_until_data_flows() {
@@ -961,5 +980,85 @@ mod tests {
         assert!(!w.check_and_accept(1, 36)); // 100 - 36 == 64 -> outside window
         assert!(w.check_and_accept(1, 37)); // 100 - 37 == 63 -> inside window
         assert!(w.check_and_accept(2, 0)); // independent server session
+    }
+
+    async fn first_bytes_on_the_wire(plugin: &str, opts: &str) -> (Vec<u8>, u16) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let cfg: ibbur_proto::config::OutboundConfig = serde_json::from_value(serde_json::json!({
+            "type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": port,
+            "method": "aes-128-gcm", "password": "pw", "plugin": plugin, "plugin_opts": opts
+        }))
+        .unwrap();
+        let ob = ShadowsocksOutbound::from_config(&cfg, DialOptions::default()).unwrap();
+        let client = tokio::spawn(async move {
+            if let Ok(mut s) = ob
+                .dial_tcp(&TargetAddr::Domain("example.com".into(), 80))
+                .await
+            {
+                let _ = s.write_all(b"x").await;
+                let _ = s.flush().await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let (mut srv, _) = l.accept().await.unwrap();
+        let got = if plugin == "v2ray-plugin" {
+            crate::transport::tests::accept_ws(&mut srv).await;
+            crate::transport::tests::read_masked_ws_frame(&mut srv)
+                .await
+                .1
+        } else {
+            let mut b = vec![0u8; 15];
+            srv.read_exact(&mut b).await.unwrap();
+            b
+        };
+        client.abort();
+        (got, port)
+    }
+
+    #[tokio::test]
+    async fn plugins_wrap_the_shadowsocks_connection() {
+        let (got, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            first_bytes_on_the_wire("obfs-local", "obfs-host=h.test"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, b"GET / HTTP/1.1\r");
+        let (got, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            first_bytes_on_the_wire("obfs-local", "obfs=tls"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got[..3], [22, 3, 1]);
+        let (got, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            first_bytes_on_the_wire("v2ray-plugin", ""),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got[..11], [0, 20, 0, 0, 1, 1, 1, 0x02, 0x9a, 2, 11]);
+        let (got, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            first_bytes_on_the_wire("v2ray-plugin", "mux=0"),
+        )
+        .await
+        .unwrap();
+        assert_ne!(got[..3], [0, 20, 0]);
+    }
+
+    #[test]
+    fn an_unknown_plugin_rejects_the_outbound() {
+        let cfg: ibbur_proto::config::OutboundConfig = serde_json::from_value(serde_json::json!({
+            "type": "shadowsocks", "tag": "ss", "server": "127.0.0.1", "server_port": 1,
+            "method": "aes-128-gcm", "password": "pw", "plugin": "nope"
+        }))
+        .unwrap();
+        let e = ShadowsocksOutbound::from_config(&cfg, DialOptions::default())
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e.contains("plugin not found: nope"), "{e}");
     }
 }

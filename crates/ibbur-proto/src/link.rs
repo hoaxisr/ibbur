@@ -1014,7 +1014,7 @@ fn parse_ss_link(rest: &str) -> Result<ParsedLink> {
         Some((a, b)) => (a, b),
         None => (rest, ""),
     };
-    let (body, _query) = match before_frag.split_once('?') {
+    let (body, query) = match before_frag.split_once('?') {
         Some((a, b)) => (a, b),
         None => (before_frag, ""),
     };
@@ -1053,10 +1053,26 @@ fn parse_ss_link(rest: &str) -> Result<ParsedLink> {
     } else {
         frag
     };
+    let (plugin, plugin_opts) = match parse_query(query)
+        .remove("plugin")
+        .filter(|p| !p.is_empty())
+    {
+        Some(p) => {
+            let (n, o) = p.split_once(';').unwrap_or((&p, ""));
+            let n = match n {
+                "simple-obfs" | "obfs" => "obfs-local",
+                n => n,
+            };
+            (Some(n.to_string()), Some(o.to_string()))
+        }
+        None => (None, None),
+    };
     Ok(ParsedLink {
         name: name.clone(),
         outbound: OutboundConfig {
             outbound_type: "shadowsocks".to_string(),
+            plugin,
+            plugin_opts,
             tag: name,
             server: Some(host),
             server_port: Some(port),
@@ -2217,6 +2233,34 @@ mod tests {
             format!("{e:#}").contains("finalmask: mask \"header-custom\" is not supported"),
             "{e:#}"
         );
+    }
+
+    #[test]
+    fn ss_link_carries_its_sip003_plugin() {
+        let ob = |q: &str| {
+            parse_proxy_link(
+                &format!("ss://YWVzLTEyOC1nY206cHc@1.2.3.4:8388/{q}#n"),
+                None,
+            )
+            .unwrap()
+            .remove(0)
+            .outbound
+        };
+        let o = ob("?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dh.test");
+        assert_eq!(o.plugin.as_deref(), Some("obfs-local"));
+        assert_eq!(o.plugin_opts.as_deref(), Some("obfs=http;obfs-host=h.test"));
+        let o = ob("?plugin=simple-obfs");
+        assert_eq!(
+            (o.plugin.as_deref(), o.plugin_opts.as_deref()),
+            (Some("obfs-local"), Some(""))
+        );
+        let o = ob("?plugin=v2ray-plugin%3Btls");
+        assert_eq!(
+            (o.plugin.as_deref(), o.plugin_opts.as_deref()),
+            (Some("v2ray-plugin"), Some("tls"))
+        );
+        let o = ob("");
+        assert_eq!((o.plugin, o.plugin_opts), (None, None));
     }
 
     #[test]

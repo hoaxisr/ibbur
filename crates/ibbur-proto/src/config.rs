@@ -680,6 +680,10 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub method: Option<String>,
     #[serde(default)]
+    pub plugin: Option<String>,
+    #[serde(default)]
+    pub plugin_opts: Option<String>,
+    #[serde(default)]
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
