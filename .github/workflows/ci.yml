@@ -1,0 +1,93 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  STABLE: 1.96.0
+  NIGHTLY: nightly-2026-12-10
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$STABLE" --profile minimal -c rustfmt,clippy && rustup default "$STABLE"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p ibbur-core --no-default-features --features lite -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$STABLE" --profile minimal && rustup default "$STABLE"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --workspace
+      - name: tun and tproxy tests in a user namespace
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          B=$(cargo test -q -p ibbur-inbound --no-run --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | head -1)
+          for t in tun::tests::external_configuration_brings_the_tun_up_with_its_mtu_and_no_address \
+                   tproxy::tests::replies_leave_from_the_original_destination_through_an_isolated_socket; do
+            IBBUR_TUN_TESTS=1 unshare -Urn "$B" "$t" --exact | tee out.log
+            grep -q "1 passed" out.log
+          done
+
+  cross-aarch64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$STABLE" --profile minimal -t aarch64-unknown-linux-musl && rustup default "$STABLE"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check -p ibbur-core --target aarch64-unknown-linux-musl
+      - run: cargo check -p ibbur-core --target aarch64-unknown-linux-musl --no-default-features --features lite
+
+  cross-mips:
+    runs-on: ubuntu-24.04
+    env:
+      MCC: ${{ github.workspace }}/../mipsel-linux-muslsf-cross/bin/mipsel-linux-muslsf-gcc
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$NIGHTLY" --profile minimal -c rust-src && rustup default "$NIGHTLY"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check -Z build-std=std,panic_abort -p ibbur-core --target mipsel-unknown-linux-musl
+      - run: cargo check -Z build-std=std,panic_abort -p ibbur-core --target mips-unknown-linux-musl
+      - id: tc
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/../mipsel-linux-muslsf-cross
+          key: mipsel-linux-muslsf-cross-0d42ee6f
+      - if: steps.tc.outputs.cache-hit != 'true'
+        working-directory: ${{ github.workspace }}/..
+        run: |
+          curl -fsSLo tc.tgz https://musl.cc/mipsel-linux-muslsf-cross.tgz
+          echo "0d42ee6f9d9fe844875d9031bdfe05cf4cb6e80c7d669452295d1b2d5e14e98a0b59aa4b06be4ac0567dfebdf4bf007fbd62ec29d4b7bf677461e132e54345a8  tc.tgz" | sha512sum -c
+          tar xzf tc.tgz && rm tc.tgz
+      - run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends qemu-user-static
+      - name: ibbur-desync tests under qemu-mipsel
+        run: |
+          SHIM="$RUNNER_TEMP/mipsel-unwind-shim"; mkdir -p "$SHIM"
+          ln -sf "$("$MCC" -print-file-name=libgcc_eh.a)" "$SHIM/libunwind.a"
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_LINKER="$MCC" \
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static,+soft-float -C link-self-contained=no -L native=$SHIM" \
+          CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUNNER=qemu-mipsel-static \
+          cargo test -Z build-std --target mipsel-unknown-linux-musl -p ibbur-desync
