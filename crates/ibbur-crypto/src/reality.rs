@@ -254,7 +254,14 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
             verifier: crate::tls::build_server_cert_verifier(true, &[], None)?,
             client_cert: None,
             ech_config_list: None,
-            pq_enabled: cfg.support_x25519mlkem768 && cfg.fingerprint == Fingerprint::Chrome,
+            pq_enabled: cfg.support_x25519mlkem768
+                && matches!(
+                    cfg.fingerprint,
+                    Fingerprint::Chrome
+                        | Fingerprint::Firefox
+                        | Fingerprint::Safari
+                        | Fingerprint::Randomized
+                ),
             record_fragment: false,
             quic_parrot: false,
         },
@@ -1602,12 +1609,25 @@ mod tests {
                         hello_ext(&out.record, 0x001b).unwrap(),
                         [0x04, 0x00, 0x01, 0x00, 0x02]
                     );
-                    assert_eq!(share_groups(&out.record), [0x001d, 0x0017]);
+                    assert_eq!(
+                        share_groups(&out.record),
+                        [GROUP_X25519_MLKEM768, GROUP_X25519, 0x0017]
+                    );
+                    assert!(out.pq_mlkem_dk.is_some());
                 }
-                F::Safari | F::Ios => {
+                F::Safari => {
+                    assert!(grease, "{types:x?}");
+                    assert_eq!(hello_ext(&out.record, 0x001b).unwrap(), [0x02, 0x00, 0x01]);
+                    let groups = share_groups(&out.record);
+                    assert!(is_grease(groups[0]));
+                    assert_eq!(&groups[1..], [GROUP_X25519_MLKEM768, GROUP_X25519]);
+                    assert!(out.pq_mlkem_dk.is_some());
+                }
+                F::Ios => {
                     assert!(grease, "{types:x?}");
                     assert_eq!(hello_ext(&out.record, 0x001b).unwrap(), [0x02, 0x00, 0x01]);
                     assert!(!share_groups(&out.record).contains(&GROUP_X25519_MLKEM768));
+                    assert!(out.pq_mlkem_dk.is_none());
                 }
                 F::Chrome => {
                     assert!(
@@ -1625,7 +1645,10 @@ mod tests {
                     assert!(!share_groups(&out.record).contains(&GROUP_X25519_MLKEM768));
                     assert!(out.pq_mlkem_dk.is_none());
                 }
-                F::Randomized => {}
+                F::Randomized => {
+                    assert!(share_groups(&out.record).contains(&GROUP_X25519_MLKEM768));
+                    assert!(out.pq_mlkem_dk.is_some());
+                }
             }
         }
     }
