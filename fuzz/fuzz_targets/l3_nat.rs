@@ -26,12 +26,14 @@ fuzz_target!(|data: &[u8]| {
         let now = start + Duration::from_secs(step * u64::from(op >> 2));
         match op & 3 {
             0 => drop(nat.translate_outbound(&mut pkt, now)),
-            1 => drop(nat.translate_inbound(&mut pkt, now)),
+            1 => {
+                std::hint::black_box(nat.translate_inbound(&mut pkt, now));
+            }
             2 => nat.prune_expired(now),
             _ => {
                 let mut out = pkt.clone();
                 drop(nat.translate_outbound(&mut out, now));
-                drop(nat.translate_inbound(&mut out, now));
+                std::hint::black_box(nat.translate_inbound(&mut out, now));
             }
         }
     }

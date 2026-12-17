@@ -32,3 +32,6 @@ zeroize.workspace = true
 
 ibbur-crypto.workspace = true
 ibbur-proto.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

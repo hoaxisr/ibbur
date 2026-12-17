@@ -24,3 +24,22 @@ pub mod tg_mtproto;
 pub mod tg_web;
 pub(crate) mod util;
 pub mod vless;
+
+#[cfg(fuzzing)]
+pub mod fuzz_api {
+    use crate::vless::{VlessClientSpec, parse_vless_header_ex};
+
+    pub fn vless_header(buf: &[u8]) {
+        let clients = [VlessClientSpec {
+            uuid: uuid::Uuid::from_u128(1),
+            max_ips: 0,
+        }];
+        for (vision, mux) in [(false, false), (true, true)] {
+            drop(parse_vless_header_ex(buf, &clients, vision, mux));
+        }
+    }
+
+    pub fn reality(buf: &[u8]) -> [bool; 3] {
+        crate::reality_server::fuzz_parse(buf)
+    }
+}

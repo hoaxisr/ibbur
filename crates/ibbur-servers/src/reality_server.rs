@@ -3398,6 +3398,15 @@ fn try_pop_mux_frame(acc: &mut Vec<u8>) -> Option<Result<MuxFrame, ()>> {
     }))
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_parse(buf: &[u8]) -> [bool; 3] {
+    [
+        parse_client_hello(buf.to_vec()).is_some(),
+        parse_dest_server_hello(buf).is_some(),
+        parse_mux_target(buf).is_some(),
+    ]
+}
+
 fn parse_mux_target(meta: &[u8]) -> Option<(u8, TargetAddr)> {
     if meta.len() < 4 {
         return None;
