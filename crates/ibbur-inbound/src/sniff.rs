@@ -336,9 +336,8 @@ fn bencode(d: &[u8], pos: usize, depth: u8) -> Option<usize> {
         b'0'..=b'9' => {
             let n = d[pos..].iter().take_while(|b| b.is_ascii_digit()).count();
             let len: usize = std::str::from_utf8(&d[pos..pos + n]).ok()?.parse().ok()?;
-            let start = pos + n + 1;
-            (d.get(pos + n) == Some(&b':') && d.len() >= start.checked_add(len)?)
-                .then_some(start + len)
+            let end = (pos + n + 1).checked_add(len)?;
+            (d.get(pos + n) == Some(&b':') && d.len() >= end).then_some(end)
         }
         b'l' | b'd' if depth < 16 => {
             let mut p = pos + 1;
@@ -488,7 +487,7 @@ pub(crate) fn stream_client(protocol: &str, data: &[u8]) -> Option<String> {
     if protocol != "ssh" {
         return None;
     }
-    let rest = &data[8..];
+    let rest = data.get(8..)?;
     let line = rest.split(|&b| b == b'\n').next()?;
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     Some(String::from_utf8_lossy(line).into_owned()).filter(|c| !c.is_empty())
@@ -631,6 +630,18 @@ pub(crate) fn client_hello(sni: Option<&str>) -> Vec<u8> {
 pub(crate) mod tests {
     use super::*;
     use ibbur_desync::parser::QuicVersion;
+
+    #[test]
+    fn a_huge_bencode_length_without_colon_is_no_dht() {
+        assert!(!dht(b"d18446744073709551615"));
+        assert!(!dht(b"d18446744073709551615:"));
+    }
+
+    #[test]
+    fn ssh_client_of_a_short_buffer_is_none() {
+        assert_eq!(stream_client("ssh", b""), None);
+        assert_eq!(stream_client("ssh", b"SSH-2.0"), None);
+    }
 
     #[test]
     fn a_client_hello_gives_tls_and_its_server_name() {
