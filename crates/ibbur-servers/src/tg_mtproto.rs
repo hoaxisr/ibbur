@@ -1739,6 +1739,16 @@ where
     Ok(())
 }
 
+#[cfg(fuzzing)]
+pub async fn fuzz_fake_tls_reader(data: &[u8]) {
+    let mut r = FakeTlsReader::new(data);
+    let mut buf = [0u8; 1500];
+    while r.read_app_data(&mut buf).await.is_ok_and(|n| n > 0) {}
+    let mut r = FakeTlsReader::new(data);
+    let mut exact = [0u8; 64];
+    drop(r.read_exact_app_data(&mut exact).await);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

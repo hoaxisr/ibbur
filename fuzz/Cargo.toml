@@ -16,7 +16,7 @@ ibbur-servers = { path = "../crates/ibbur-servers" }
 ibbur-desync = { path = "../crates/ibbur-desync" }
 ibbur-outbound = { path = "../crates/ibbur-outbound" }
 ibbur-crypto = { path = "../crates/ibbur-crypto" }
-tokio = { version = "1", features = ["rt", "io-util"] }
+tokio = { version = "1", features = ["rt", "io-util", "time"] }
 
 [patch.crates-io]
 quinn-proto = { path = "../vendor/quinn-proto" }
@@ -115,6 +115,20 @@ bench = false
 [[bin]]
 name = "frames"
 path = "fuzz_targets/frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mux"
+path = "fuzz_targets/mux.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tg_stream"
+path = "fuzz_targets/tg_stream.rs"
 test = false
 doc = false
 bench = false

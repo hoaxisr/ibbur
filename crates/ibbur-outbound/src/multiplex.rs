@@ -2255,6 +2255,45 @@ impl MuxPool {
     }
 }
 
+#[cfg(fuzzing)]
+pub async fn fuzz_session(sel: u8, data: &[u8]) {
+    let (cli, mut srv) = tokio::io::duplex(data.len() + 1);
+    if srv.write_all(data).await.is_err() {
+        return;
+    }
+    drop(srv);
+    let run = async {
+        let mut streams = Vec::new();
+        match sel % 3 {
+            0 | 1 => {
+                let proto = if sel % 3 == 0 {
+                    MuxProtocol::Smux
+                } else {
+                    MuxProtocol::Yamux
+                };
+                let session = Arc::new(FramedMuxSession::start(proto, Box::new(cli)));
+                for _ in 0..2 {
+                    if let Ok(st) = session.open_raw_stream().await {
+                        streams.push(st);
+                    }
+                }
+            }
+            _ => {
+                if let Ok(session) = H2MuxSession::connect(Box::new(cli)).await
+                    && let Ok(st) = session.open_raw_stream().await
+                {
+                    streams.push(st);
+                }
+            }
+        }
+        let mut buf = vec![0u8; 4096];
+        for mut st in streams {
+            while st.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        }
+    };
+    drop(tokio::time::timeout(Duration::from_millis(200), run).await);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
