@@ -30,7 +30,7 @@ pub fn validate_socket_options(ifname: &str, fwmark: u32) -> Result<(), String> 
     #[cfg(target_os = "linux")]
     {
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
-            .map_err(|e| format!("socket() failed: {e}"))?;
+            .map_err(|_| "socket() failed".to_string())?;
         apply_udp_sockopts(&sock, ifname, fwmark)
     }
     #[cfg(not(target_os = "linux"))]
@@ -43,14 +43,26 @@ pub fn validate_socket_options(ifname: &str, fwmark: u32) -> Result<(), String> 
 }
 
 #[cfg(target_os = "linux")]
+fn strerror(e: &std::io::Error) -> String {
+    let s = e.to_string();
+    match e.raw_os_error() {
+        Some(code) => s
+            .strip_suffix(&format!(" (os error {code})"))
+            .unwrap_or(&s)
+            .to_string(),
+        None => s,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn apply_udp_sockopts(sock: &Socket, ifname: &str, fwmark: u32) -> Result<(), String> {
     if !ifname.is_empty() {
         sock.bind_device(Some(ifname.as_bytes()))
-            .map_err(|e| format!("SO_BINDTODEVICE({ifname}) failed: {e}"))?;
+            .map_err(|e| format!("SO_BINDTODEVICE({ifname}) failed: {}", strerror(&e)))?;
     }
     if fwmark != 0 {
         sock.set_mark(fwmark)
-            .map_err(|e| format!("SO_MARK({fwmark}) failed: {e}"))?;
+            .map_err(|e| format!("SO_MARK({fwmark}) failed: {}", strerror(&e)))?;
     }
     Ok(())
 }
@@ -1697,6 +1709,15 @@ mod tests {
             }
         });
         (addr, handle)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sockopt_errors_carry_strerror_without_os_code() {
+        assert_eq!(
+            validate_socket_options("nosuch0", 0),
+            Err("SO_BINDTODEVICE(nosuch0) failed: No such device".to_string())
+        );
     }
 
     #[tokio::test]

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::crypto::{
-    SplitMix64, WgIdentity, blake2s256, decode_base64_lenient, decode_hex_lenient, decode_key_32,
+    SplitMix64, WgIdentity, blake2s256, decode_base64_lenient, decode_key_32, hex_decode,
     zeroize_bytes, zeroize_string,
 };
 
@@ -1063,8 +1063,15 @@ fn parse_config_value(root: &Value) -> Result<ScoutConfig> {
                                     if hs.is_empty() {
                                         continue;
                                     }
-                                    let bytes = decode_hex_lenient(hs, 1400)
-                                        .map_err(|e| anyhow::anyhow!("awg.i[{idx}]: {e}"))?;
+                                    let bytes = hex_decode(hs).ok_or_else(|| {
+                                        anyhow::anyhow!("awg.i[{idx}]: invalid hex")
+                                    })?;
+                                    if bytes.len() > 1400 {
+                                        bail!(
+                                            "awg.i[{idx}]: packet too large ({} bytes)",
+                                            bytes.len()
+                                        );
+                                    }
                                     if !bytes.is_empty() {
                                         awg.init_pkts[idx] = Some(bytes);
                                     }
@@ -1360,6 +1367,36 @@ mod tests {
         )
         .unwrap();
         assert!(cfg_null.exclude_colos.is_empty());
+    }
+
+    #[test]
+    fn awg_i_hex_errors_match_warpscout() {
+        let priv_k = sample_key_b64(11);
+        let parse = |hs: &str| {
+            let raw = serde_json::json!({"private_key": priv_k, "awg": {"i": [null, hs]}});
+            parse_config_bytes(raw.to_string().as_bytes())
+                .map(|c| c.awg.init_pkts[1].clone())
+                .map_err(|e| e.to_string())
+        };
+        for bad in ["zz", "123", " 0x12", "12\u{c}34", "1:2", "x12", "12x"] {
+            assert_eq!(
+                parse(bad),
+                Err("awg.i[1]: invalid hex".to_string()),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            parse(&"ab".repeat(1401)),
+            Err("awg.i[1]: packet too large (1401 bytes)".to_string())
+        );
+        assert_eq!(parse(&"ab".repeat(1400)), Ok(Some(vec![0xab; 1400])));
+        assert_eq!(
+            parse("0Xde:ad be\tef\r\n"),
+            Ok(Some(vec![0xde, 0xad, 0xbe, 0xef]))
+        );
+        assert_eq!(parse("12 34"), Ok(Some(vec![0x12, 0x34])));
+        assert_eq!(parse(" \n"), Ok(None));
+        assert_eq!(parse("0x"), Ok(None));
     }
 
     #[test]

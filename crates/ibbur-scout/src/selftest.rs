@@ -3,7 +3,7 @@ use std::net::Ipv4Addr;
 
 use crate::crypto::{
     Tai64nClock, aead_open_nonce, aead_seal_nonce, blake2s128_mac, blake2s256, blake2s256_keyed,
-    decode_hex_lenient, hmac_blake2s, wg_kdf3, wg_nonce, x25519_dh, x25519_public,
+    hex_decode, hmac_blake2s, wg_kdf3, wg_nonce, x25519_dh, x25519_public,
 };
 use crate::netpkt::{TCPF_SYN, build_icmp_echo, build_tcp, parse_ipv4_packet};
 
@@ -31,7 +31,7 @@ const VEC_X_B_PUB: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7
 const VEC_X_SHARED: &str = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
 
 fn check_vec(out: &mut dyn Write, name: &str, got: &[u8], want_hex: &str, verbose: bool) -> usize {
-    let want = decode_hex_lenient(want_hex, 512).unwrap_or_default();
+    let want = hex_decode(want_hex).unwrap_or_default();
     let ok = !want.is_empty() && got == want.as_slice();
     if verbose || !ok {
         let _ = writeln!(
@@ -109,15 +109,9 @@ pub fn run_selftest(out: &mut dyn Write, verbose: bool) -> usize {
     fails += check_vec(out, "wg kdf t3", &t3, VEC_KDF_T3, verbose);
 
     // ChaCha20-Poly1305, RFC 8439 section 2.8.2
-    let aead_key: [u8; 32] = decode_hex_lenient(VEC_AEAD_KEY, 32)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let aead_nonce: [u8; 12] = decode_hex_lenient(VEC_AEAD_NONCE, 12)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let aead_ad = decode_hex_lenient(VEC_AEAD_AD, 64).unwrap();
+    let aead_key: [u8; 32] = hex_decode(VEC_AEAD_KEY).unwrap().try_into().unwrap();
+    let aead_nonce: [u8; 12] = hex_decode(VEC_AEAD_NONCE).unwrap().try_into().unwrap();
+    let aead_ad = hex_decode(VEC_AEAD_AD).unwrap();
     let mut ct_tag = vec![0u8; VEC_AEAD_PT.len() + 16];
     let seal_ok =
         aead_seal_nonce(&aead_key, &aead_nonce, VEC_AEAD_PT, &aead_ad, &mut ct_tag).is_ok();
@@ -171,14 +165,8 @@ pub fn run_selftest(out: &mut dyn Write, verbose: bool) -> usize {
     );
 
     // X25519 RFC 7748 section 6.1
-    let a_priv: [u8; 32] = decode_hex_lenient(VEC_X_A_PRIV, 32)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let b_priv: [u8; 32] = decode_hex_lenient(VEC_X_B_PRIV, 32)
-        .unwrap()
-        .try_into()
-        .unwrap();
+    let a_priv: [u8; 32] = hex_decode(VEC_X_A_PRIV).unwrap().try_into().unwrap();
+    let b_priv: [u8; 32] = hex_decode(VEC_X_B_PRIV).unwrap().try_into().unwrap();
     let a_pub = x25519_public(&a_priv);
     let b_pub = x25519_public(&b_priv);
     fails += check_vec(

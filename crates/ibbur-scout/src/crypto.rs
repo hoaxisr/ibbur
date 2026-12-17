@@ -300,30 +300,24 @@ pub fn decode_key_32(raw: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-/// Hex decoder matching `hex_decode` in `wgcrypto.c` (optional `0x`/`0X`, ignores whitespace & `:`).
-pub fn decode_hex_lenient(input: &str, max_bytes: usize) -> Result<Vec<u8>> {
-    let trimmed = input.trim();
-    let stripped = trimmed
-        .strip_prefix("0x")
-        .or_else(|| trimmed.strip_prefix("0X"))
-        .unwrap_or(trimmed);
-    let mut clean = String::with_capacity(stripped.len());
-    for b in stripped.bytes() {
-        if b.is_ascii_whitespace() || b == b':' {
+pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    let s = input.as_bytes();
+    let s = match s {
+        [b'0', b'x' | b'X', rest @ ..] => rest,
+        _ => s,
+    };
+    let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let mut i = 0;
+    while i < s.len() {
+        if matches!(s[i], b' ' | b':' | b'\n' | b'\r' | b'\t') {
+            i += 1;
             continue;
         }
-        if !b.is_ascii_hexdigit() {
-            bail!("invalid hex byte '{}'", b as char);
-        }
-        clean.push(b as char);
+        out.push(nib(s[i])? << 4 | nib(*s.get(i + 1)?)?);
+        i += 2;
     }
-    if !clean.len().is_multiple_of(2) {
-        bail!("odd number of hex digits");
-    }
-    if clean.len() / 2 > max_bytes {
-        bail!("hex payload exceeds max {} bytes", max_bytes);
-    }
-    hex::decode(&clean).map_err(|e| anyhow::anyhow!("invalid hex: {e}"))
+    Some(out)
 }
 
 /// Precomputed static Noise_IKpsk2 identity shared across candidates targeting the same peer.
@@ -643,10 +637,9 @@ mod tests {
         assert_eq!(decode_base64_lenient("  AQID \n").unwrap(), vec![1, 2, 3]);
         assert_eq!(decode_base64_lenient("-_8").unwrap(), vec![0xfb, 0xff]);
         assert_eq!(
-            decode_hex_lenient("0Xde:ad be:ef", 16).unwrap(),
+            hex_decode("0Xde:ad be:ef").unwrap(),
             vec![0xde, 0xad, 0xbe, 0xef]
         );
-        assert!(decode_hex_lenient("abc", 16).is_err());
-        assert!(decode_hex_lenient("aabbcc", 2).is_err());
+        assert!(hex_decode("abc").is_none());
     }
 }
