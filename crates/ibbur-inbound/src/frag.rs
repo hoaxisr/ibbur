@@ -108,9 +108,12 @@ impl Defrag {
 }
 
 pub(crate) fn split(pkt: Vec<u8>, mtu: usize) -> Vec<Vec<u8>> {
-    let ihl = ((pkt[0] & 0x0f) as usize) * 4;
+    let Some(&b0) = pkt.first() else {
+        return vec![pkt];
+    };
+    let ihl = ((b0 & 0x0f) as usize) * 4;
     let step = mtu.saturating_sub(ihl) & !7;
-    if pkt.len() <= mtu || pkt[0] >> 4 != 4 || step == 0 {
+    if pkt.len() <= mtu || b0 >> 4 != 4 || ihl < 20 || ihl > pkt.len() || step == 0 {
         return vec![pkt];
     }
     let body = &pkt[ihl..];
@@ -134,6 +137,13 @@ pub(crate) fn split(pkt: Vec<u8>, mtu: usize) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_leaves_packets_with_a_bad_header_whole() {
+        assert_eq!(split(Vec::new(), 576), [Vec::<u8>::new()]);
+        assert_eq!(split(vec![0x40; 55], 48), [vec![0x40; 55]]);
+        assert_eq!(split(vec![0x4f; 51], 40), [vec![0x4f; 51]]);
+    }
 
     fn whole(len: usize) -> Vec<u8> {
         let data: Vec<u8> = (0..len).map(|i| (i * 7) as u8).collect();
