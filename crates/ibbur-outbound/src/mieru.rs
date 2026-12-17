@@ -3273,6 +3273,11 @@ fn test_shape(username: &str) -> crate::mieru_tp::Shape {
     crate::mieru_tp::Shape::new(crate::mieru_tp::effective(&Default::default(), 0), username)
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![decode_metadata(d).is_ok()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

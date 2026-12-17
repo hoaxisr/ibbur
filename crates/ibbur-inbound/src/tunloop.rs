@@ -335,6 +335,11 @@ impl Liveness {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_parse(p: &[u8]) -> bool {
+    parse(p).is_some()
+}
+
 fn parse(p: &[u8]) -> Option<Seg<'_>> {
     let (src, dst, t) = match p.first()? >> 4 {
         4 => {

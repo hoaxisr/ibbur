@@ -980,6 +980,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
     }
 }
 
+#[cfg(fuzzing)]
+pub fn fuzz_record_stream<S>(io: S, suite_id: u16) -> Result<Tls13Stream<S>> {
+    Tls13Stream::from_suite_secrets(io, suite_id, vec![7; 48], vec![9; 48])
+}
+
 impl<S> Tls13Stream<S> {
     pub(crate) fn from_suite_secrets(
         io: S,

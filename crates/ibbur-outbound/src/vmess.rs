@@ -1810,6 +1810,11 @@ impl Outbound for VmessOutbound {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![decode_vmess_addr_slice(d).is_ok()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

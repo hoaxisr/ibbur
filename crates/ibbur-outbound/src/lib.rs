@@ -41,3 +41,19 @@ pub use registry::{
     build_leaf_outbound, probe_builtin_targets, probe_outbound_delay, probe_outbound_delay_timed,
     probe6_builtin_targets,
 };
+
+#[cfg(fuzzing)]
+pub mod fuzz_api {
+    pub fn frames(d: &[u8]) {
+        std::hint::black_box(crate::masque::fuzz(d));
+        std::hint::black_box(crate::hysteria2::fuzz(d));
+        std::hint::black_box(crate::transport::fuzz(d));
+        std::hint::black_box(crate::naive::fuzz(d));
+        std::hint::black_box(crate::vmess::fuzz(d));
+        std::hint::black_box(crate::trusttunnel::fuzz(d));
+        std::hint::black_box(crate::xhttp_h1::fuzz(d));
+        std::hint::black_box(crate::mieru::fuzz(d));
+        std::hint::black_box(crate::tuic::fuzz(d));
+        std::hint::black_box(crate::direct::fuzz(d));
+    }
+}

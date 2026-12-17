@@ -1226,6 +1226,15 @@ impl AsyncWrite for H2TunnelStream {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![
+        parse_dns_a_reply(d, 1).is_some(),
+        d.get(..16)
+            .is_some_and(|b| decode_padded_ip(b).is_loopback()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

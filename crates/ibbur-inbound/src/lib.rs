@@ -24,4 +24,20 @@ pub mod fuzz_api {
         drop(crate::sniff::packet_sniff(&[data], &[]));
         drop(crate::sniff::packet_sniff(&[a, b], &[]));
     }
+
+    pub fn packet(pkt: &[u8]) {
+        std::hint::black_box(crate::tunloop::fuzz_parse(pkt));
+        std::hint::black_box(crate::tun::fuzz_parse(pkt));
+        let mut defrag = crate::frag::Defrag::default();
+        let now = std::time::Instant::now();
+        for chunk in pkt.chunks(97) {
+            if crate::frag::is_v4_fragment(chunk) {
+                drop(defrag.push(chunk, now));
+            }
+        }
+        if crate::frag::is_v4_fragment(pkt) {
+            drop(defrag.push(pkt, now));
+        }
+        drop(crate::frag::split(pkt.to_vec(), 576));
+    }
 }

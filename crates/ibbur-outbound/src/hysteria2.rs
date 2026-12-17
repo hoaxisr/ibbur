@@ -1292,6 +1292,14 @@ fn hpack_huff_decode(src: &[u8]) -> Option<String> {
 
 // ---- Salamander UDP obfuscation socket wrapper for quinn ----
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![
+        parse_hy2_auth_response(d).is_ok(),
+        decode_qpack_auth_headers(d).is_ok(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

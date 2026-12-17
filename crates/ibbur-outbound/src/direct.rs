@@ -1046,6 +1046,14 @@ impl PacketStream for DirectPacketStream {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![
+        !parse_udp_dns_ips(d, 1).1.is_empty(),
+        !parse_udp_dns_ips(d, 28).1.is_empty(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

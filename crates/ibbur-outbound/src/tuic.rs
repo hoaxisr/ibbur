@@ -671,6 +671,11 @@ fn decode_tuic_addr_opt(d: &[u8]) -> Result<(Option<TargetAddr>, usize)> {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![decode_tuic_addr_opt(d).is_ok()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

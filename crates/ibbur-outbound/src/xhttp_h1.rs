@@ -417,6 +417,11 @@ impl AsyncWrite for ChunkedWriter {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![parse_head(d).is_ok()]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1883,6 +1883,19 @@ fn hpack_huffman_decode(src: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![
+        decode_h3_ip_datagram(d, 0).is_some(),
+        decode_h3_ip_datagram(d, 4).is_some(),
+        decode_h2_datagram_capsule_payload(d, true).is_some(),
+        decode_h2_datagram_capsule_payload(d, false).is_some(),
+        decode_quic_varint(d).is_some(),
+        parse_h3_server_settings(d).is_ok(),
+        decode_qpack_status(d).is_ok(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

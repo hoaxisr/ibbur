@@ -1776,6 +1776,16 @@ fn hpack_huff_decode_ascii(src: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&out).into_owned())
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![
+        d.first()
+            .and_then(|b| d.get(..1 << (b >> 6)))
+            .is_some_and(|v| decode_quic_varint(v) > 0),
+        parse_h3_connect_response(d).is_ok(),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

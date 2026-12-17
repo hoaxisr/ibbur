@@ -3032,3 +3032,11 @@ pub(crate) mod tests {
         assert_eq!(&out[..n], b"OK");
     }
 }
+
+#[cfg(fuzzing)]
+pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    vec![
+        decode_proto_varint_u64(d, &mut 0).is_some(),
+        decode_grpc_hunk_body(d).is_ok(),
+    ]
+}

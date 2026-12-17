@@ -730,6 +730,14 @@ struct ParsedIpPacket<'a> {
     dst_ip: IpAddr,
 }
 
+#[cfg(fuzzing)]
+pub(crate) fn fuzz_parse(pkt: &[u8]) -> [bool; 2] {
+    [
+        parse_ip_packet(pkt).is_some(),
+        extract_l3_flow_tuple(pkt).is_some(),
+    ]
+}
+
 fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIpPacket<'_>> {
     if pkt.is_empty() {
         return None;

@@ -14,6 +14,9 @@ ibbur-proto = { path = "../crates/ibbur-proto" }
 ibbur-router = { path = "../crates/ibbur-router" }
 ibbur-servers = { path = "../crates/ibbur-servers" }
 ibbur-desync = { path = "../crates/ibbur-desync" }
+ibbur-outbound = { path = "../crates/ibbur-outbound" }
+ibbur-crypto = { path = "../crates/ibbur-crypto" }
+tokio = { version = "1", features = ["rt", "io-util"] }
 
 [patch.crates-io]
 quinn-proto = { path = "../vendor/quinn-proto" }
@@ -84,6 +87,34 @@ bench = false
 [[bin]]
 name = "tls_parse"
 path = "fuzz_targets/tls_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ip_packet"
+path = "fuzz_targets/ip_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wg_rx"
+path = "fuzz_targets/wg_rx.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tls_client"
+path = "fuzz_targets/tls_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frames"
+path = "fuzz_targets/frames.rs"
 test = false
 doc = false
 bench = false

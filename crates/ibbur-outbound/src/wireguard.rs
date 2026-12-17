@@ -3628,6 +3628,128 @@ async fn process_handshake_udp_packet(
     false
 }
 
+#[cfg(fuzzing)]
+pub mod fuzz_rx {
+    use super::*;
+
+    struct Fixture {
+        rt: tokio::runtime::Runtime,
+        snaps: [DataPlaneSnapshot; 2],
+        obfs: [AwgObfConfig; 2],
+        disp: L3Dispatcher,
+        ctrl_tx: mpsc::Sender<CtrlEvent>,
+        ctrl_rx: StdMutex<mpsc::Receiver<CtrlEvent>>,
+        stack_rx: StdMutex<mpsc::Receiver<Vec<u8>>>,
+        tun_rx: StdMutex<mpsc::Receiver<Vec<u8>>>,
+    }
+
+    fn fixture() -> &'static Fixture {
+        static F: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+        F.get_or_init(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _g = rt.enter();
+            let key = [0x42u8; 32];
+            let snap = |pending: bool| {
+                let kp = Arc::new(SessionKeypair {
+                    local_index: 7,
+                    remote_index: 9,
+                    send_cipher: AeadCipher::new_chacha20_poly1305(&key),
+                    recv_cipher: AeadCipher::new_chacha20_poly1305(&key),
+                    send_nonce: PortableAtomicU64::new(0),
+                    replay: StdMutex::new(ReplayFilter::new()),
+                    created: Instant::now(),
+                    rekey_after: Duration::from_secs(120),
+                    reject_after: Duration::from_secs(180),
+                    rekey_triggered: AtomicBool::new(false),
+                    rekey_notified: AtomicBool::new(false),
+                    rekey_needed: AtomicBool::new(false),
+                });
+                let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                std_sock.set_nonblocking(true).unwrap();
+                DataPlaneSnapshot {
+                    udp: UdpPair {
+                        v4: Some(Arc::new(UdpSocket::from_std(std_sock).unwrap())),
+                        v6: None,
+                        detour: None,
+                    },
+                    has_reserved: pending,
+                    any_pending_hs: pending,
+                    peers: vec![PeerFastEntry {
+                        allowed_ips: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+                        reserved: pending.then_some([1, 2, 3]),
+                        active_addr: Some("127.0.0.1:51820".parse().unwrap()),
+                        current: Some(Arc::clone(&kp)),
+                        previous: Some(kp),
+                        activity: Arc::new(PeerActivity::new()),
+                    }],
+                }
+            };
+            let range = |min, max| UintRangeField { min, max };
+            let awg = AwgObfConfig {
+                s1: 15,
+                s2: 16,
+                s3: 17,
+                s4: 18,
+                h1: range(100, 200),
+                h2: range(300, 400),
+                h3: range(500, 600),
+                h4: range(700, 800),
+                header_protection_key: Some([9; 32]),
+                content_padding_addition: range(0, 32),
+                random_trailers: true,
+                ..AwgObfConfig::default()
+            };
+            let (stack_tx, stack_rx) = mpsc::channel(64);
+            let (tun_tx, tun_rx) = mpsc::channel(64);
+            let hub = L3Hub::new(
+                VirtualIpConfig {
+                    local_v4: Some((Ipv4Addr::new(10, 99, 0, 2), 32)),
+                    local_v6: Some(("fd00::2".parse().unwrap(), 128)),
+                    mtu: 1420,
+                },
+                tun_tx,
+            );
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(64);
+            let snaps = [snap(false), snap(true)];
+            drop(_g);
+            Fixture {
+                rt,
+                snaps,
+                obfs: [AwgObfConfig::default(), awg],
+                disp: L3Dispatcher::new(stack_tx, hub),
+                ctrl_tx,
+                ctrl_rx: StdMutex::new(ctrl_rx),
+                stack_rx: StdMutex::new(stack_rx),
+                tun_rx: StdMutex::new(tun_rx),
+            }
+        })
+    }
+
+    pub fn datagram(data: &[u8]) {
+        let f = fixture();
+        let _g = f.rt.enter();
+        let Some((&sel, rest)) = data.split_first() else {
+            return;
+        };
+        let src: SocketAddr = "127.0.0.1:51820".parse().unwrap();
+        let mut raw = rest.to_vec();
+        handle_rx_datagram(
+            &mut raw,
+            src,
+            &f.snaps[usize::from(sel & 1)],
+            &f.obfs[usize::from(sel >> 1 & 1)],
+            &f.disp,
+            &f.ctrl_tx,
+        );
+        while f.ctrl_rx.lock().unwrap().try_recv().is_ok() {}
+        while f.stack_rx.lock().unwrap().try_recv().is_ok() {}
+        while f.tun_rx.lock().unwrap().try_recv().is_ok() {}
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn process_incoming_udp_packet(

@@ -1100,6 +1100,22 @@ fn dispatch_inbound_ip_packet(
     }
 }
 
+#[cfg(fuzzing)]
+pub fn fuzz_inbound_packet(pkt: &[u8]) {
+    let cfg = VirtualIpConfig {
+        local_v4: Some((Ipv4Addr::new(10, 0, 0, 2), 32)),
+        local_v6: Some(("fd00::2".parse().unwrap(), 128)),
+        mtu: 1420,
+    };
+    let mut device = VirtualIpDevice::new(cfg.mtu);
+    let (tx, _rx) = mpsc::channel(4);
+    let mut udp_ports = HashMap::from([(5353u16, tx)]);
+    std::hint::black_box(extract_inbound_l3_demux_port(pkt));
+    dispatch_inbound_ip_packet(pkt.to_vec(), &cfg, &mut device, &mut udp_ports);
+    let mut owned = pkt.to_vec();
+    drop(decrement_ip_ttl_in_place(&mut owned));
+}
+
 fn smol_now(start: Instant) -> SmolInstant {
     SmolInstant::from_micros(start.elapsed().as_micros() as i64)
 }
