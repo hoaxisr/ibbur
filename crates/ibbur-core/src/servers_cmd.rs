@@ -26,7 +26,7 @@ use ibbur_servers::config::{
     TgWebLimitsJson, TgWebProfileJson, TgWebServerJsonConfig, TgWebTimeoutsJson,
     VlessClientJson as ServersVlessClientJson, decode_key32,
 };
-use ibbur_servers::control::{ListenerState, ServersControlApi, run_tracked};
+use ibbur_servers::control::{ListenerRegistry, ListenerState, ServersControlApi, run_tracked};
 use ibbur_servers::fp_server::{
     FP_KEEPALIVE_IDLE_TIMEOUT, FpServer, FpServerConfig, PreparedFpReload,
 };
@@ -2255,6 +2255,99 @@ async fn dispatch_shared_vless_fp_conn(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TgRole {
+    Direct,
+    Raw,
+}
+
+struct TgListener {
+    addr: SocketAddr,
+    cancel: CancellationToken,
+    state: Arc<ListenerState>,
+}
+
+struct TgListeners {
+    direct: Option<TgListener>,
+    raw: Option<TgListener>,
+    shutdown: CancellationToken,
+    registry: Option<ListenerRegistry>,
+}
+
+impl TgListeners {
+    fn new(shutdown: CancellationToken, registry: Option<ListenerRegistry>) -> Self {
+        Self {
+            direct: None,
+            raw: None,
+            shutdown,
+            registry,
+        }
+    }
+
+    fn slot(&mut self, role: TgRole) -> &mut Option<TgListener> {
+        match role {
+            TgRole::Direct => &mut self.direct,
+            TgRole::Raw => &mut self.raw,
+        }
+    }
+
+    fn stop(&mut self, role: TgRole) {
+        if let Some(old) = self.slot(role).take() {
+            old.cancel.cancel();
+            if let Some(reg) = &self.registry {
+                reg.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .retain(|s| !Arc::ptr_eq(s, &old.state));
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        srv: &Arc<TelegramProxyServer>,
+        role: TgRole,
+        lis: TcpListener,
+        addr: SocketAddr,
+    ) -> tokio::task::JoinHandle<()> {
+        self.stop(role);
+        let name = match role {
+            TgRole::Direct => "telegram_direct",
+            TgRole::Raw => "telegram_raw",
+        };
+        let state = ListenerState::new(name, lis.local_addr().unwrap_or(addr));
+        if let Some(reg) = &self.registry {
+            reg.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::clone(&state));
+        }
+        let cancel = self.shutdown.child_token();
+        let srv_run = Arc::clone(srv);
+        let sd = cancel.clone();
+        let handle = tokio::spawn(run_tracked(Arc::clone(&state), async move {
+            let res = match role {
+                TgRole::Direct => srv_run.serve_direct_listener(lis, sd).await,
+                TgRole::Raw => srv_run.serve_raw_web_listener(lis, sd).await,
+            };
+            if let Err(e) = res {
+                log::error!("{name} listener stopped: {e:#}");
+            }
+        }));
+        *self.slot(role) = Some(TgListener {
+            addr,
+            cancel,
+            state,
+        });
+        handle
+    }
+}
+
+fn bind_now(addr: SocketAddr, what: &str) -> Result<TcpListener> {
+    let std_lis =
+        std::net::TcpListener::bind(addr).with_context(|| format!("bind {what} {addr}"))?;
+    std_lis.set_nonblocking(true)?;
+    Ok(TcpListener::from_std(std_lis)?)
+}
+
 struct ReloadState {
     config_path: PathBuf,
     env_token: Option<Zeroizing<String>>,
@@ -2265,6 +2358,7 @@ struct ReloadState {
         Arc<ServerClientGuard>,
         Arc<SwappableOutbound>,
     )>,
+    tg_listeners: TgListeners,
     tg_web: Vec<Arc<TgWebProxyServer>>,
     tg_web_standalone_guard: Option<Arc<ServerClientGuard>>,
     vless: Option<(
@@ -2292,8 +2386,43 @@ impl ReloadState {
             &self.config_path,
             self.env_token.as_deref().map(String::as_str),
         )?;
-        if next.bindings != self.bindings {
+        let without_tg = |b: &StaticBindings| StaticBindings {
+            tg_enabled: false,
+            tg_direct_listen: None,
+            tg_raw_listen: None,
+            ..b.clone()
+        };
+        if without_tg(&next.bindings) != without_tg(&self.bindings) {
             bail!("listener configuration changed; restart required");
+        }
+        if next.bindings.tg_enabled && self.tg.is_none() {
+            bail!("telegram was not enabled at start; restart required");
+        }
+        let mut tg_binds: Vec<(TgRole, Option<(SocketAddr, TcpListener)>)> = Vec::new();
+        for (role, want, cur) in [
+            (
+                TgRole::Direct,
+                next.bindings.tg_direct_listen,
+                self.tg_listeners.direct.as_ref().map(|l| l.addr),
+            ),
+            (
+                TgRole::Raw,
+                next.bindings.tg_raw_listen,
+                self.tg_listeners.raw.as_ref().map(|l| l.addr),
+            ),
+        ] {
+            match want {
+                Some(addr) if cur == Some(addr) => {}
+                Some(addr) => {
+                    let what = match role {
+                        TgRole::Direct => "telegram.direct_listen",
+                        TgRole::Raw => "telegram.raw_listen",
+                    };
+                    tg_binds.push((role, Some((addr, bind_now(addr, what)?))));
+                }
+                None if cur.is_some() => tg_binds.push((role, None)),
+                None => {}
+            }
         }
 
         let tg_web_blocked = collect_tg_web_blocked_ids(&next.tg_web);
@@ -2309,6 +2438,8 @@ impl ReloadState {
             Vec::new()
         };
 
+        let tg_off_specs = (self.tg.is_some() && next.telegram.is_none())
+            .then(|| collect_standalone_tg_web_specs(&next.tg_web));
         let standalone_tg_web_specs = if self.tg.is_none() && self.tg_web_standalone_guard.is_some()
         {
             Some(collect_standalone_tg_web_specs(&next.tg_web))
@@ -2400,6 +2531,16 @@ impl ReloadState {
         // Phase 2 (Commit): strictly infallible mutations only — zero early error returns.
         crate::init_logger(&next.log_level, false);
 
+        for (role, change) in tg_binds {
+            match (change, self.tg.as_ref()) {
+                (Some((addr, lis)), Some((srv, _, _))) => {
+                    let srv = Arc::clone(srv);
+                    drop(self.tg_listeners.start(&srv, role, lis, addr));
+                }
+                _ => self.tg_listeners.stop(role),
+            }
+        }
+
         if let (Some((srv, guard, ob)), Some((tg_cfg, merged_tg_specs, blocked_ids, next_ob))) =
             (self.tg.as_ref(), prepared_tg)
         {
@@ -2412,8 +2553,10 @@ impl ReloadState {
             srv.reload_config_without_guard_sync(tg_cfg);
             guard.set_blocked_clients(&blocked_ids);
         } else if let (Some(guard), Some(specs)) = (
-            self.tg_web_standalone_guard.as_ref(),
-            standalone_tg_web_specs,
+            self.tg_web_standalone_guard
+                .as_ref()
+                .or(self.tg.as_ref().map(|(_, g, _)| g)),
+            standalone_tg_web_specs.or(tg_off_specs),
         ) {
             guard.set_cooldown(next.evict_cooldown);
             for id in &tg_web_blocked {
@@ -2674,7 +2817,8 @@ async fn run_servers_daemon(
         Some(addr) => Some(
             TcpListener::bind(addr)
                 .await
-                .with_context(|| format!("bind telegram.direct_listen {addr}"))?,
+                .with_context(|| format!("bind telegram.direct_listen {addr}"))
+                .map(|l| (l, addr))?,
         ),
         None => None,
     };
@@ -2682,7 +2826,8 @@ async fn run_servers_daemon(
         Some(addr) => Some(
             TcpListener::bind(addr)
                 .await
-                .with_context(|| format!("bind telegram.raw_listen {addr}"))?,
+                .with_context(|| format!("bind telegram.raw_listen {addr}"))
+                .map(|l| (l, addr))?,
         ),
         None => None,
     };
@@ -2747,6 +2892,10 @@ async fn run_servers_daemon(
         .control
         .take()
         .map(|mut c| ServersControlApi::new(std::mem::take(&mut *c.token)));
+    let mut tg_listeners = TgListeners::new(
+        shutdown.clone(),
+        ctrl_api.as_ref().map(ServersControlApi::listener_registry),
+    );
 
     let tg_web_blocked = collect_tg_web_blocked_ids(&validated.tg_web);
     let tg_state = if let Some(mut tg) = validated.telegram {
@@ -2766,25 +2915,11 @@ async fn run_servers_daemon(
             api.register_guard("telegram", Arc::clone(&guard));
         }
 
-        if let Some(lis) = tg_direct_lis {
-            let state = tracked_listener(&mut ctrl_api, "telegram_direct", &lis);
-            let srv_run = Arc::clone(&srv);
-            let sd = shutdown.clone();
-            handles.push(tokio::spawn(run_tracked(state, async move {
-                if let Err(e) = srv_run.serve_direct_listener(lis, sd).await {
-                    log::error!("telegram direct listener stopped: {e:#}");
-                }
-            })));
+        if let Some((lis, addr)) = tg_direct_lis {
+            handles.push(tg_listeners.start(&srv, TgRole::Direct, lis, addr));
         }
-        if let Some(lis) = tg_raw_lis {
-            let state = tracked_listener(&mut ctrl_api, "telegram_raw", &lis);
-            let srv_run = Arc::clone(&srv);
-            let sd = shutdown.clone();
-            handles.push(tokio::spawn(run_tracked(state, async move {
-                if let Err(e) = srv_run.serve_raw_web_listener(lis, sd).await {
-                    log::error!("telegram raw listener stopped: {e:#}");
-                }
-            })));
+        if let Some((lis, addr)) = tg_raw_lis {
+            handles.push(tg_listeners.start(&srv, TgRole::Raw, lis, addr));
         }
         Some((srv, guard, egress))
     } else {
@@ -2985,6 +3120,7 @@ async fn run_servers_daemon(
         bindings: validated.bindings,
         ctrl_token,
         tg: tg_state,
+        tg_listeners,
         tg_web: tg_web_servers,
         tg_web_standalone_guard,
         vless: vless_state,
@@ -3136,6 +3272,198 @@ mod tests {
             hits: Arc::clone(hits),
         }) as OutboundRef;
         (flag, ob)
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn accepts(port: u16) -> bool {
+        TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+    }
+
+    async fn eventually_refuses(port: u16) -> bool {
+        for _ in 0..100 {
+            if !accepts(port).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    fn tg_cfg(enabled: bool, direct: Option<u16>, raw: Option<u16>) -> String {
+        let listen = |key: &str, p: Option<u16>| {
+            p.map(|p| format!(r#""{key}": "127.0.0.1:{p}","#))
+                .unwrap_or_default()
+        };
+        format!(
+            r#"{{
+                "telegram": {{
+                    "enabled": {enabled}, {} {}
+                    "users": [ {{ "id": "alice", "secret": "00112233445566778899aabbccddeeff", "allow_mtproto": true, "max_ips": 2 }} ]
+                }},
+                "vless": {{
+                    "listen": "127.0.0.1:0",
+                    "clients": [ {{ "uuid": "11111111-1111-1111-1111-111111111111", "max_ips": 2 }} ]
+                }}
+            }}"#,
+            listen("direct_listen", direct),
+            listen("raw_listen", raw)
+        )
+    }
+
+    fn listed(reg: &ibbur_servers::control::ListenerRegistry) -> Vec<String> {
+        let mut out: Vec<String> = reg
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let v = serde_json::to_value(ServersControlApi::listener_health(s)).unwrap();
+                format!(
+                    "{}@{}",
+                    v["name"].as_str().unwrap(),
+                    v["listen"].as_str().unwrap()
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn reload_starts_stops_and_moves_telegram_listeners() {
+        let dir = std::env::temp_dir().join(format!("ibbur-tg-listen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("servers.json");
+        let (p1, p2, p3) = (free_port(), free_port(), free_port());
+        std::fs::write(&cfg_path, tg_cfg(true, Some(p1), None)).unwrap();
+        let parsed = load_servers_config_file(&cfg_path, None).unwrap();
+        let tg = parsed.telegram.unwrap();
+        let guard = ServerClientGuard::new(DEFAULT_EVICT_COOLDOWN);
+        let ob = SwappableOutbound::new("tg", build_egress_outbound("tg", &tg.egress));
+        let srv = TelegramProxyServer::new(
+            Arc::clone(&ob) as OutboundRef,
+            Arc::clone(&guard),
+            tg.config,
+        );
+        let shutdown = CancellationToken::new();
+        let registry = ibbur_servers::control::ListenerRegistry::default();
+        let mut listeners = TgListeners::new(shutdown.clone(), Some(Arc::clone(&registry)));
+        let lis = TcpListener::bind(("127.0.0.1", p1)).await.unwrap();
+        drop(listeners.start(
+            &srv,
+            TgRole::Direct,
+            lis,
+            SocketAddr::from(([127, 0, 0, 1], p1)),
+        ));
+        let mut rs = ReloadState {
+            config_path: cfg_path.clone(),
+            env_token: None,
+            bindings: parsed.bindings,
+            ctrl_token: None,
+            tg: Some((srv, guard, ob)),
+            tg_listeners: listeners,
+            tg_web: Vec::new(),
+            tg_web_standalone_guard: None,
+            vless: None,
+            reality: None,
+            finiteproto: None,
+        };
+        assert!(accepts(p1).await);
+
+        std::fs::write(&cfg_path, tg_cfg(true, Some(p2), Some(p3))).unwrap();
+        rs.reload().unwrap();
+        assert!(accepts(p2).await && accepts(p3).await);
+        assert!(eventually_refuses(p1).await);
+        assert_eq!(
+            listed(&registry),
+            [
+                format!("telegram_direct@127.0.0.1:{p2}"),
+                format!("telegram_raw@127.0.0.1:{p3}")
+            ]
+        );
+
+        std::fs::write(&cfg_path, tg_cfg(false, Some(p2), Some(p3))).unwrap();
+        rs.reload().unwrap();
+        assert!(eventually_refuses(p2).await && eventually_refuses(p3).await);
+        assert!(listed(&registry).is_empty());
+        assert!(rs.tg.as_ref().unwrap().1.snapshot_stats().is_empty());
+
+        std::fs::write(&cfg_path, tg_cfg(true, Some(p2), None)).unwrap();
+        rs.reload().unwrap();
+        assert!(accepts(p2).await);
+        assert_eq!(
+            listed(&registry),
+            [format!("telegram_direct@127.0.0.1:{p2}")]
+        );
+        assert_eq!(rs.tg.as_ref().unwrap().1.snapshot_stats().len(), 1);
+
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p4 = busy.local_addr().unwrap().port();
+        std::fs::write(&cfg_path, tg_cfg(true, Some(p4), Some(p3))).unwrap();
+        assert!(rs.reload().is_err());
+        assert!(accepts(p2).await);
+        assert!(!accepts(p3).await);
+        assert_eq!(
+            listed(&registry),
+            [format!("telegram_direct@127.0.0.1:{p2}")]
+        );
+        std::fs::write(&cfg_path, tg_cfg(true, Some(p2), Some(p3))).unwrap();
+        rs.reload().unwrap();
+        assert!(accepts(p3).await);
+
+        std::fs::write(
+            &cfg_path,
+            tg_cfg(true, Some(p2), Some(p3)).replace("127.0.0.1:0", "127.0.0.2:0"),
+        )
+        .unwrap();
+        assert!(
+            rs.reload()
+                .unwrap_err()
+                .to_string()
+                .contains("restart required")
+        );
+        assert!(accepts(p2).await && accepts(p3).await);
+        shutdown.cancel();
+        assert!(eventually_refuses(p2).await && eventually_refuses(p3).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reload_cannot_enable_telegram_that_was_off_at_start() {
+        let dir = std::env::temp_dir().join(format!("ibbur-tg-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("servers.json");
+        let p = free_port();
+        std::fs::write(&cfg_path, tg_cfg(false, Some(p), None)).unwrap();
+        let parsed = load_servers_config_file(&cfg_path, None).unwrap();
+        let mut rs = ReloadState {
+            config_path: cfg_path.clone(),
+            env_token: None,
+            bindings: parsed.bindings,
+            ctrl_token: None,
+            tg: None,
+            tg_listeners: TgListeners::new(CancellationToken::new(), None),
+            tg_web: Vec::new(),
+            tg_web_standalone_guard: None,
+            vless: None,
+            reality: None,
+            finiteproto: None,
+        };
+        std::fs::write(&cfg_path, tg_cfg(true, Some(p), None)).unwrap();
+        assert_eq!(
+            rs.reload().unwrap_err().to_string(),
+            "telegram was not enabled at start; restart required"
+        );
+        assert!(!accepts(p).await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -3717,6 +4045,7 @@ mod tests {
             bindings: parsed.bindings,
             ctrl_token: Some(token_handle),
             tg: None,
+            tg_listeners: TgListeners::new(CancellationToken::new(), None),
             tg_web: Vec::new(),
             tg_web_standalone_guard: None,
             vless: Some((srv, Arc::clone(&guard), egress)),
@@ -4182,6 +4511,7 @@ mod tests {
             bindings: parsed.bindings,
             ctrl_token: None,
             tg: Some((tg_srv, Arc::clone(&tg_guard), tg_ob)),
+            tg_listeners: TgListeners::new(CancellationToken::new(), None),
             tg_web: vec![tw_srv],
             tg_web_standalone_guard: None,
             vless: None,
@@ -4830,6 +5160,7 @@ mod tests {
             bindings: parsed.bindings,
             ctrl_token: None,
             tg: Some((tg_srv, Arc::clone(&tg_guard), tg_ob)),
+            tg_listeners: TgListeners::new(CancellationToken::new(), None),
             tg_web: vec![tw_srv],
             tg_web_standalone_guard: None,
             vless: None,

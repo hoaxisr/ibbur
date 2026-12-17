@@ -68,6 +68,8 @@ impl Drop for RunningMark {
     }
 }
 
+pub type ListenerRegistry = Arc<std::sync::Mutex<Vec<Arc<ListenerState>>>>;
+
 pub async fn run_tracked<F: std::future::Future>(state: Arc<ListenerState>, fut: F) -> F::Output {
     state
         .running
@@ -115,7 +117,7 @@ enum CtrlHeadError {
 pub struct ServersControlApi {
     token: Arc<RwLock<String>>,
     guards: HashMap<String, RegisteredGuard>,
-    listeners: Vec<Arc<ListenerState>>,
+    listeners: ListenerRegistry,
     reload_cb: Option<ReloadCallback>,
     reload_mu: Arc<tokio::sync::Mutex<()>>,
     conn_sem: Arc<Semaphore>,
@@ -126,7 +128,7 @@ impl ServersControlApi {
         Self {
             token: Arc::new(RwLock::new(token)),
             guards: HashMap::new(),
-            listeners: Vec::new(),
+            listeners: ListenerRegistry::default(),
             reload_cb: None,
             reload_mu: Arc::new(tokio::sync::Mutex::new(())),
             conn_sem: Arc::new(Semaphore::new(MAX_CTRL_CONNS)),
@@ -159,7 +161,22 @@ impl ServersControlApi {
     }
 
     pub fn register_listener(&mut self, state: Arc<ListenerState>) {
-        self.listeners.push(state);
+        self.listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(state);
+    }
+
+    pub fn listener_health(s: &ListenerState) -> ListenerHealth {
+        ListenerHealth {
+            name: s.name.clone(),
+            listen: s.listen.to_string(),
+            running: s.running.load(std::sync::atomic::Ordering::SeqCst),
+        }
+    }
+
+    pub fn listener_registry(&self) -> ListenerRegistry {
+        Arc::clone(&self.listeners)
     }
 
     pub fn set_reload_callback(&mut self, cb: ReloadCallback) {
@@ -188,12 +205,10 @@ impl ServersControlApi {
             listeners: {
                 let mut l: Vec<ListenerHealth> = self
                     .listeners
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
                     .iter()
-                    .map(|s| ListenerHealth {
-                        name: s.name.clone(),
-                        listen: s.listen.to_string(),
-                        running: s.running.load(std::sync::atomic::Ordering::SeqCst),
-                    })
+                    .map(|s| Self::listener_health(s))
                     .collect();
                 l.sort_by(|a, b| (&a.name, &a.listen).cmp(&(&b.name, &b.listen)));
                 l
