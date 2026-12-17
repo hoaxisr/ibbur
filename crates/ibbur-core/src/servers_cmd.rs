@@ -26,7 +26,7 @@ use ibbur_servers::config::{
     TgWebLimitsJson, TgWebProfileJson, TgWebServerJsonConfig, TgWebTimeoutsJson,
     VlessClientJson as ServersVlessClientJson, decode_key32,
 };
-use ibbur_servers::control::ServersControlApi;
+use ibbur_servers::control::{ListenerState, ServersControlApi, run_tracked};
 use ibbur_servers::fp_server::{
     FP_KEEPALIVE_IDLE_TIMEOUT, FpServer, FpServerConfig, PreparedFpReload,
 };
@@ -2644,6 +2644,21 @@ fn canonicalize_vless_or_fp_client_id(raw: &str) -> Result<String> {
     Ok(normalize_client_id(trimmed))
 }
 
+fn tracked_listener(
+    api: &mut Option<ServersControlApi>,
+    name: &str,
+    lis: &TcpListener,
+) -> Arc<ListenerState> {
+    let addr = lis
+        .local_addr()
+        .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
+    let state = ListenerState::new(name, addr);
+    if let Some(api) = api.as_mut() {
+        api.register_listener(Arc::clone(&state));
+    }
+    state
+}
+
 async fn run_servers_daemon(
     config_path: PathBuf,
     env_token: Option<Zeroizing<String>>,
@@ -2752,22 +2767,24 @@ async fn run_servers_daemon(
         }
 
         if let Some(lis) = tg_direct_lis {
+            let state = tracked_listener(&mut ctrl_api, "telegram_direct", &lis);
             let srv_run = Arc::clone(&srv);
             let sd = shutdown.clone();
-            handles.push(tokio::spawn(async move {
+            handles.push(tokio::spawn(run_tracked(state, async move {
                 if let Err(e) = srv_run.serve_direct_listener(lis, sd).await {
                     log::error!("telegram direct listener stopped: {e:#}");
                 }
-            }));
+            })));
         }
         if let Some(lis) = tg_raw_lis {
+            let state = tracked_listener(&mut ctrl_api, "telegram_raw", &lis);
             let srv_run = Arc::clone(&srv);
             let sd = shutdown.clone();
-            handles.push(tokio::spawn(async move {
+            handles.push(tokio::spawn(run_tracked(state, async move {
                 if let Err(e) = srv_run.serve_raw_web_listener(lis, sd).await {
                     log::error!("telegram raw listener stopped: {e:#}");
                 }
-            }));
+            })));
         }
         Some((srv, guard, egress))
     } else {
@@ -2794,13 +2811,14 @@ async fn run_servers_daemon(
         for (tw, (lis, admin_lis)) in validated.tg_web.into_iter().zip(tg_web_listeners) {
             let rt_cfg = tw.into_runtime_config(in_process_tg)?;
             let srv = TgWebProxyServer::new(rt_cfg, Some(Arc::clone(&tw_guard)))?;
+            let state = tracked_listener(&mut ctrl_api, "tg_web", &lis);
             let srv_run = Arc::clone(&srv);
             let sd = shutdown.clone();
-            handles.push(tokio::spawn(async move {
+            handles.push(tokio::spawn(run_tracked(state, async move {
                 if let Err(e) = srv_run.serve_listener(lis, sd).await {
                     log::error!("tg_web listener stopped: {e:#}");
                 }
-            }));
+            })));
             if let Some(a_lis) = admin_lis {
                 let srv_adm = Arc::clone(&srv);
                 let sd_adm = shutdown.clone();
@@ -3118,6 +3136,22 @@ mod tests {
             hits: Arc::clone(hits),
         }) as OutboundRef;
         (flag, ob)
+    }
+
+    #[tokio::test]
+    async fn tracked_listeners_register_their_bound_address() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = lis.local_addr().unwrap().port();
+        let mut api = Some(ServersControlApi::new("t".to_string()));
+        let state = tracked_listener(&mut api, "telegram_raw", &lis);
+        let mut none = None;
+        let _ = tracked_listener(&mut none, "tg_web", &lis);
+        let health = serde_json::to_value(api.unwrap().health_snapshot()).unwrap();
+        assert_eq!(
+            health["listeners"],
+            serde_json::json!([{ "name": "telegram_raw", "listen": format!("127.0.0.1:{port}"), "running": false }])
+        );
+        drop(state);
     }
 
     #[test]

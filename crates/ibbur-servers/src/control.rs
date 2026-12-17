@@ -32,6 +32,48 @@ pub struct ServersHealthResponse {
     pub version: &'static str,
     pub pid: u32,
     pub servers: Vec<String>,
+    pub listeners: Vec<ListenerHealth>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ListenerHealth {
+    pub name: String,
+    pub listen: String,
+    pub running: bool,
+}
+
+pub struct ListenerState {
+    name: String,
+    listen: std::net::SocketAddr,
+    running: std::sync::atomic::AtomicBool,
+}
+
+impl ListenerState {
+    pub fn new(name: impl Into<String>, listen: std::net::SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            name: name.into(),
+            listen,
+            running: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+}
+
+struct RunningMark(Arc<ListenerState>);
+
+impl Drop for RunningMark {
+    fn drop(&mut self) {
+        self.0
+            .running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+pub async fn run_tracked<F: std::future::Future>(state: Arc<ListenerState>, fut: F) -> F::Output {
+    state
+        .running
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _mark = RunningMark(state);
+    fut.await
 }
 
 #[derive(Debug, Serialize)]
@@ -73,6 +115,7 @@ enum CtrlHeadError {
 pub struct ServersControlApi {
     token: Arc<RwLock<String>>,
     guards: HashMap<String, RegisteredGuard>,
+    listeners: Vec<Arc<ListenerState>>,
     reload_cb: Option<ReloadCallback>,
     reload_mu: Arc<tokio::sync::Mutex<()>>,
     conn_sem: Arc<Semaphore>,
@@ -83,6 +126,7 @@ impl ServersControlApi {
         Self {
             token: Arc::new(RwLock::new(token)),
             guards: HashMap::new(),
+            listeners: Vec::new(),
             reload_cb: None,
             reload_mu: Arc::new(tokio::sync::Mutex::new(())),
             conn_sem: Arc::new(Semaphore::new(MAX_CTRL_CONNS)),
@@ -114,6 +158,10 @@ impl ServersControlApi {
         );
     }
 
+    pub fn register_listener(&mut self, state: Arc<ListenerState>) {
+        self.listeners.push(state);
+    }
+
     pub fn set_reload_callback(&mut self, cb: ReloadCallback) {
         self.reload_cb = Some(cb);
     }
@@ -137,6 +185,19 @@ impl ServersControlApi {
             version: env!("CARGO_PKG_VERSION"),
             pid: std::process::id(),
             servers,
+            listeners: {
+                let mut l: Vec<ListenerHealth> = self
+                    .listeners
+                    .iter()
+                    .map(|s| ListenerHealth {
+                        name: s.name.clone(),
+                        listen: s.listen.to_string(),
+                        running: s.running.load(std::sync::atomic::Ordering::SeqCst),
+                    })
+                    .collect();
+                l.sort_by(|a, b| (&a.name, &a.listen).cmp(&(&b.name, &b.listen)));
+                l
+            },
         }
     }
 
@@ -662,6 +723,44 @@ mod tests {
         let mut out = String::new();
         s.read_to_string(&mut out).await.unwrap();
         out
+    }
+
+    #[tokio::test]
+    async fn health_lists_each_listener_and_whether_it_still_serves() {
+        let mut api = ServersControlApi::new("t".to_string());
+        let direct = ListenerState::new("telegram_direct", "0.0.0.0:8443".parse().unwrap());
+        let raw = ListenerState::new("telegram_raw", "127.0.0.1:8444".parse().unwrap());
+        api.register_listener(Arc::clone(&raw));
+        api.register_listener(Arc::clone(&direct));
+        let json = |api: &ServersControlApi| {
+            serde_json::to_value(api.health_snapshot()).unwrap()["listeners"].clone()
+        };
+        assert_eq!(
+            json(&api),
+            serde_json::json!([
+                { "name": "telegram_direct", "listen": "0.0.0.0:8443", "running": false },
+                { "name": "telegram_raw", "listen": "127.0.0.1:8444", "running": false }
+            ])
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let raw_task = tokio::spawn(run_tracked(Arc::clone(&raw), async move {
+            let _ = rx.await;
+            7
+        }));
+        let direct_task = tokio::spawn(run_tracked(
+            Arc::clone(&direct),
+            std::future::pending::<()>(),
+        ));
+        tokio::task::yield_now().await;
+        assert_eq!(json(&api)[0]["running"], true);
+        assert_eq!(json(&api)[1]["running"], true);
+        tx.send(()).unwrap();
+        assert_eq!(raw_task.await.unwrap(), 7);
+        assert_eq!(json(&api)[0]["running"], true);
+        assert_eq!(json(&api)[1]["running"], false);
+        direct_task.abort();
+        let _ = direct_task.await;
+        assert_eq!(json(&api)[0]["running"], false);
     }
 
     #[tokio::test]
