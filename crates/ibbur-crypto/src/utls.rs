@@ -1153,9 +1153,18 @@ impl UtlsTls13Engine {
         }
 
         // signature_algorithms (0x000d)
+        let chrome157 = !parrot && self.effective_fp == UtlsFingerprint::Chrome;
         let mut sigs = browser_signature_algorithms(self.effective_fp).to_vec();
         if parrot {
             sigs.push(0x0201);
+        }
+        if chrome157 {
+            let mut r = [0u8; 1];
+            random_bytes(&mut r)?;
+            sigs.splice(
+                0..0,
+                [GREASE_TABLE[(r[0] & 15) as usize], 0x0904, 0x0905, 0x0906],
+            );
         }
         core_exts.push((EXT_SIGNATURE_ALGORITHMS, encode_u16_list(&sigs)));
 
@@ -1169,6 +1178,9 @@ impl UtlsTls13Engine {
             vers.push(self.grease[2]);
         }
         vers.push(0x0304);
+        if chrome157 && !self.is_quic {
+            vers.push(0x0303);
+        }
         let mut vbody = Vec::with_capacity(1 + vers.len() * 2);
         vbody.push((vers.len() * 2) as u8);
         for v in vers {
@@ -1201,6 +1213,9 @@ impl UtlsTls13Engine {
             core_exts.push((EXT_ALPS_NEW, alpn_body));
             core_exts.push((EXT_TRUST_ANCHORS, chrome_trust_anchors()));
         }
+        if chrome157 {
+            core_exts.push((EXT_TRUST_ANCHORS, chrome_trust_anchors()));
+        }
 
         // key_share (0x0033)
         let ks_body = self.build_key_share_extension(hrr_group)?;
@@ -1224,7 +1239,11 @@ impl UtlsTls13Engine {
             let grease_ech = if let Some(ref saved) = self.ch1_grease_ech {
                 saved.clone()
             } else {
-                let fresh = build_grease_ech_extension()?;
+                let fresh = build_grease_ech_extension(if crate::tls::prefer_chacha20_cipher() {
+                    crate::ech::HPKE_AEAD_CHACHA20_POLY1305
+                } else {
+                    crate::ech::HPKE_AEAD_AES_128_GCM
+                })?;
                 self.ch1_grease_ech = Some(fresh.clone());
                 fresh
             };
@@ -3478,7 +3497,81 @@ mod tests {
     }
 
     #[test]
-    fn only_firefox_reuses_the_x25519_key_inside_the_hybrid_share() {
+    fn chrome_hello_carries_the_chrome_157_sigalgs_versions_anchors_and_ech_grease() {
+        let verifier = build_server_cert_verifier(true, &[], None).unwrap();
+        let anchors: &[u8] = &[
+            0x00, 0xb8, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x01, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x06,
+            0x05, 0x82, 0xdf, 0x13, 0x02, 0x0d, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x0e, 0x05, 0x82,
+            0xdf, 0x13, 0x02, 0x0f, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x12, 0x05, 0x82, 0xdf, 0x13,
+            0x02, 0x13, 0x05, 0x82, 0xdf, 0x13, 0x02, 0x14, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b,
+            0x2d, 0x01, 0x07, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08, 0x08, 0x83,
+            0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d,
+            0x01, 0x0a, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b, 0x08, 0x83, 0x9a,
+            0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01,
+            0x0d, 0x08, 0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12, 0x08, 0x83, 0x9a, 0x64,
+            0x8c, 0x9b, 0x2d, 0x01, 0x13, 0x04, 0xd6, 0x79, 0x09, 0x01, 0x04, 0xd6, 0x79, 0x09,
+            0x04, 0x04, 0xd6, 0x79, 0x09, 0x05, 0x04, 0xd6, 0x79, 0x09, 0x06, 0x04, 0xd6, 0x79,
+            0x09, 0x07, 0x04, 0xd6, 0x79, 0x09, 0x08, 0x04, 0xd6, 0x79, 0x09, 0x0a, 0x04, 0xd6,
+            0x79, 0x09, 0x0b, 0x04, 0xd6, 0x79, 0x09, 0x0c, 0x04, 0xd6, 0x79, 0x09, 0x0d, 0x04,
+            0xd6, 0x79, 0x09, 0x0f,
+        ];
+        for _ in 0..16 {
+            let cfg = UtlsClientConfig {
+                fingerprint: UtlsFingerprint::Chrome,
+                server_name: "example.com".to_string(),
+                disable_sni: false,
+                alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+                verifier: Arc::clone(&verifier),
+                client_cert: None,
+                ech_config_list: None,
+                pq_enabled: true,
+                record_fragment: false,
+                quic_parrot: false,
+            };
+            let mut eng = UtlsTls13Engine::new(cfg, false, None).unwrap();
+            let exts = extract_ch_extensions(&eng.take_handshake_out());
+            let body = |t: u16| exts.iter().find(|(et, _)| *et == t).unwrap().1.clone();
+            let is_grease = |v: u16| GREASE_TABLE.contains(&v);
+
+            let sigs = body(EXT_SIGNATURE_ALGORITHMS);
+            assert_eq!(&sigs[..2], &[0x00, 0x18]);
+            assert!(is_grease(u16::from_be_bytes([sigs[2], sigs[3]])));
+            assert_eq!(
+                &sigs[4..],
+                &[
+                    0x09, 0x04, 0x09, 0x05, 0x09, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05,
+                    0x03, 0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01,
+                ]
+            );
+
+            let vers = body(EXT_SUPPORTED_VERSIONS);
+            assert_eq!(vers[0], 6);
+            assert!(is_grease(u16::from_be_bytes([vers[1], vers[2]])));
+            assert_eq!(&vers[3..], &[0x03, 0x04, 0x03, 0x03]);
+
+            assert_eq!(body(EXT_TRUST_ANCHORS), anchors);
+
+            let ech = body(EXT_ECH);
+            assert_eq!(&ech[..3], &[0x00, 0x00, 0x01]);
+            let aead = u16::from_be_bytes([ech[3], ech[4]]);
+            assert_eq!(
+                aead,
+                if crate::tls::prefer_chacha20_cipher() {
+                    0x0003
+                } else {
+                    0x0001
+                }
+            );
+            assert_eq!(&ech[6..8], &[0x00, 0x20]);
+            assert_eq!(ech[39] & 0x80, 0, "{:02x?}", &ech[8..40]);
+            let pay = u16::from_be_bytes([ech[40], ech[41]]) as usize;
+            assert!([144, 176, 208, 240].contains(&pay));
+            assert_eq!(ech.len(), 42 + pay);
+        }
+    }
+
+    #[test]
+    fn only_firefox_reuses_the_hybrid_x25519_key_and_only_chrome_is_157() {
         let verifier = build_server_cert_verifier(true, &[], None).unwrap();
         for fp in [
             UtlsFingerprint::Firefox,
@@ -3517,6 +3610,21 @@ mod tests {
             assert_eq!(
                 hybrid_half.unwrap() == x25519.unwrap(),
                 fp == UtlsFingerprint::Firefox,
+                "{fp:?}"
+            );
+            let sigs = &exts
+                .iter()
+                .find(|(t, _)| *t == EXT_SIGNATURE_ALGORITHMS)
+                .unwrap()
+                .1;
+            assert_eq!(
+                sigs.windows(2).any(|w| w == [0x09, 0x04]),
+                fp == UtlsFingerprint::Chrome,
+                "{fp:?}"
+            );
+            assert_eq!(
+                exts.iter().any(|(t, _)| *t == EXT_TRUST_ANCHORS),
+                fp == UtlsFingerprint::Chrome,
                 "{fp:?}"
             );
             assert_eq!(
