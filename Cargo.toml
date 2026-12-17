@@ -36,6 +36,7 @@ lru = "0.12"
 regex-lite = "0.1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 brotli-decompressor = { version = "6", default-features = false, features = ["std"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 portable-atomic = "1"
 http = "1"
 h2 = "0.4"

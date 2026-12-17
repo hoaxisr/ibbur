@@ -43,5 +43,6 @@ tokio-rustls.workspace = true
 webpki-roots.workspace = true
 flate2.workspace = true
 brotli-decompressor.workspace = true
+ruzstd.workspace = true
 quinn-proto.workspace = true
 log.workspace = true

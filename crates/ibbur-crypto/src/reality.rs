@@ -1607,7 +1607,7 @@ mod tests {
                     assert!(types.contains(&0x001c), "{types:x?}");
                     assert_eq!(
                         hello_ext(&out.record, 0x001b).unwrap(),
-                        [0x04, 0x00, 0x01, 0x00, 0x02]
+                        [0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03]
                     );
                     assert_eq!(
                         share_groups(&out.record),

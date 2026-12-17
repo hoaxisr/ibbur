@@ -1239,16 +1239,72 @@ impl UtlsTls13Engine {
             let grease_ech = if let Some(ref saved) = self.ch1_grease_ech {
                 saved.clone()
             } else {
-                let fresh = build_grease_ech_extension(if crate::tls::prefer_chacha20_cipher() {
-                    crate::ech::HPKE_AEAD_CHACHA20_POLY1305
+                let mut r = [0u8; 2];
+                random_bytes(&mut r)?;
+                let firefox = self.effective_fp == UtlsFingerprint::Firefox;
+                let chacha = if firefox {
+                    r[0] & 1 == 1
                 } else {
-                    crate::ech::HPKE_AEAD_AES_128_GCM
-                })?;
+                    crate::tls::prefer_chacha20_cipher()
+                };
+                let fresh = build_grease_ech_extension(
+                    if chacha {
+                        crate::ech::HPKE_AEAD_CHACHA20_POLY1305
+                    } else {
+                        crate::ech::HPKE_AEAD_AES_128_GCM
+                    },
+                    if firefox {
+                        239
+                    } else {
+                        [144, 176, 208, 240][(r[1] & 3) as usize]
+                    },
+                )?;
                 self.ch1_grease_ech = Some(fresh.clone());
                 fresh
             };
             self.sent_grease_ech = true;
             core_exts.push((EXT_ECH, grease_ech));
+        }
+
+        if self.effective_fp == UtlsFingerprint::Firefox && !self.is_quic {
+            let mut take = |t: u16| {
+                core_exts
+                    .iter()
+                    .position(|e| e.0 == t)
+                    .map(|i| core_exts.remove(i))
+            };
+            let mut groups = Vec::with_capacity(16);
+            let mut ordered = Vec::with_capacity(16);
+            ordered.extend(take(EXT_SNI));
+            ordered.push((EXT_EMS, Vec::new()));
+            ordered.push((EXT_RENEGOTIATION_INFO, vec![0x00]));
+            if self.cfg.pq_enabled {
+                groups.push(GROUP_X25519_MLKEM768);
+            }
+            groups.extend_from_slice(&[GROUP_X25519, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101]);
+            ordered.push((EXT_SUPPORTED_GROUPS, encode_u16_list(&groups)));
+            ordered.push((EXT_EC_POINT_FORMATS, vec![0x01, 0x00]));
+            ordered.extend(take(EXT_ALPN));
+            ordered.push((EXT_STATUS_REQUEST, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
+            ordered.push((0x0022, encode_u16_list(&[0x0403, 0x0503, 0x0603, 0x0203])));
+            ordered.push((EXT_SCT, Vec::new()));
+            ordered.extend(take(EXT_KEY_SHARE));
+            ordered.push((EXT_SUPPORTED_VERSIONS, vec![0x04, 0x03, 0x04, 0x03, 0x03]));
+            ordered.push((
+                EXT_SIGNATURE_ALGORITHMS,
+                encode_u16_list(&[
+                    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203,
+                    0x0201,
+                ]),
+            ));
+            ordered.push((EXT_RECORD_SIZE_LIMIT, 0x4001u16.to_be_bytes().to_vec()));
+            ordered.push((
+                EXT_COMPRESS_CERTIFICATE,
+                vec![0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03],
+            ));
+            ordered.extend(take(EXT_ECH));
+            ordered.extend(take(EXT_COOKIE));
+            core_exts = ordered;
         }
 
         // Chrome 110+ / Edge / Randomized Fisher-Yates extension permutation on CH1;
@@ -2389,6 +2445,14 @@ fn decompress_certificate_body(body: &[u8]) -> Result<Vec<u8>> {
                 .read_to_end(&mut out)
                 .context("brotli CompressedCertificate decompression failed")?;
         }
+        3 => {
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(comp_data)
+                .map_err(|e| anyhow::anyhow!("zstd CompressedCertificate frame: {e}"))?;
+            dec.by_ref()
+                .take((uncomp_len + 1) as u64)
+                .read_to_end(&mut out)
+                .context("zstd CompressedCertificate decompression failed")?;
+        }
         other => bail!("unsupported CompressedCertificate algorithm {other}"),
     }
     if out.len() != uncomp_len {
@@ -3497,6 +3561,163 @@ mod tests {
     }
 
     #[test]
+    fn zstd_compressed_certificates_decompress() {
+        let frame: &[u8] = &[
+            0x28, 0xb5, 0x2f, 0xfd, 0x64, 0x40, 0x03, 0xed, 0x08, 0x00, 0x04, 0x11, 0x00, 0x01,
+            0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+            0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b,
+            0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39,
+            0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+            0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55,
+            0x56, 0x57, 0x58, 0x59, 0x5a, 0x5b, 0x5c, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62, 0x63,
+            0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71,
+            0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e, 0x7f,
+            0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d,
+            0x8e, 0x8f, 0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b,
+            0x9c, 0x9d, 0x9e, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9,
+            0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf, 0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+            0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5,
+            0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3,
+            0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1,
+            0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef,
+            0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd,
+            0xfe, 0xff, 0x63, 0x65, 0x72, 0x74, 0x69, 0x66, 0x69, 0x63, 0x61, 0x74, 0x65, 0x2d,
+            0x62, 0x6f, 0x64, 0x79, 0x02, 0x00, 0x5a, 0x66, 0xd4, 0x05, 0xa0, 0x7f, 0x40, 0xa5,
+            0x53, 0x82, 0xc8, 0x3b, 0xca,
+        ];
+        let mut want: Vec<u8> = (0..=255u8).cycle().take(768).collect();
+        want.extend(b"certificate-body".repeat(20));
+        let mut body = vec![0x00, 0x03];
+        body.extend_from_slice(&(want.len() as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(&(frame.len() as u32).to_be_bytes()[1..]);
+        body.extend_from_slice(frame);
+        assert_eq!(decompress_certificate_body(&body).unwrap(), want);
+        let mut short = body.clone();
+        short[4] -= 1;
+        assert!(decompress_certificate_body(&short).is_err());
+    }
+
+    #[test]
+    fn firefox_hello_follows_the_utls_firefox_148_spec() {
+        let verifier = build_server_cert_verifier(true, &[], None).unwrap();
+        let mut aeads = std::collections::BTreeSet::new();
+        for _ in 0..32 {
+            let cfg = UtlsClientConfig {
+                fingerprint: UtlsFingerprint::Firefox,
+                server_name: "example.com".to_string(),
+                disable_sni: false,
+                alpn: vec!["h2".to_string(), "http/1.1".to_string()],
+                verifier: Arc::clone(&verifier),
+                client_cert: None,
+                ech_config_list: None,
+                pq_enabled: true,
+                record_fragment: false,
+                quic_parrot: false,
+            };
+            let mut eng = UtlsTls13Engine::new(cfg, false, None).unwrap();
+            let exts = extract_ch_extensions(&eng.take_handshake_out());
+            let types: Vec<u16> = exts.iter().map(|e| e.0).collect();
+            assert_eq!(
+                types,
+                [
+                    0x0000, 0x0017, 0xff01, 0x000a, 0x000b, 0x0010, 0x0005, 0x0022, 0x0012, 0x0033,
+                    0x002b, 0x000d, 0x001c, 0x001b, 0xfe0d,
+                ]
+            );
+            let body = |t: u16| exts.iter().find(|(et, _)| *et == t).unwrap().1.clone();
+            assert_eq!(
+                body(0x000a),
+                [
+                    0x00, 0x0e, 0x11, 0xec, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19, 0x01,
+                    0x00, 0x01, 0x01
+                ]
+            );
+            assert_eq!(body(0x000b), [0x01, 0x00]);
+            assert_eq!(body(0x0005), [0x01, 0x00, 0x00, 0x00, 0x00]);
+            assert_eq!(
+                body(0x0022),
+                [0x00, 0x08, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x02, 0x03]
+            );
+            assert_eq!(body(0x0012), [] as [u8; 0]);
+            assert_eq!(body(0x002b), [0x04, 0x03, 0x04, 0x03, 0x03]);
+            assert_eq!(
+                body(0x000d),
+                [
+                    0x00, 0x16, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08,
+                    0x06, 0x04, 0x01, 0x05, 0x01, 0x06, 0x01, 0x02, 0x03, 0x02, 0x01,
+                ]
+            );
+            assert_eq!(body(0x001c), [0x40, 0x01]);
+            assert_eq!(body(0x001b), [0x06, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03]);
+            let ks = body(0x0033);
+            let mut groups = Vec::new();
+            let mut p = 2;
+            while p + 4 <= ks.len() {
+                groups.push(u16::from_be_bytes([ks[p], ks[p + 1]]));
+                p += 4 + u16::from_be_bytes([ks[p + 2], ks[p + 3]]) as usize;
+            }
+            assert_eq!(groups, [0x11ec, 0x001d, 0x0017]);
+            let ech = body(0xfe0d);
+            assert_eq!(&ech[..3], &[0x00, 0x00, 0x01]);
+            aeads.insert(u16::from_be_bytes([ech[3], ech[4]]));
+            assert_eq!(&ech[6..8], &[0x00, 0x20]);
+            assert_eq!(ech[39] & 0x80, 0);
+            assert_eq!(&ech[40..42], &[0x00, 0xef]);
+            assert_eq!(ech.len(), 42 + 239);
+        }
+        assert_eq!(aeads.into_iter().collect::<Vec<_>>(), [0x0001, 0x0003]);
+    }
+
+    #[test]
+    fn firefox_keeps_its_order_after_a_cookie_hrr_and_quic_keeps_the_generic_shape() {
+        let verifier = build_server_cert_verifier(true, &[], None).unwrap();
+        let cfg = UtlsClientConfig {
+            fingerprint: UtlsFingerprint::Firefox,
+            server_name: "example.com".to_string(),
+            disable_sni: false,
+            alpn: vec!["h2".to_string()],
+            verifier: Arc::clone(&verifier),
+            client_cert: None,
+            ech_config_list: None,
+            pq_enabled: true,
+            record_fragment: false,
+            quic_parrot: false,
+        };
+        let mut eng = UtlsTls13Engine::new(cfg.clone(), false, None).unwrap();
+        let ch1 = extract_ch_extensions(&eng.take_handshake_out());
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+        body.push(32);
+        body.extend_from_slice(&eng.session_id);
+        body.extend_from_slice(&[0x13, 0x01, 0x00]);
+        let exts = [
+            0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x2c, 0x00, 0x06, 0x00, 0x04, b'c', b'o',
+            b'o', b'k',
+        ];
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut hrr = vec![0x02, 0x00];
+        hrr.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        hrr.extend_from_slice(&body);
+        eng.process_handshake_message(&hrr).unwrap();
+        let ch2 = extract_ch_extensions(&eng.take_handshake_out());
+        let mut want: Vec<u16> = ch1.iter().map(|e| e.0).collect();
+        want.push(EXT_COOKIE);
+        assert_eq!(ch2.iter().map(|e| e.0).collect::<Vec<_>>(), want);
+        assert_eq!(
+            ch2.iter().find(|e| e.0 == EXT_COOKIE).unwrap().1,
+            [0x00, 0x04, b'c', b'o', b'o', b'k']
+        );
+
+        let mut quic = UtlsTls13Engine::new(cfg, true, Some(b"TP".to_vec())).unwrap();
+        let qexts = extract_ch_extensions(&quic.take_handshake_out());
+        let qbody = |t: u16| qexts.iter().find(|e| e.0 == t).map(|e| e.1.clone());
+        assert_eq!(qbody(EXT_QUIC_TRANSPORT_PARAMS).unwrap(), b"TP");
+        assert_eq!(qbody(EXT_SUPPORTED_VERSIONS).unwrap(), [0x02, 0x03, 0x04]);
+    }
+
+    #[test]
     fn chrome_hello_carries_the_chrome_157_sigalgs_versions_anchors_and_ech_grease() {
         let verifier = build_server_cert_verifier(true, &[], None).unwrap();
         let anchors: &[u8] = &[
@@ -3515,7 +3736,8 @@ mod tests {
             0x79, 0x09, 0x0b, 0x04, 0xd6, 0x79, 0x09, 0x0c, 0x04, 0xd6, 0x79, 0x09, 0x0d, 0x04,
             0xd6, 0x79, 0x09, 0x0f,
         ];
-        for _ in 0..16 {
+        let mut sizes = std::collections::BTreeSet::new();
+        for _ in 0..64 {
             let cfg = UtlsClientConfig {
                 fingerprint: UtlsFingerprint::Chrome,
                 server_name: "example.com".to_string(),
@@ -3565,9 +3787,10 @@ mod tests {
             assert_eq!(&ech[6..8], &[0x00, 0x20]);
             assert_eq!(ech[39] & 0x80, 0, "{:02x?}", &ech[8..40]);
             let pay = u16::from_be_bytes([ech[40], ech[41]]) as usize;
-            assert!([144, 176, 208, 240].contains(&pay));
+            sizes.insert(pay);
             assert_eq!(ech.len(), 42 + pay);
         }
+        assert_eq!(sizes.into_iter().collect::<Vec<_>>(), [144, 176, 208, 240]);
     }
 
     #[test]

@@ -515,12 +515,10 @@ pub fn encode_ech_outer_extension(
 
 /// Builds a browser-authentic GREASE ECH (`0xfe0d`) extension payload (RFC 9849 §6.2)
 /// matching Chrome 131+ / Firefox wire shape when real ECH is not configured.
-pub fn build_grease_ech_extension(aead_id: u16) -> Result<Vec<u8>> {
-    const PAYLOAD_LENS: [usize; 4] = [128, 160, 192, 224];
-    let mut rnd = [0u8; 2];
+pub fn build_grease_ech_extension(aead_id: u16, payload_len: usize) -> Result<Vec<u8>> {
+    let mut rnd = [0u8; 1];
     random_bytes(&mut rnd)?;
     let config_id = rnd[0];
-    let payload_len = PAYLOAD_LENS[(rnd[1] as usize) % PAYLOAD_LENS.len()] + AEAD_TAG_LEN;
     let mut secret = [0u8; 32];
     random_bytes(&mut secret)?;
     let enc = PublicKey::from(&StaticSecret::from(secret)).to_bytes();
@@ -706,16 +704,12 @@ mod tests {
     }
 
     #[test]
-    fn grease_ech_payloads_take_the_boringssl_sizes() {
-        let mut seen = std::collections::BTreeSet::new();
-        for _ in 0..400 {
-            let e = build_grease_ech_extension(HPKE_AEAD_AES_128_GCM).unwrap();
-            seen.insert(e.len() - 42);
-        }
-        assert_eq!(
-            seen.into_iter().collect::<Vec<_>>(),
-            vec![144, 176, 208, 240]
-        );
+    fn grease_ech_carries_the_given_aead_payload_and_a_curve_point() {
+        let e = build_grease_ech_extension(HPKE_AEAD_CHACHA20_POLY1305, 239).unwrap();
+        assert_eq!(&e[..6], &[0x00, 0x00, 0x01, 0x00, 0x03, e[5]]);
+        assert_eq!(&e[6..8], &[0x00, 0x20]);
+        assert_eq!(&e[40..42], &[0x00, 0xef]);
+        assert_eq!(e.len(), 42 + 239);
     }
 
     use super::*;
