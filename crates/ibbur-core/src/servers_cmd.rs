@@ -86,6 +86,304 @@ pub struct EgressConfig {
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub connect_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub upstreams: Vec<UpstreamConfig>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct UpstreamConfig {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub device: String,
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub weight: i64,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl fmt::Debug for UpstreamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamConfig")
+            .field("id", &self.id)
+            .field("type", &self.kind)
+            .field("device", &self.device)
+            .field("address", &self.address)
+            .field("weight", &self.weight)
+            .field("enabled", &self.enabled)
+            .finish_non_exhaustive()
+    }
+}
+
+fn go_split_host_port(addr: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = addr.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        return Some((host, tail.strip_prefix(':')?));
+    }
+    let (host, port) = addr.rsplit_once(':')?;
+    if host.contains(':') {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn validate_upstreams(list: &[UpstreamConfig]) -> Result<()> {
+    if list.is_empty() {
+        return Ok(());
+    }
+    let mut enabled = 0;
+    for (i, u) in list.iter().enumerate() {
+        let n = i + 1;
+        let kind = u.kind.trim().to_ascii_lowercase();
+        let w = if u.weight == 0 { 1 } else { u.weight };
+        if !(1..=65535).contains(&w) {
+            bail!(
+                "invalid upstream configuration: upstream #{n} weight must be between 1 and 65535"
+            );
+        }
+        match kind.as_str() {
+            "" | "direct" => {
+                let dev = u.device.trim();
+                if !dev.is_empty()
+                    && dev != "direct"
+                    && (dev.len() > 32 || dev.contains([' ', '\t', '\r', '\n', '/']))
+                {
+                    bail!("invalid upstream configuration: invalid interface name {dev:?}");
+                }
+            }
+            "socks5" | "socks" => {
+                let Some((host, port)) =
+                    go_split_host_port(u.address.trim()).filter(|(h, _)| !h.trim().is_empty())
+                else {
+                    bail!(
+                        "invalid upstream configuration: socks5 upstream #{n} must use host:port"
+                    );
+                };
+                let _ = host;
+                if !matches!(port.parse::<i64>(), Ok(1..=65535)) {
+                    bail!(
+                        "invalid upstream configuration: socks5 upstream #{n} has invalid port {port:?}"
+                    );
+                }
+            }
+            _ => bail!(
+                "invalid upstream configuration: unsupported upstream type {:?}",
+                u.kind
+            ),
+        }
+        if u.enabled {
+            enabled += 1;
+        }
+    }
+    if enabled == 0 {
+        bail!("invalid upstream configuration: at least one upstream must be enabled");
+    }
+    Ok(())
+}
+
+struct UpstreamEntry {
+    weight: u32,
+    ob: OutboundRef,
+    cooldown_until: Mutex<Option<tokio::time::Instant>>,
+}
+
+struct UpstreamPoolOutbound {
+    tag: String,
+    entries: Vec<Arc<UpstreamEntry>>,
+    per_attempt: Duration,
+}
+
+const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(20);
+
+impl UpstreamPoolOutbound {
+    fn with_entries(tag: &str, entries: Vec<(u32, OutboundRef)>) -> Self {
+        let per_attempt = Duration::from_secs(if entries.len() > 1 { 5 } else { 10 });
+        Self {
+            tag: format!("{tag}-upstreams"),
+            entries: entries
+                .into_iter()
+                .map(|(weight, ob)| {
+                    Arc::new(UpstreamEntry {
+                        weight: weight.max(1),
+                        ob,
+                        cooldown_until: Mutex::new(None),
+                    })
+                })
+                .collect(),
+            per_attempt,
+        }
+    }
+
+    fn cooling_until(e: &UpstreamEntry) -> Option<tokio::time::Instant> {
+        *e.cooldown_until.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn order(&self) -> Vec<Arc<UpstreamEntry>> {
+        if self.entries.len() <= 1 {
+            return self.entries.clone();
+        }
+        let now = tokio::time::Instant::now();
+        let (mut healthy, mut cooling): (Vec<_>, Vec<_>) = self
+            .entries
+            .iter()
+            .cloned()
+            .partition(|e| Self::cooling_until(e).is_none_or(|t| t <= now));
+        let mut ordered = Vec::with_capacity(self.entries.len());
+        while !healthy.is_empty() {
+            let total: u64 = healthy.iter().map(|e| u64::from(e.weight)).sum();
+            let mut r = [0u8; 8];
+            let _ = ibbur_crypto::random_bytes(&mut r);
+            let pick = u64::from_le_bytes(r) % total;
+            let mut acc = 0;
+            let mut chosen = healthy.len() - 1;
+            for (i, e) in healthy.iter().enumerate() {
+                acc += u64::from(e.weight);
+                if pick < acc {
+                    chosen = i;
+                    break;
+                }
+            }
+            ordered.push(healthy.remove(chosen));
+        }
+        cooling.sort_by_key(|e| Self::cooling_until(e));
+        ordered.extend(cooling);
+        ordered
+    }
+}
+
+impl Outbound for UpstreamPoolOutbound {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "UpstreamPool"
+    }
+
+    fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+        Box::pin(async move {
+            let order = self.order();
+            let bounded = order.len() > 1;
+            let mut last_err = None;
+            for e in order {
+                let res = if bounded {
+                    match timeout(self.per_attempt, e.ob.dial_tcp(target)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(anyhow::anyhow!("dial {target}: i/o timeout")),
+                    }
+                } else {
+                    e.ob.dial_tcp(target).await
+                };
+                let mut until = e.cooldown_until.lock().unwrap_or_else(|p| p.into_inner());
+                match res {
+                    Ok(s) => {
+                        *until = None;
+                        return Ok(s);
+                    }
+                    Err(err) => {
+                        *until = Some(tokio::time::Instant::now() + UPSTREAM_COOLDOWN);
+                        last_err = Some(err);
+                    }
+                }
+            }
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all upstreams failed")))
+        })
+    }
+}
+
+struct BrokenUpstream {
+    tag: String,
+    err: String,
+}
+
+impl Outbound for BrokenUpstream {
+    fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    fn kind(&self) -> &'static str {
+        "BrokenUpstream"
+    }
+
+    fn dial_tcp<'a>(&'a self, _target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+        Box::pin(async move { Err(anyhow::anyhow!("{}", self.err)) })
+    }
+}
+
+fn build_upstream_pool(tag_prefix: &str, cfg: &EgressConfig) -> OutboundRef {
+    let mut entries = Vec::new();
+    for (i, u) in cfg.upstreams.iter().enumerate().filter(|(_, u)| u.enabled) {
+        let id = match u.id.trim() {
+            "" => format!("up-{}", i + 1),
+            id => id.to_string(),
+        };
+        let device = Some(u.device.trim())
+            .filter(|d| !d.is_empty() && *d != "direct")
+            .map(str::to_string);
+        let opts = DialOptions {
+            routing_mark: cfg.routing_mark,
+            bind_interface: device,
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let tag = format!("{tag_prefix}-{id}");
+        let weight = u32::try_from(u.weight).ok().filter(|w| *w > 0).unwrap_or(1);
+        let ob: OutboundRef = match u.kind.trim().to_ascii_lowercase().as_str() {
+            "socks" | "socks5" => {
+                let addr = u.address.trim();
+                let built = go_split_host_port(addr)
+                    .and_then(|(h, p)| Some((h, p.parse::<u16>().ok()?)))
+                    .ok_or_else(|| anyhow::anyhow!("socks5 dialer unavailable for {addr}"))
+                    .and_then(|(host, port)| {
+                        let username = u.username.trim();
+                        let ocfg = ibbur_proto::config::OutboundConfig {
+                            outbound_type: "socks".to_string(),
+                            tag: tag.clone(),
+                            server: Some(host.to_string()),
+                            server_port: Some(port),
+                            version: Some("5".to_string()),
+                            network: Some("tcp".to_string()),
+                            username: (!username.is_empty()).then(|| username.to_string()),
+                            password: (!u.password.is_empty()).then(|| u.password.clone()),
+                            ..Default::default()
+                        };
+                        ibbur_outbound::socks_out::SocksOutbound::from_config(&ocfg, opts)
+                    });
+                match built {
+                    Ok(ob) => Arc::new(ob),
+                    Err(e) => Arc::new(BrokenUpstream {
+                        tag,
+                        err: e.to_string(),
+                    }),
+                }
+            }
+            _ => Arc::new(DirectOutbound::new(tag, opts)),
+        };
+        entries.push((weight, ob));
+    }
+    if entries.is_empty() {
+        let opts = DialOptions {
+            routing_mark: cfg.routing_mark,
+            connect_timeout: Duration::from_secs(10),
+            ..Default::default()
+        };
+        return Arc::new(DirectOutbound::new(format!("{tag_prefix}-up-1"), opts));
+    }
+    if entries.len() == 1 {
+        return entries
+            .pop()
+            .map(|(_, ob)| ob)
+            .unwrap_or_else(|| unreachable!());
+    }
+    Arc::new(UpstreamPoolOutbound::with_entries(tag_prefix, entries))
 }
 
 #[derive(Clone, Deserialize)]
@@ -719,7 +1017,10 @@ fn validate_servers_config(
                 users,
             },
             blocked_ids,
-            egress: tg.egress,
+            egress: {
+                validate_upstreams(&tg.egress.upstreams)?;
+                tg.egress
+            },
         })
     } else {
         None
@@ -1428,6 +1729,9 @@ fn resolve_egress_interfaces(cfg: &EgressConfig) -> Vec<String> {
 }
 
 fn build_egress_outbound(tag_prefix: &str, cfg: &EgressConfig) -> OutboundRef {
+    if !cfg.upstreams.is_empty() {
+        return build_upstream_pool(tag_prefix, cfg);
+    }
     let connect_timeout = Duration::from_secs(
         cfg.connect_timeout_secs
             .unwrap_or(DEFAULT_EGRESS_CONNECT_TIMEOUT_SECS)
@@ -2770,6 +3074,296 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+
+    struct Probe {
+        tag: &'static str,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+        stall: bool,
+        hits: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Outbound for Probe {
+        fn tag(&self) -> &str {
+            self.tag
+        }
+        fn kind(&self) -> &'static str {
+            "Probe"
+        }
+        fn dial_tcp<'a>(&'a self, _t: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async move {
+                self.hits.lock().unwrap().push(self.tag);
+                if self.stall {
+                    std::future::pending::<()>().await;
+                }
+                if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                    bail!("{} down", self.tag);
+                }
+                let (a, _b) = tokio::io::duplex(64);
+                Ok(Box::new(a) as ProxyStream)
+            })
+        }
+    }
+
+    fn probe(
+        tag: &'static str,
+        fail: bool,
+        stall: bool,
+        hits: &Arc<Mutex<Vec<&'static str>>>,
+    ) -> (Arc<std::sync::atomic::AtomicBool>, OutboundRef) {
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(fail));
+        let ob = Arc::new(Probe {
+            tag,
+            fail: Arc::clone(&flag),
+            stall,
+            hits: Arc::clone(hits),
+        }) as OutboundRef;
+        (flag, ob)
+    }
+
+    #[test]
+    fn upstream_pool_orders_healthy_entries_by_weight() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let (_, heavy) = probe("heavy", false, false, &hits);
+        let (_, light) = probe("light", false, false, &hits);
+        let pool = UpstreamPoolOutbound::with_entries("tg", vec![(3, heavy), (1, light)]);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let firsts = rt.block_on(async {
+            let mut n = 0;
+            for _ in 0..4000 {
+                if pool.order()[0].ob.tag() == "heavy" {
+                    n += 1;
+                }
+                assert_eq!(pool.order().len(), 2);
+            }
+            n
+        });
+        assert!((2800..3200).contains(&firsts), "{firsts}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_pool_cools_a_failed_entry_for_twenty_seconds() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let (a_fail, a) = probe("a", true, false, &hits);
+        let (_, b) = probe("b", false, false, &hits);
+        let pool = UpstreamPoolOutbound::with_entries("tg", vec![(1000, a), (1, b)]);
+        let target = TargetAddr::from_host_port("149.154.167.51", 443);
+        let mut tries = 0;
+        while hits.lock().unwrap().first() != Some(&"a") {
+            hits.lock().unwrap().clear();
+            pool.dial_tcp(&target).await.unwrap();
+            tries += 1;
+            assert!(tries < 50);
+        }
+        assert_eq!(*hits.lock().unwrap(), ["a", "b"]);
+        for _ in 0..20 {
+            hits.lock().unwrap().clear();
+            pool.dial_tcp(&target).await.unwrap();
+            assert_eq!(*hits.lock().unwrap(), ["b"]);
+        }
+        a_fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(19)).await;
+        hits.lock().unwrap().clear();
+        pool.dial_tcp(&target).await.unwrap();
+        assert_eq!(*hits.lock().unwrap(), ["b"]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let mut back = false;
+        for _ in 0..20 {
+            hits.lock().unwrap().clear();
+            pool.dial_tcp(&target).await.unwrap();
+            back |= hits.lock().unwrap().first() == Some(&"a");
+        }
+        assert!(back);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_pool_tries_cooling_entries_last_soonest_first_and_revives_on_success() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let (_, a) = probe("a", false, false, &hits);
+        let (_, b) = probe("b", false, false, &hits);
+        let (c_fail, c) = probe("c", false, false, &hits);
+        let pool = UpstreamPoolOutbound::with_entries("tg", vec![(1, a), (1, b), (1, c)]);
+        let now = tokio::time::Instant::now();
+        *pool.entries[0].cooldown_until.lock().unwrap() = Some(now + Duration::from_secs(30));
+        *pool.entries[1].cooldown_until.lock().unwrap() = Some(now + Duration::from_secs(25));
+        let tags = |p: &UpstreamPoolOutbound| {
+            p.order()
+                .iter()
+                .map(|e| e.ob.tag().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(tags(&pool), ["c", "b", "a"]);
+        c_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        let target = TargetAddr::from_host_port("149.154.167.51", 443);
+        pool.dial_tcp(&target).await.unwrap();
+        assert_eq!(*hits.lock().unwrap(), ["c", "b"]);
+        assert_eq!(tags(&pool), ["b", "c", "a"]);
+
+        let (_, x) = probe("x", true, false, &hits);
+        let (_, y) = probe("y", true, false, &hits);
+        let all_down = UpstreamPoolOutbound::with_entries("tg", vec![(1, x), (1, y)]);
+        hits.lock().unwrap().clear();
+        let err = all_down.dial_tcp(&target).await.err().unwrap().to_string();
+        let tried = hits.lock().unwrap().clone();
+        assert_eq!(tried.len(), 2);
+        assert_eq!(err, format!("{} down", tried[1]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_pool_bounds_attempts_only_with_several_entries() {
+        let hits = Arc::new(Mutex::new(Vec::new()));
+        let (_, stall) = probe("stall", false, true, &hits);
+        let (_, ok) = probe("ok", false, false, &hits);
+        let pool = UpstreamPoolOutbound::with_entries("tg", vec![(65535, stall), (1, ok)]);
+        let target = TargetAddr::from_host_port("149.154.167.51", 443);
+        loop {
+            hits.lock().unwrap().clear();
+            let started = tokio::time::Instant::now();
+            pool.dial_tcp(&target).await.unwrap();
+            if hits.lock().unwrap()[0] == "stall" {
+                assert_eq!(started.elapsed(), Duration::from_secs(5));
+                break;
+            }
+        }
+        let (_, alone) = probe("alone", false, true, &hits);
+        let single = UpstreamPoolOutbound::with_entries("tg", vec![(1, alone)]);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3600), single.dial_tcp(&target))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_specs_normalize_and_dial_socks5_with_credentials() {
+        let lis = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lis.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = lis.accept().await.unwrap();
+            let mut greet = [0u8; 2];
+            s.read_exact(&mut greet).await.unwrap();
+            let mut methods = vec![0u8; greet[1] as usize];
+            s.read_exact(&mut methods).await.unwrap();
+            s.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut ver_ulen = [0u8; 2];
+            s.read_exact(&mut ver_ulen).await.unwrap();
+            let mut user = vec![0u8; ver_ulen[1] as usize];
+            s.read_exact(&mut user).await.unwrap();
+            let mut plen = [0u8; 1];
+            s.read_exact(&mut plen).await.unwrap();
+            let mut pass = vec![0u8; plen[0] as usize];
+            s.read_exact(&mut pass).await.unwrap();
+            s.write_all(&[0x01, 0x00]).await.unwrap();
+            let mut req = [0u8; 10];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            (user, pass, req)
+        });
+        let cfg: EgressConfig = serde_json::from_value(serde_json::json!({
+            "upstreams": [
+                { "id": "off", "type": "direct", "weight": 5, "enabled": false },
+                { "type": "SOCKS", "address": format!(" {addr} "), "username": " bob ",
+                  "password": "pw", "weight": 0, "enabled": true }
+            ]
+        }))
+        .unwrap();
+        let ob = build_egress_outbound("tg", &cfg);
+        ob.dial_tcp(&TargetAddr::from_host_port("149.154.167.51", 443))
+            .await
+            .unwrap();
+        let (user, pass, req) = server.await.unwrap();
+        assert_eq!(user, b"bob");
+        assert_eq!(pass, b"pw");
+        assert_eq!(req, [0x05, 0x01, 0x00, 0x01, 149, 154, 167, 51, 0x01, 0xbb]);
+
+        let all_off: EgressConfig = serde_json::from_value(serde_json::json!({
+            "upstreams": [{ "type": "socks5", "address": "127.0.0.1:1", "enabled": false }]
+        }))
+        .unwrap();
+        assert_eq!(build_egress_outbound("tg", &all_off).kind(), "Direct");
+    }
+
+    #[test]
+    fn upstream_validation_matches_awg_manager_messages() {
+        let check = |v: serde_json::Value| {
+            let list: Vec<UpstreamConfig> = serde_json::from_value(v).unwrap();
+            validate_upstreams(&list).map_err(|e| e.to_string())
+        };
+        assert_eq!(check(serde_json::json!([])), Ok(()));
+        assert_eq!(
+            check(serde_json::json!([{ "type": "direct", "enabled": true, "weight": 65535 }])),
+            Ok(())
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "direct", "enabled": true, "weight": 65536 }])),
+            Err(
+                "invalid upstream configuration: upstream #1 weight must be between 1 and 65535"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(
+                serde_json::json!([{ "enabled": true }, { "type": "direct", "enabled": true, "weight": -1 }])
+            ),
+            Err(
+                "invalid upstream configuration: upstream #2 weight must be between 1 and 65535"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "direct", "device": "wan 0", "enabled": true }])),
+            Err("invalid upstream configuration: invalid interface name \"wan 0\"".to_string())
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "direct", "device": "direct", "enabled": true }])),
+            Ok(())
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "socks5", "address": "host", "enabled": true }])),
+            Err(
+                "invalid upstream configuration: socks5 upstream #1 must use host:port".to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "socks", "address": "h:0", "enabled": true }])),
+            Err(
+                "invalid upstream configuration: socks5 upstream #1 has invalid port \"0\""
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "http", "enabled": true }])),
+            Err("invalid upstream configuration: unsupported upstream type \"http\"".to_string())
+        );
+        assert_eq!(
+            check(serde_json::json!([{ "type": "direct", "enabled": false }])),
+            Err(
+                "invalid upstream configuration: at least one upstream must be enabled".to_string()
+            )
+        );
+        let raw = r#"{
+            "telegram": {
+                "direct_listen": "0.0.0.0:8443",
+                "users": [
+                    { "id": "alice", "secret": "ee00112233445566778899aabbccddeeff79612e7275", "allow_mtproto": true, "max_ips": 2 }
+                ],
+                "egress": { "upstreams": [{ "type": "socks5", "address": "nohost", "enabled": true }] }
+            }
+        }"#;
+        let parsed: ServersDaemonConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            validate_servers_config(parsed, None)
+                .err()
+                .map(|e| e.to_string()),
+            Some(
+                "invalid upstream configuration: socks5 upstream #1 must use host:port".to_string()
+            )
+        );
+    }
 
     #[tokio::test]
     async fn stuck_servers_share_one_drain_deadline() {
