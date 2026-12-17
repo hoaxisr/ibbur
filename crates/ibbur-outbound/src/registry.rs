@@ -226,59 +226,63 @@ impl OutboundRegistry {
         }
 
         // Pass 2: instantiate selector, urltest, and fallback groups
-        for ob in &cfg.outbounds {
-            match ob.outbound_type.as_str() {
-                "selector" => {
-                    let grp: OutboundRef = Arc::new(SelectorOutbound::new(
-                        ob.tag.clone(),
-                        "Selector",
-                        ob.outbounds.clone(),
-                        ob.default.clone(),
-                        Arc::clone(&map),
-                    )?);
-                    map.write().unwrap().insert(ob.tag.clone(), grp);
-                }
-                "urltest" | "fallback" => {
-                    let mode = if ob.outbound_type == "fallback" {
-                        AutoGroupMode::Fallback
-                    } else {
-                        AutoGroupMode::UrlTest {
-                            tolerance_ms: ob
-                                .tolerance
-                                .map(u32::from)
-                                .unwrap_or(DEFAULT_TOLERANCE_MS),
-                        }
-                    };
-                    let interval = parse_duration_opt(
-                        ob.interval.as_deref(),
-                        DEFAULT_PROBE_INTERVAL,
-                        "interval",
-                    )?;
-                    let grp = Arc::new(
-                        AutoGroupOutbound::new(
+        for (i, ob) in cfg.outbounds.iter().enumerate() {
+            let mut build_group = || -> Result<()> {
+                match ob.outbound_type.as_str() {
+                    "selector" => {
+                        let grp: OutboundRef = Arc::new(SelectorOutbound::new(
                             ob.tag.clone(),
-                            mode,
+                            "Selector",
                             ob.outbounds.clone(),
-                            ob.url.clone(),
-                            interval,
-                            DEFAULT_PROBE_TIMEOUT_MS,
+                            ob.default.clone(),
                             Arc::clone(&map),
-                            Arc::clone(&history),
-                        )?
-                        .with_bandwidth(
-                            ob.bandwidth_test
-                                .as_ref()
-                                .map(crate::group::BandwidthTest::from_config)
-                                .transpose()?,
-                        ),
-                    );
-                    auto_groups.push(Arc::clone(&grp));
-                    map.write()
-                        .unwrap()
-                        .insert(ob.tag.clone(), grp as OutboundRef);
+                        )?);
+                        map.write().unwrap().insert(ob.tag.clone(), grp);
+                    }
+                    "urltest" | "fallback" => {
+                        let mode = if ob.outbound_type == "fallback" {
+                            AutoGroupMode::Fallback
+                        } else {
+                            AutoGroupMode::UrlTest {
+                                tolerance_ms: ob
+                                    .tolerance
+                                    .map(u32::from)
+                                    .unwrap_or(DEFAULT_TOLERANCE_MS),
+                            }
+                        };
+                        let interval = parse_duration_opt(
+                            ob.interval.as_deref(),
+                            DEFAULT_PROBE_INTERVAL,
+                            "interval",
+                        )?;
+                        let grp = Arc::new(
+                            AutoGroupOutbound::new(
+                                ob.tag.clone(),
+                                mode,
+                                ob.outbounds.clone(),
+                                ob.url.clone(),
+                                interval,
+                                DEFAULT_PROBE_TIMEOUT_MS,
+                                Arc::clone(&map),
+                                Arc::clone(&history),
+                            )?
+                            .with_bandwidth(
+                                ob.bandwidth_test
+                                    .as_ref()
+                                    .map(crate::group::BandwidthTest::from_config)
+                                    .transpose()?,
+                            ),
+                        );
+                        auto_groups.push(Arc::clone(&grp));
+                        map.write()
+                            .unwrap()
+                            .insert(ob.tag.clone(), grp as OutboundRef);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
+                Ok(())
+            };
+            build_group().with_context(|| format!("initialize outbound[{i}]"))?;
         }
 
         let cache = CacheFile::from_config(cfg).map(Arc::new);

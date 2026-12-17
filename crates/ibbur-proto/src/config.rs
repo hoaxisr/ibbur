@@ -2955,6 +2955,40 @@ impl Config {
             .and_then(|r| r.server())
         {
             if !dns_server_tags.contains(dr_tag) {
+                let resolves = |ob: &OutboundConfig| {
+                    let remote_is_domain = match ob.outbound_type.as_str() {
+                        "direct" | "naive" => true,
+                        _ => ob.server.as_deref().is_some_and(|h| {
+                            !h.is_empty()
+                                && h.trim_start_matches('[')
+                                    .trim_end_matches(']')
+                                    .parse::<std::net::IpAddr>()
+                                    .is_err()
+                        }),
+                    };
+                    remote_is_domain
+                        && ob.detour.as_deref().is_none_or(str::is_empty)
+                        && ob
+                            .domain_resolver
+                            .as_ref()
+                            .and_then(|r| r.server())
+                            .is_none()
+                };
+                if let Some(i) = self.outbounds.iter().position(resolves) {
+                    bail!("initialize outbound[{i}]: default domain resolver not found: {dr_tag}");
+                }
+                if self.outbounds.is_empty()
+                    && self.endpoints.is_empty()
+                    && self
+                        .route
+                        .as_ref()
+                        .and_then(|r| r.final_outbound.as_deref())
+                        .is_none_or(str::is_empty)
+                {
+                    bail!(
+                        "create direct outbound for fallback: default domain resolver not found: {dr_tag}"
+                    );
+                }
                 bail!(
                     "route.default_domain_resolver references unknown dns server '{}'",
                     dr_tag

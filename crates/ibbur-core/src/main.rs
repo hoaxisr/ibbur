@@ -1727,6 +1727,17 @@ mod tests {
     }
 
     #[test]
+    fn group_build_errors_carry_the_merged_index() {
+        assert_eq!(
+            check_err(
+                "bw",
+                r#"{"type":"urltest","tag":"x","outbounds":["d0"],"bandwidth_test":{"url":"https://example.com/f"}}"#,
+            ),
+            "initialize outbound[3]: bandwidth_test.min_kbps must be positive"
+        );
+    }
+
+    #[test]
     fn unknown_domain_resolver_is_reported_like_the_reference() {
         let err = check_err(
             "dr",
@@ -1736,6 +1747,68 @@ mod tests {
             err,
             "initialize outbound[3]: domain resolver not found: nosuch"
         );
+    }
+
+    #[test]
+    fn unknown_default_domain_resolver_blames_the_first_resolving_outbound() {
+        let case = |name: &str, obs: &str| {
+            let body = format!(
+                r#"{{"dns":{{"servers":[{{"type":"udp","tag":"x","server":"1.1.1.1"}}]}},"outbounds":[{obs}],"route":{{"default_domain_resolver":"nx"}}}}"#
+            );
+            let body = match name.strip_prefix("final-") {
+                Some(f) => body.replace(r#""route":{"#, &format!(r#""route":{{"final":"{f}","#)),
+                None => body,
+            };
+            load_err(name, &[("00.json", &body)]).1
+        };
+        let want =
+            |i: usize| format!("initialize outbound[{i}]: default domain resolver not found: nx");
+        let block = r#"{"type":"block","tag":"b"}"#;
+        let direct = r#"{"type":"direct","tag":"e"}"#;
+        let socks = |server: &str, extra: &str| {
+            format!(r#"{{"type":"socks","tag":"s","server":"{server}","server_port":1{extra}}}"#)
+        };
+        assert_eq!(
+            case("ddr-dom", &format!("{block},{}", socks("a.com", ""))),
+            want(1)
+        );
+        assert_eq!(
+            case("ddr-ip", &format!("{},{direct}", socks("1.2.3.4", ""))),
+            want(1)
+        );
+        assert_eq!(
+            case("ddr-v6", &format!("{},{direct}", socks("::1", ""))),
+            want(1)
+        );
+        assert_eq!(
+            case("ddr-br", &format!("{},{direct}", socks("[::1]", ""))),
+            want(1)
+        );
+        assert_eq!(
+            case(
+                "ddr-det",
+                &format!("{},{direct}", socks("a.com", r#","detour":"e""#))
+            ),
+            want(1)
+        );
+        assert_eq!(
+            case(
+                "ddr-own",
+                &format!(
+                    r#"{{"type":"direct","tag":"d","domain_resolver":"x"}},{{"type":"selector","tag":"g","outbounds":["d"]}},{direct}"#
+                )
+            ),
+            want(2)
+        );
+        assert_eq!(
+            case("ddr-first", &format!("{direct},{}", socks("a.com", ""))),
+            want(0)
+        );
+        assert_eq!(
+            case("ddr-none", ""),
+            "create direct outbound for fallback: default domain resolver not found: nx"
+        );
+        assert!(!case("final-direct", "").starts_with("create direct outbound for fallback"));
     }
 
     #[test]
