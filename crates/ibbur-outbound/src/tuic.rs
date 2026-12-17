@@ -673,6 +673,15 @@ fn decode_tuic_addr_opt(d: &[u8]) -> Result<(Option<TargetAddr>, usize)> {
 
 #[cfg(fuzzing)]
 pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
+    let (tx, _rx) = mpsc::channel(64);
+    let demux: TuicDemuxMap = Arc::new(RwLock::new((0..4).map(|i| (i, tx.clone())).collect()));
+    let mut rasm = HashMap::new();
+    let mut rest = d;
+    while let [hi, lo, tail @ ..] = rest {
+        let len = usize::from(u16::from_be_bytes([*hi, *lo])).min(tail.len());
+        dispatch_tuic_packet(&tail[..len], &mut rasm, &demux);
+        rest = &tail[len..];
+    }
     vec![decode_tuic_addr_opt(d).is_ok()]
 }
 
