@@ -1248,6 +1248,24 @@ impl AsyncWrite for AnyTlsStream {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(data: &[u8]) {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let streams: StreamTable = Arc::new(RwLock::new(HashMap::new()));
+    let scheme = Arc::new(RwLock::new(PaddingScheme::parse(DEFAULT_PADDING_SCHEME)));
+    let reader = run_anytls_reader(
+        crate::fuzz_api::feed(data),
+        tx,
+        streams,
+        scheme,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(Notify::new()),
+    );
+    let drain = async { while rx.recv().await.is_some() {} };
+    tokio::join!(reader, drain);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

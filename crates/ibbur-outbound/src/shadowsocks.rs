@@ -942,6 +942,74 @@ impl PacketStream for ShadowsocksUdpStream {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(sel: u8, data: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let methods = [
+        "aes-128-gcm",
+        "chacha20-ietf-poly1305",
+        "2022-blake3-aes-128-gcm",
+        "2022-blake3-chacha20-poly1305",
+    ];
+    let Ok(kind) = SsCipherKind::parse(methods[usize::from(sel) % methods.len()]) else {
+        return;
+    };
+    let key = Arc::new(vec![7u8; kind.key_len()]);
+    let (cli, mut srv) = tokio::io::duplex(4096);
+    let Ok(mut st) = ShadowsocksTcpStream::new(
+        Box::new(cli),
+        kind,
+        Arc::clone(&key),
+        TargetAddr::Ip("127.0.0.1:80".parse().unwrap()),
+    ) else {
+        return;
+    };
+    let salt = vec![3u8; kind.salt_len()];
+    let Ok(cipher) = kind.derive_session_cipher(&key, &salt) else {
+        return;
+    };
+    let mut wire = salt;
+    let mut nonce = [0u8; AEAD_NONCE_LEN];
+    let mut rest = data;
+    while let [hi, lo, tail @ ..] = rest {
+        let tag = u16::from_be_bytes([*hi, *lo]);
+        let len = usize::from(tag & 0x0fff).min(tail.len());
+        let mut unit = tail[..len].to_vec();
+        rest = &tail[len..];
+        if tag & 0x2000 != 0 {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let at = unit.len().min(1);
+            unit.splice(at..at, now.to_be_bytes());
+        }
+        if tag & 0x4000 != 0 {
+            let at = unit.len().min(9);
+            unit.splice(at..at, st.tx_salt.iter().copied());
+        }
+        if tag & 0x8000 != 0 {
+            wire.extend_from_slice(&unit);
+            continue;
+        }
+        let Ok(t) = cipher.seal_in_place_detached(&nonce, &[], &mut unit) else {
+            return;
+        };
+        increment_nonce_le(&mut nonce);
+        wire.extend_from_slice(&unit);
+        wire.extend_from_slice(&t);
+    }
+    let write = async move {
+        drop(srv.write_all(&wire).await);
+    };
+    let read = async move {
+        let mut buf = [0u8; 4096];
+        while st.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        drop(st);
+    };
+    tokio::join!(write, read);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

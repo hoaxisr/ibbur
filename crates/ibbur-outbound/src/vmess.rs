@@ -1815,6 +1815,90 @@ pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
     vec![decode_vmess_addr_slice(d).is_ok()]
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(sel: u8, data: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let sec = [
+        VmessSecurity::Aes128Gcm,
+        VmessSecurity::ChaCha20Poly1305,
+        VmessSecurity::None,
+        VmessSecurity::Zero,
+    ][usize::from(sel & 3)];
+    let target = TargetAddr::Ip("127.0.0.1:80".parse().unwrap());
+    let Ok((_, secrets)) = build_vmess_aead_request(
+        &[1; 16],
+        VMESS_CMD_TCP,
+        &target,
+        sec,
+        sel & 4 != 0,
+        sel & 8 != 0,
+    ) else {
+        return;
+    };
+    let (resp_key, resp_iv, resp_v) = (secrets.resp_key, secrets.resp_iv, secrets.response_v);
+    let mut enc = ChunkEncoder::new(
+        sec,
+        secrets.opt,
+        &secrets.body_key,
+        &secrets.body_iv,
+        &secrets.resp_key,
+        &secrets.resp_iv,
+    );
+    let (cli, mut srv) = tokio::io::duplex(4096);
+    let mut st = VmessTcpStream::new(Box::new(cli), sec, Vec::new(), secrets);
+    let mut wire = Vec::new();
+    let mut rest = data;
+    while let [hi, lo, tail @ ..] = rest {
+        let tag = u16::from_be_bytes([*hi, *lo]);
+        let len = usize::from(tag & 0x0fff).min(tail.len());
+        let mut unit = tail[..len].to_vec();
+        rest = &tail[len..];
+        if tag & 0x8000 != 0 {
+            wire.extend_from_slice(&unit);
+        } else if tag & 0x4000 != 0 {
+            if tag & 0x2000 != 0
+                && let Some(b) = unit.first_mut()
+            {
+                *b = resp_v;
+            }
+            let lk = vmess_kdf16(&resp_key, &[b"AEAD Resp Header Len Key"]);
+            let lv = vmess_kdf(&resp_iv, &[b"AEAD Resp Header Len IV"]);
+            let mut lb = ((unit.len() + AEAD_TAG_LEN) as u16).to_be_bytes();
+            let Ok(t) = AeadCipher::new_aes128_gcm(&lk).seal_in_place_detached(
+                lv[..12].try_into().unwrap(),
+                &[],
+                &mut lb,
+            ) else {
+                return;
+            };
+            wire.extend_from_slice(&lb);
+            wire.extend_from_slice(&t);
+            let bk = vmess_kdf16(&resp_key, &[b"AEAD Resp Header Key"]);
+            let bv = vmess_kdf(&resp_iv, &[b"AEAD Resp Header IV"]);
+            let Ok(t) = AeadCipher::new_aes128_gcm(&bk).seal_in_place_detached(
+                bv[..12].try_into().unwrap(),
+                &[],
+                &mut unit,
+            ) else {
+                return;
+            };
+            wire.extend_from_slice(&unit);
+            wire.extend_from_slice(&t);
+        } else if enc.encode_chunk(&unit, &mut wire).is_err() {
+            return;
+        }
+    }
+    let write = async move {
+        drop(srv.write_all(&wire).await);
+    };
+    let read = async move {
+        let mut buf = [0u8; 4096];
+        while st.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        drop(st);
+    };
+    tokio::join!(write, read);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

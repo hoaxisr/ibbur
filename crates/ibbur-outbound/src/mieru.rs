@@ -3278,6 +3278,12 @@ pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
     vec![decode_metadata(d).is_ok()]
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(data: &[u8]) {
+    let mut s = crate::fuzz_api::feed(data);
+    drop(read_socks5_reply(&mut s).await);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

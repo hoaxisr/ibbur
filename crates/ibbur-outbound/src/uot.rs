@@ -163,6 +163,14 @@ where
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(data: &[u8]) {
+    let (r, w) = tokio::io::split(crate::fuzz_api::feed(data));
+    let udp = UotV2PacketStream::new(r, w);
+    let mut buf = [0u8; 2048];
+    while udp.recv_from(&mut buf).await.is_ok() {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

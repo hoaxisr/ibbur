@@ -132,3 +132,10 @@ path = "fuzz_targets/tg_stream.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "streams"
+path = "fuzz_targets/streams.rs"
+test = false
+doc = false
+bench = false

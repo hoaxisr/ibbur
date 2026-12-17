@@ -249,6 +249,19 @@ impl Codec for H1Codec {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(data: &[u8]) {
+    use crate::sip003::Codec;
+    let mut c = H1Codec::new(Vec::new());
+    let mut plain = Vec::new();
+    for chunk in data.chunks(173) {
+        let mut raw = chunk.to_vec();
+        if c.decode(&mut raw, &mut plain).is_err() {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

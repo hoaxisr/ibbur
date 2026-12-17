@@ -1786,6 +1786,17 @@ pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
     ]
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(data: &[u8]) {
+    let mut s = crate::fuzz_api::feed(data);
+    while decode_uot_addr_async(&mut s).await.is_ok() {}
+    let mut pos = 0;
+    while qpack_read_int(data, &mut pos, 5).is_some() {}
+    let mut pos = 0;
+    while qpack_read_str(data, &mut pos, 7).is_some() {}
+    std::hint::black_box(hpack_huff_decode_ascii(data));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

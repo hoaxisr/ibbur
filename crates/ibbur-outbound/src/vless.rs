@@ -504,6 +504,20 @@ impl PacketStream for VlessUdpStream {
     }
 }
 
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_stream(data: &[u8]) {
+    let mut s = VlessPlainStream::new(crate::fuzz_api::feed(data), Vec::new());
+    let mut buf = [0u8; 2048];
+    while s.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    let (r, w) = tokio::io::split(crate::fuzz_api::feed(data));
+    let udp = VlessUdpStream {
+        reader: Mutex::new(r),
+        writer: Mutex::new(w),
+        default_target: TargetAddr::Ip("127.0.0.1:53".parse().unwrap()),
+    };
+    while udp.recv_from(&mut buf).await.is_ok() {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
