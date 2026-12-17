@@ -251,10 +251,62 @@ pub struct ParsedFakeTlsHello {
 }
 
 /// Validate a raw TLS `ClientHello` record (including 5-byte TLS record header) against candidate users.
+fn fake_tls_hello_names_host(hs: &[u8], host: &str) -> Option<bool> {
+    let mut p = 2 + 32;
+    let sid_len = *hs.get(p)? as usize;
+    p += 1 + sid_len;
+    let cs_len = u16::from_be_bytes(hs.get(p..p + 2)?.try_into().ok()?) as usize;
+    p += 2;
+    let mut cipher = 0u16;
+    for _ in 0..cs_len / 2 {
+        let cs = u16::from_be_bytes(hs.get(p..p + 2)?.try_into().ok()?);
+        p += 2;
+        if cipher == 0 && cs & 0x0f0f != 0x0a0a {
+            cipher = cs;
+        }
+    }
+    if cipher == 0 {
+        return None;
+    }
+    let comp_len = *hs.get(p)? as usize;
+    p += 1 + comp_len;
+    let ext_len = u16::from_be_bytes(hs.get(p..p + 2)?.try_into().ok()?) as usize;
+    p += 2;
+    let mut exts = hs.get(p..p + ext_len)?;
+    while !exts.is_empty() {
+        let ty = exts.get(..2)?;
+        let len = u16::from_be_bytes(exts.get(2..4)?.try_into().ok()?) as usize;
+        let data = exts.get(4..4 + len)?;
+        exts = &exts[4 + len..];
+        if ty != [0, 0] {
+            continue;
+        }
+        let list_len = u16::from_be_bytes(data.get(..2)?.try_into().ok()?);
+        if list_len == 0 {
+            return Some(false);
+        }
+        if *data.get(2)? != 0 {
+            return None;
+        }
+        let mut names = &data[3..];
+        while !names.is_empty() {
+            let n = u16::from_be_bytes(names.get(..2)?.try_into().ok()?) as usize;
+            let name = names.get(2..2 + n)?;
+            if name == host.as_bytes() {
+                return Some(true);
+            }
+            names = &names[2 + n..];
+        }
+        return Some(false);
+    }
+    Some(false)
+}
+
 pub fn validate_fake_tls_client_hello(
     record: &[u8],
     users: &[TelegramUserSpec],
     now_unix: u64,
+    host: &str,
 ) -> Option<ParsedFakeTlsHello> {
     if record.len() < 44 {
         return None;
@@ -281,6 +333,9 @@ pub fn validate_fake_tls_client_hello(
         return None;
     }
     let session_id = record[44..44 + sid_len].to_vec();
+    if fake_tls_hello_names_host(&record[9..9 + hs_len], host) != Some(true) {
+        return None;
+    }
 
     for u in users {
         if !u.allow_mtproto {
@@ -1110,11 +1165,11 @@ impl TelegramProxyServer {
         // Scope `users_snapshot` so it is dropped immediately before any fallback or relay await.
         let hello = {
             let now_unix = (self.clock)();
-            let users_snapshot = {
+            let (users_snapshot, host) = {
                 let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
-                cfg.users.clone()
+                (cfg.users.clone(), cfg.tls_domain.clone())
             };
-            validate_fake_tls_client_hello(&raw_record, &users_snapshot, now_unix)
+            validate_fake_tls_client_hello(&raw_record, &users_snapshot, now_unix, &host)
         };
 
         let Some(hello) = hello else {
@@ -1725,7 +1780,36 @@ mod tests {
         Ok(out)
     }
 
-    fn build_client_fake_tls_hello(secret_key: &[u8; 16], ts: u32, salt: u8) -> Vec<u8> {
+    fn sni_ext(names: &[&str]) -> Vec<u8> {
+        let mut list = vec![0x00];
+        for n in names {
+            list.extend_from_slice(&(n.len() as u16).to_be_bytes());
+            list.extend_from_slice(n.as_bytes());
+        }
+        let mut data = (list.len() as u16).to_be_bytes().to_vec();
+        data.extend_from_slice(&list);
+        let mut ext = vec![0x00, 0x00];
+        ext.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&data);
+        ext
+    }
+
+    fn build_client_fake_tls_hello(
+        secret_key: &[u8; 16],
+        ts: u32,
+        salt: u8,
+        host: &str,
+    ) -> Vec<u8> {
+        build_fake_tls_hello_with(secret_key, ts, salt, &[0x13, 0x01], &sni_ext(&[host]))
+    }
+
+    fn build_fake_tls_hello_with(
+        secret_key: &[u8; 16],
+        ts: u32,
+        salt: u8,
+        suites: &[u8],
+        exts: &[u8],
+    ) -> Vec<u8> {
         let mut sid = [0x42u8; 32];
         sid[0] = salt;
         let mut body = Vec::new();
@@ -1733,9 +1817,11 @@ mod tests {
         body.extend_from_slice(&[0u8; 32]);
         body.push(sid.len() as u8);
         body.extend_from_slice(&sid);
-        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&(suites.len() as u16).to_be_bytes());
+        body.extend_from_slice(suites);
         body.extend_from_slice(&[0x01, 0x00]);
-        body.extend_from_slice(&[0x00, 0x00]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(exts);
 
         let hs_len = body.len();
         let rec_len = 4 + hs_len;
@@ -1757,6 +1843,50 @@ mod tests {
         }
         rec[11..43].copy_from_slice(&digest);
         rec
+    }
+
+    #[test]
+    fn fake_tls_hellos_front_unless_the_sni_names_the_tls_domain() {
+        let key = [0x5au8; 16];
+        let users = vec![TelegramUserSpec {
+            id: "u".to_string(),
+            secret_key: key,
+            allow_mtproto: true,
+            allow_web: false,
+            max_ips: 1,
+        }];
+        let now = 1_800_000_000u64;
+        let ok = |suites: &[u8], exts: &[u8]| {
+            let rec = build_fake_tls_hello_with(&key, now as u32, 1, suites, exts);
+            validate_fake_tls_client_hello(&rec, &users, now, "cover.example").is_some()
+        };
+        let grease_ext = [0x0a, 0x0a, 0x00, 0x00];
+        assert!(ok(&[0x13, 0x01], &sni_ext(&["cover.example"])));
+        assert!(ok(
+            &[0x0a, 0x0a, 0x13, 0x01],
+            &[&grease_ext[..], &sni_ext(&["cover.example"])].concat()
+        ));
+        assert!(ok(
+            &[0x13, 0x01],
+            &sni_ext(&["other.example", "cover.example"])
+        ));
+        assert!(!ok(&[0x13, 0x01], &sni_ext(&["other.example"])));
+        assert!(!ok(&[0x13, 0x01], &sni_ext(&["COVER.example"])));
+        assert!(!ok(&[0x13, 0x01], &[]));
+        assert!(!ok(&[0x13, 0x01], &grease_ext));
+        assert!(!ok(&[0x13, 0x01], &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00]));
+        let mut zero_list = sni_ext(&["cover.example"]);
+        zero_list[4..6].copy_from_slice(&[0x00, 0x00]);
+        assert!(!ok(&[0x13, 0x01], &zero_list));
+        let mut bad_type = sni_ext(&["cover.example"]);
+        bad_type[6] = 0x01;
+        assert!(!ok(&[0x13, 0x01], &bad_type));
+        let mut cut = sni_ext(&["cover.example"]);
+        cut[3] += 1;
+        assert!(!ok(&[0x13, 0x01], &cut));
+        assert!(!ok(&[0x0a, 0x0a, 0x1a, 0x1a], &sni_ext(&["cover.example"])));
+        assert!(!ok(&[0x00, 0x00], &sni_ext(&["cover.example"])));
+        assert!(ok(&[0x00, 0x00, 0x13, 0x02], &sni_ext(&["cover.example"])));
     }
 
     fn build_client_obfuscated2(
@@ -1913,7 +2043,7 @@ mod tests {
         });
 
         // 1. Valid Fake-TLS + fragmented TLS record writes (C1 cancel-safety regression test)
-        let hello_bytes = build_client_fake_tls_hello(&secret, now_ts as u32, 1);
+        let hello_bytes = build_client_fake_tls_hello(&secret, now_ts as u32, 1, "cover.example");
         let mut c = TcpStream::connect(srv_addr).await.unwrap();
         c.write_all(&hello_bytes).await.unwrap();
 
@@ -1980,7 +2110,8 @@ mod tests {
 
         // 3. R9-M1 regression: XORing client_random[28..32] to forge ts == 0 (post-restart / unseen in replay cache)
         // and stale timestamps outside +/-300s MUST both be rejected and forwarded to the cover host.
-        let mut zero_ts_hello = build_client_fake_tls_hello(&secret, now_ts as u32, 99);
+        let mut zero_ts_hello =
+            build_client_fake_tls_hello(&secret, now_ts as u32, 99, "cover.example");
         let orig_ts_le = (now_ts as u32).to_le_bytes();
         for i in 0..4 {
             zero_ts_hello[39 + i] ^= orig_ts_le[i];
@@ -1991,7 +2122,8 @@ mod tests {
         c_zero_ts.read_exact(&mut cover_zero).await.unwrap();
         assert_eq!(&cover_zero, b"COVER-OK");
 
-        let stale_hello = build_client_fake_tls_hello(&secret, (now_ts - 600) as u32, 100);
+        let stale_hello =
+            build_client_fake_tls_hello(&secret, (now_ts - 600) as u32, 100, "cover.example");
         let mut c_stale = TcpStream::connect(srv_addr).await.unwrap();
         c_stale.write_all(&stale_hello).await.unwrap();
         let mut cover_stale = [0u8; 8];
@@ -2229,7 +2361,7 @@ mod tests {
         });
 
         let mut c = TcpStream::connect(srv_addr).await.unwrap();
-        let hello = build_client_fake_tls_hello(&secret1, fixed_now as u32, 0x77);
+        let hello = build_client_fake_tls_hello(&secret1, fixed_now as u32, 0x77, "ya.ru");
         c.write_all(&hello).await.unwrap();
         let _sh = read_tls_record(&mut c).await.unwrap();
         let _ccs = read_tls_record(&mut c).await.unwrap();
