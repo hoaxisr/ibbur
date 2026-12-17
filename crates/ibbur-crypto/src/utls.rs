@@ -238,6 +238,14 @@ impl Tls13CipherSuite {
     }
 }
 
+pub(crate) struct RealityHello {
+    pub(crate) handshake: Vec<u8>,
+    pub(crate) x25519: X25519StaticSecret,
+    pub(crate) pq_x25519: Option<X25519StaticSecret>,
+    pub(crate) pq_mlkem_dk: Option<Box<DecapsulationKey<MlKem768Params>>>,
+    pub(crate) suites: Vec<u16>,
+}
+
 #[derive(Clone)]
 pub struct UtlsClientConfig {
     pub fingerprint: UtlsFingerprint,
@@ -1433,6 +1441,24 @@ impl UtlsTls13Engine {
 
     fn parrot(&self) -> bool {
         self.is_quic && self.cfg.quic_parrot
+    }
+
+    pub(crate) fn into_reality_hello(mut self) -> RealityHello {
+        let handshake = std::mem::take(&mut self.pending_hs_out);
+        let sid_end = 39 + handshake[38] as usize;
+        let n = u16::from_be_bytes([handshake[sid_end], handshake[sid_end + 1]]) as usize;
+        let suites = handshake[sid_end + 2..sid_end + 2 + n]
+            .chunks(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .filter(|s| matches!(s, 0x1301..=0x1303))
+            .collect();
+        RealityHello {
+            handshake,
+            x25519: self.key_shares.x25519_priv.clone(),
+            pq_x25519: self.key_shares.pq_x25519_priv.take(),
+            pq_mlkem_dk: self.key_shares.pq_mlkem_dk.take(),
+            suites,
+        }
     }
 
     fn grease_on(&self) -> bool {

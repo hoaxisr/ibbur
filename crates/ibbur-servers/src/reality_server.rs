@@ -3935,7 +3935,7 @@ mod tests {
                     // supported_versions = TLS 1.3
                     exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]);
                     // key_share
-                    if use_pq {
+                    if use_pq && ch_body.windows(4).any(|w| w == [0x11, 0xec, 0x04, 0xc0]) {
                         let klen = (MLKEM768_CT_LEN + 32) as u16;
                         exts.extend_from_slice(&0x0033u16.to_be_bytes());
                         exts.extend_from_slice(&(klen + 4).to_be_bytes());
@@ -4077,6 +4077,34 @@ mod tests {
             alpn: vec![],
             support_x25519mlkem768: true,
         };
+
+        for fingerprint in [
+            Fingerprint::Firefox,
+            Fingerprint::Safari,
+            Fingerprint::Ios,
+            Fingerprint::Edge,
+            Fingerprint::Qq,
+            Fingerprint::ThreeSixty,
+            Fingerprint::Randomized,
+        ] {
+            let tcp = TcpStream::connect(srv_addr).await.unwrap();
+            let fp_cfg = RealityClientConfig {
+                fingerprint,
+                ..cli_cfg.clone()
+            };
+            let mut tls = Tls13Stream::connect_reality(tcp, &fp_cfg).await.unwrap();
+            tls.write_all(&build_vless_tcp_req(
+                client_uuid,
+                echo_port,
+                b"HELLO-REALITY-FP",
+            ))
+            .await
+            .unwrap();
+            tls.flush().await.unwrap();
+            let mut resp = vec![0u8; 2 + 16];
+            tls.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp[2..], b"HELLO-REALITY-FP", "{fingerprint:?}");
+        }
 
         // 1. Authenticated PQ (X25519MLKEM768) REALITY -> VLESS TCP echo
         {

@@ -8,8 +8,7 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use ml_kem::kem::{Decapsulate, DecapsulationKey};
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
-use rand_core::OsRng;
+use ml_kem::{MlKem768, MlKem768Params};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -17,10 +16,10 @@ use tokio::net::TcpStream;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::aead::{AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadCipher, tls13_record_nonce};
-use crate::random_bytes;
 
 const GROUP_X25519: u16 = 0x001d;
 const GROUP_X25519_MLKEM768: u16 = 0x11ec;
+#[cfg(test)]
 const MLKEM768_EK_LEN: usize = 1184;
 const MLKEM768_CT_LEN: usize = 1088;
 
@@ -32,20 +31,7 @@ const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fingerprint {
-    Chrome,
-    Firefox,
-}
-
-impl Fingerprint {
-    pub fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "firefox" => Self::Firefox,
-            _ => Self::Chrome,
-        }
-    }
-}
+pub use crate::utls::UtlsFingerprint as Fingerprint;
 
 #[derive(Debug, Clone)]
 pub struct RealityClientConfig {
@@ -227,6 +213,7 @@ fn derive_traffic_keys(
     Ok((cipher, iv))
 }
 
+#[cfg(test)]
 fn push_ext(buf: &mut Vec<u8>, ext_type: u16, body: &[u8]) -> Result<()> {
     let len = u16::try_from(body.len())
         .map_err(|_| anyhow::anyhow!("TLS extension {ext_type:#06x} exceeds u16 length"))?;
@@ -239,42 +226,58 @@ fn push_ext(buf: &mut Vec<u8>, ext_type: u16, body: &[u8]) -> Result<()> {
 struct ClientHelloOut {
     record: Vec<u8>,
     ephemeral_secret: StaticSecret,
-    pq_x25519_secret: StaticSecret,
+    pq_x25519_secret: Option<StaticSecret>,
     pq_mlkem_dk: Option<Box<DecapsulationKey<MlKem768Params>>>,
     authkey: [u8; 32],
-    offered_suites: &'static [u16],
+    offered_suites: Vec<u16>,
     session_id: [u8; 32],
 }
 
 fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOut> {
-    let mut priv_bytes = [0u8; 32];
-    random_bytes(&mut priv_bytes)?;
-    let ephemeral_secret = StaticSecret::from(priv_bytes);
-    let ephemeral_pub = PublicKey::from(&ephemeral_secret);
-
-    let mut pq_x_bytes = [0u8; 32];
-    random_bytes(&mut pq_x_bytes)?;
-    let pq_x25519_secret = StaticSecret::from(pq_x_bytes);
-    let pq_x25519_pub = PublicKey::from(&pq_x25519_secret);
-    let pq_mlkem = cfg
-        .support_x25519mlkem768
-        .then(|| MlKem768::generate(&mut OsRng));
+    if cfg.server_name.len() > 255 {
+        bail!(
+            "REALITY server_name exceeds 255 bytes ({})",
+            cfg.server_name.len()
+        );
+    }
+    let alpn = if cfg.alpn.is_empty() {
+        vec!["h2".to_string(), "http/1.1".to_string()]
+    } else {
+        cfg.alpn.clone()
+    };
+    let engine = crate::utls::UtlsTls13Engine::new(
+        crate::utls::UtlsClientConfig {
+            fingerprint: cfg.fingerprint,
+            server_name: cfg.server_name.clone(),
+            disable_sni: false,
+            alpn,
+            verifier: crate::tls::build_server_cert_verifier(true, &[], None)?,
+            client_cert: None,
+            ech_config_list: None,
+            pq_enabled: cfg.support_x25519mlkem768 && cfg.fingerprint == Fingerprint::Chrome,
+            record_fragment: false,
+            quic_parrot: false,
+        },
+        false,
+        None,
+    )?;
+    let hello = engine.into_reality_hello();
+    let mut hs = hello.handshake;
+    if hs.len() > MAX_TLS_PLAINTEXT {
+        bail!(
+            "REALITY ClientHello exceeds maximum TLS record size ({} > {MAX_TLS_PLAINTEXT})",
+            hs.len()
+        );
+    }
 
     let server_static_pub = PublicKey::from(cfg.public_key);
-    let static_shared = ephemeral_secret.diffie_hellman(&server_static_pub);
+    let static_shared = hello.x25519.diffie_hellman(&server_static_pub);
     if !static_shared.was_contributory() {
         bail!("non-contributory X25519 static public key in REALITY config");
     }
 
-    let mut client_random = [0u8; 32];
-    random_bytes(&mut client_random)?;
-
-    // Build 16-byte REALITY plaintext inside legacy_session_id[0..16]
     let mut session_id = [0u8; 32];
-    session_id[0] = 26;
-    session_id[1] = 9;
-    session_id[2] = 8;
-    session_id[3] = 0;
+    session_id[..3].copy_from_slice(&[26, 10, 31]);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as u32)
@@ -282,215 +285,36 @@ fn build_reality_client_hello(cfg: &RealityClientConfig) -> Result<ClientHelloOu
     session_id[4..8].copy_from_slice(&now.to_be_bytes());
     let sid_copy = cfg.short_id.len().min(8);
     session_id[8..8 + sid_copy].copy_from_slice(&cfg.short_id[..sid_copy]);
+    hs[39..71].fill(0);
 
-    let mut rec = Vec::with_capacity(1664);
-    // Record header (version 0x0301 for browser compatibility)
-    rec.push(0x16);
-    rec.extend_from_slice(&0x0301u16.to_be_bytes());
-    let rec_len_pos = rec.len();
-    rec.extend_from_slice(&[0, 0]);
-
-    // Handshake header
-    let hs_start = rec.len();
-    rec.push(0x01); // ClientHello
-    let hs_len_pos = rec.len();
-    rec.extend_from_slice(&[0, 0, 0]);
-
-    // legacy_version TLS 1.2 (0x0303)
-    rec.extend_from_slice(&0x0303u16.to_be_bytes());
-    rec.extend_from_slice(&client_random);
-    rec.push(32); // session_id len
-    let sid_pos = rec.len();
-    rec.extend_from_slice(&session_id);
-
-    let suites = reality_cipher_suites(crate::tls::prefer_chacha20_cipher());
-    rec.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
-    for &s in suites {
-        rec.extend_from_slice(&s.to_be_bytes());
-    }
-
-    // compression_methods: null
-    rec.extend_from_slice(&[0x01, 0x00]);
-
-    // Extensions
-    let exts_len_pos = rec.len();
-    rec.extend_from_slice(&[0, 0]);
-    let exts_start = rec.len();
-
-    // 1. SNI (0x0000)
-    if !cfg.server_name.is_empty() && !crate::utls::is_ip_literal(&cfg.server_name) {
-        let sni_bytes = cfg.server_name.as_bytes();
-        if sni_bytes.len() > 255 {
-            bail!(
-                "REALITY server_name exceeds 255 bytes ({})",
-                sni_bytes.len()
-            );
-        }
-        let mut sni = Vec::with_capacity(5 + sni_bytes.len());
-        sni.extend_from_slice(&((3 + sni_bytes.len()) as u16).to_be_bytes());
-        sni.push(0x00); // host_name
-        sni.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
-        sni.extend_from_slice(sni_bytes);
-        push_ext(&mut rec, 0x0000, &sni)?;
-    }
-
-    // 2. extended_master_secret (0x0017) & renegotiation_info (0xff01)
-    push_ext(&mut rec, 0x0017, &[])?;
-    push_ext(&mut rec, 0xff01, &[0x00])?;
-
-    // 3. supported_groups (0x000a): X25519MLKEM768 (PQ), x25519, secp256r1, secp384r1
-    let all_groups: &[u16] = match cfg.fingerprint {
-        Fingerprint::Firefox => &[GROUP_X25519_MLKEM768, GROUP_X25519, 0x0017, 0x0018, 0x0019],
-        Fingerprint::Chrome => &[GROUP_X25519_MLKEM768, GROUP_X25519, 0x0017, 0x0018],
-    };
-    let groups: Vec<u16> = all_groups
-        .iter()
-        .copied()
-        .filter(|&g| g != GROUP_X25519_MLKEM768 || pq_mlkem.is_some())
-        .collect();
-    let mut gbuf = Vec::with_capacity(2 + groups.len() * 2);
-    gbuf.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
-    for &g in &groups {
-        gbuf.extend_from_slice(&g.to_be_bytes());
-    }
-    push_ext(&mut rec, 0x000a, &gbuf)?;
-
-    // 4. ec_point_formats (0x000b) & session_ticket (0x0023)
-    push_ext(&mut rec, 0x000b, &[0x01, 0x00])?;
-    push_ext(&mut rec, 0x0023, &[])?;
-
-    // 5. ALPN (0x0010)
-    let default_alpn = ["h2".to_string(), "http/1.1".to_string()];
-    let alpn: &[String] = if cfg.alpn.is_empty() {
-        &default_alpn
-    } else {
-        &cfg.alpn
-    };
-    {
-        let mut list = Vec::new();
-        for p in alpn {
-            let pb = p.as_bytes();
-            if pb.is_empty() || pb.len() > 255 {
-                continue;
-            }
-            if list.len().saturating_add(1 + pb.len()) > (u16::MAX as usize) - 2 {
-                bail!("REALITY ALPN extension exceeds maximum length");
-            }
-            list.push(pb.len() as u8);
-            list.extend_from_slice(pb);
-        }
-        if !list.is_empty() {
-            let list_len = u16::try_from(list.len())
-                .map_err(|_| anyhow::anyhow!("REALITY ALPN list exceeds u16 length"))?;
-            let mut alpn = Vec::with_capacity(2 + list.len());
-            alpn.extend_from_slice(&list_len.to_be_bytes());
-            alpn.extend_from_slice(&list);
-            push_ext(&mut rec, 0x0010, &alpn)?;
-        }
-    }
-
-    // 6. status_request (0x0005)
-    push_ext(&mut rec, 0x0005, &[0x01, 0x00, 0x00, 0x00, 0x00])?;
-
-    // 7. signature_algorithms (0x000d) — MUST include 0x0807 (Ed25519) for REALITY!
-    let sig_algs: &[u16] = &[
-        0x0403, // ecdsa_secp256r1_sha256
-        0x0804, // rsa_pss_rsae_sha256
-        0x0401, // rsa_pkcs1_sha256
-        0x0503, // ecdsa_secp384r1_sha384
-        0x0805, // rsa_pss_rsae_sha384
-        0x0501, // rsa_pkcs1_sha384
-        0x0806, // rsa_pss_rsae_sha512
-        0x0601, // rsa_pkcs1_sha512
-        0x0807, // ed25519
-    ];
-    let mut sbuf = Vec::with_capacity(2 + sig_algs.len() * 2);
-    sbuf.extend_from_slice(&((sig_algs.len() * 2) as u16).to_be_bytes());
-    for &sa in sig_algs {
-        sbuf.extend_from_slice(&sa.to_be_bytes());
-    }
-    push_ext(&mut rec, 0x000d, &sbuf)?;
-
-    // 8. psk_key_exchange_modes (0x002d)
-    push_ext(&mut rec, 0x002d, &[0x01, 0x01])?;
-
-    // 9. supported_versions (0x002b): TLS 1.3 only (0x0304)
-    push_ext(&mut rec, 0x002b, &[0x02, 0x03, 0x04])?;
-
-    // 10. key_share (0x0033): X25519MLKEM768 (1184 ML-KEM-768 ek || 32 X25519 pk) + X25519 (32)
-    // REALITY derives its authkey from the 0x001d X25519 share, while TLS 1.3 key exchange
-    // can negotiate either post-quantum X25519MLKEM768 (modern servers) or classic X25519.
-    let pq_entry_len = MLKEM768_EK_LEN + 32;
-    let ks_list_len = if pq_mlkem.is_some() {
-        4 + pq_entry_len
-    } else {
-        0
-    } + (4 + 32);
-    let mut ks = Vec::with_capacity(2 + ks_list_len);
-    ks.extend_from_slice(&(ks_list_len as u16).to_be_bytes());
-    if let Some((_, ek)) = &pq_mlkem {
-        ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
-        ks.extend_from_slice(&(pq_entry_len as u16).to_be_bytes());
-        ks.extend_from_slice(ek.as_bytes().as_slice());
-        ks.extend_from_slice(pq_x25519_pub.as_bytes());
-    }
-    ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
-    ks.extend_from_slice(&32u16.to_be_bytes());
-    ks.extend_from_slice(ephemeral_pub.as_bytes());
-    push_ext(&mut rec, 0x0033, &ks)?;
-
-    // Back-fill lengths with explicit RFC 8446 §5.1 bounds checks
-    let exts_len = u16::try_from(rec.len() - exts_start)
-        .map_err(|_| anyhow::anyhow!("REALITY ClientHello extensions exceed u16 length"))?;
-    rec[exts_len_pos..exts_len_pos + 2].copy_from_slice(&exts_len.to_be_bytes());
-
-    let hs_len = rec.len() - hs_start - 4;
-    let rec_len = rec.len() - 5;
-    if rec_len > MAX_TLS_PLAINTEXT {
-        bail!(
-            "REALITY ClientHello exceeds maximum TLS record size ({rec_len} > {MAX_TLS_PLAINTEXT})"
-        );
-    }
-    rec[hs_len_pos] = ((hs_len >> 16) & 0xff) as u8;
-    rec[hs_len_pos + 1] = ((hs_len >> 8) & 0xff) as u8;
-    rec[hs_len_pos + 2] = (hs_len & 0xff) as u8;
-
-    rec[rec_len_pos..rec_len_pos + 2].copy_from_slice(&(rec_len as u16).to_be_bytes());
-
-    // Compute REALITY authkey & encrypt session_id[0..16] with AES-256-GCM unconditionally
-    // (Xray-core >= v25.5.16, sing-box >= 1.14, and ibbur-servers always open session_id with
-    // AES-256-GCM, and `reality_cipher_suites` keeps 0x1301 first so legacy `aesgcmPreferred`
-    // servers also select AES-256-GCM).
+    let mut client_random = [0u8; 32];
+    client_random.copy_from_slice(&hs[6..38]);
     let hk = Hkdf::<Sha256>::new(Some(&client_random[0..20]), static_shared.as_bytes());
     let mut authkey = [0u8; 32];
     hk.expand(b"REALITY", &mut authkey)
         .map_err(|_| anyhow::anyhow!("REALITY HKDF expand failed"))?;
-
-    let mut aad = rec[5..].to_vec();
-    let sid_offset_in_hs = sid_pos - 5;
-    aad[sid_offset_in_hs..sid_offset_in_hs + 32].fill(0);
-
     let mut nonce = [0u8; 12];
     nonce.copy_from_slice(&client_random[20..32]);
-
     let mut plain = [0u8; 16];
-    plain.copy_from_slice(&rec[sid_pos..sid_pos + 16]);
+    plain.copy_from_slice(&session_id[..16]);
+    let tag =
+        AeadCipher::new_aes256_gcm(&authkey).seal_in_place_detached(&nonce, &hs, &mut plain)?;
+    session_id[..16].copy_from_slice(&plain);
+    session_id[16..].copy_from_slice(&tag);
+    hs[39..71].copy_from_slice(&session_id);
 
-    let aead = AeadCipher::new_aes256_gcm(&authkey);
-    let tag = aead.seal_in_place_detached(&nonce, &aad, &mut plain)?;
-
-    rec[sid_pos..sid_pos + 16].copy_from_slice(&plain);
-    rec[sid_pos + 16..sid_pos + 32].copy_from_slice(&tag);
-    let mut session_id = [0u8; 32];
-    session_id.copy_from_slice(&rec[sid_pos..sid_pos + 32]);
+    let mut record = Vec::with_capacity(5 + hs.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]);
+    record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hs);
 
     Ok(ClientHelloOut {
-        record: rec,
-        ephemeral_secret,
-        pq_x25519_secret,
-        pq_mlkem_dk: pq_mlkem.map(|(dk, _)| Box::new(dk)),
+        record,
+        ephemeral_secret: hello.x25519,
+        pq_x25519_secret: hello.pq_x25519,
+        pq_mlkem_dk: hello.pq_mlkem_dk,
         authkey,
-        offered_suites: suites,
+        offered_suites: hello.suites,
         session_id,
     })
 }
@@ -644,7 +468,13 @@ fn compute_reality_shared_secret(
                 .map_err(|_| anyhow::anyhow!("ML-KEM-768 decapsulation failed"))?;
             let mut srv_x = [0u8; 32];
             srv_x.copy_from_slice(&server_share[MLKEM768_CT_LEN..MLKEM768_CT_LEN + 32]);
-            let x_ss = ch.pq_x25519_secret.diffie_hellman(&PublicKey::from(srv_x));
+            let x_ss = ch
+                .pq_x25519_secret
+                .as_ref()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("server selected X25519MLKEM768, which was not offered")
+                })?
+                .diffie_hellman(&PublicKey::from(srv_x));
             if !x_ss.was_contributory() {
                 bail!("non-contributory X25519 component in X25519MLKEM768");
             }
@@ -968,7 +798,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Tls13Stream<S> {
                             transcript.update(&msg);
                             break parse_server_hello(
                                 &msg[4..],
-                                ch.offered_suites,
+                                &ch.offered_suites,
                                 &ch.session_id,
                             )?;
                         }
@@ -1642,32 +1472,163 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tls13Stream<S> {
     }
 }
 
-/// Selects the REALITY ClientHello cipher suite list.
-///
-/// Always keeps `TLS_AES_128_GCM_SHA256` (`0x1301`) first so `aesgcmPreferred(cipherSuites)`
-/// remains `true` for 100% backward compatibility with pre-`25.5.16` Xray-core and older
-/// `sagernet/reality` servers, while matching modern AES-256-GCM-only servers (`Xray >= 25.5.16`,
-/// `sing-box 1.14+`, `ibbur-servers`).
-///
-/// On pure-Rust targets without hardware AES acceleration (MIPSEL/MIPS/ARM32/RISC-V), omits
-/// 14-round `TLS_AES_256_GCM_SHA384` (`0x1302`): 256-bit-preferring cover servers select
-/// `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`), while client-order servers select 10-round
-/// `TLS_AES_128_GCM_SHA256` (`0x1301`, mandatory per RFC 8446 §9.1).
-const fn reality_cipher_suites(prefer_chacha20: bool) -> &'static [u16] {
-    if prefer_chacha20 {
-        &[
-            0x1301, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
-        ]
-    } else {
-        &[
-            0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8,
-        ]
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ml_kem::EncodedSizeUser;
+    use rand_core::OsRng;
+
+    fn hello_exts(record: &[u8]) -> Vec<(u16, Vec<u8>)> {
+        let hs = &record[5..];
+        let mut p = 39 + hs[38] as usize;
+        p += 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 1 + hs[p] as usize;
+        let end = p + 2 + u16::from_be_bytes([hs[p], hs[p + 1]]) as usize;
+        p += 2;
+        let mut out = Vec::new();
+        while p + 4 <= end {
+            let et = u16::from_be_bytes([hs[p], hs[p + 1]]);
+            let el = u16::from_be_bytes([hs[p + 2], hs[p + 3]]) as usize;
+            out.push((et, hs[p + 4..p + 4 + el].to_vec()));
+            p += 4 + el;
+        }
+        out
+    }
+
+    fn share_groups(record: &[u8]) -> Vec<u16> {
+        let ks = hello_ext(record, 0x0033).unwrap();
+        let mut kp = 2;
+        let mut out = Vec::new();
+        while kp + 4 <= ks.len() {
+            out.push(u16::from_be_bytes([ks[kp], ks[kp + 1]]));
+            kp += 4 + u16::from_be_bytes([ks[kp + 2], ks[kp + 3]]) as usize;
+        }
+        out
+    }
+
+    fn is_grease(v: u16) -> bool {
+        v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff
+    }
+
+    fn open_session_id(out: &ClientHelloOut, server_priv: &StaticSecret) -> Vec<u8> {
+        let hs = &out.record[5..];
+        let client_random = &hs[6..38];
+        let mut aad = hs.to_vec();
+        aad[39..71].fill(0);
+        let ks = hello_ext(&out.record, 0x0033).unwrap();
+        let mut kp = 2;
+        let mut x = None;
+        while kp + 4 <= ks.len() {
+            let grp = u16::from_be_bytes([ks[kp], ks[kp + 1]]);
+            let kl = u16::from_be_bytes([ks[kp + 2], ks[kp + 3]]) as usize;
+            if grp == GROUP_X25519 {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&ks[kp + 4..kp + 4 + kl]);
+                x = Some(k);
+                break;
+            }
+            kp += 4 + kl;
+        }
+        let shared = server_priv.diffie_hellman(&PublicKey::from(x.unwrap()));
+        let hk = Hkdf::<Sha256>::new(Some(&client_random[0..20]), shared.as_bytes());
+        let mut authkey = [0u8; 32];
+        hk.expand(b"REALITY", &mut authkey).unwrap();
+        assert_eq!(authkey, out.authkey);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&client_random[20..32]);
+        let mut plain = hs[39..55].to_vec();
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&hs[55..71]);
+        AeadCipher::new_aes256_gcm(&authkey)
+            .open_in_place_detached(&nonce, &aad, &mut plain, &tag)
+            .unwrap();
+        plain
+    }
+
+    #[test]
+    fn every_fingerprint_shapes_the_reality_hello_like_its_utls_hello() {
+        use crate::utls::UtlsFingerprint as F;
+        let server_priv = StaticSecret::from([0x11u8; 32]);
+        let base = RealityClientConfig {
+            server_name: "www.microsoft.com".to_string(),
+            public_key: PublicKey::from(&server_priv).to_bytes(),
+            short_id: vec![0xab, 0xcd, 0xef, 0x01],
+            fingerprint: F::Chrome,
+            alpn: vec![],
+            support_x25519mlkem768: true,
+        };
+        for fp in [
+            F::Chrome,
+            F::Firefox,
+            F::Safari,
+            F::Ios,
+            F::Edge,
+            F::Qq,
+            F::ThreeSixty,
+            F::Randomized,
+        ] {
+            let cfg = RealityClientConfig {
+                fingerprint: fp,
+                ..base.clone()
+            };
+            let out = build_reality_client_hello(&cfg).unwrap();
+            assert_eq!(&out.record[..3], &[0x16, 0x03, 0x01]);
+            let plain = open_session_id(&out, &server_priv);
+            assert_eq!(&plain[0..4], &[26, 10, 31, 0], "{fp:?}");
+            assert_eq!(&plain[8..16], &[0xab, 0xcd, 0xef, 0x01, 0, 0, 0, 0]);
+            let types: Vec<u16> = hello_exts(&out.record).iter().map(|e| e.0).collect();
+            let grease = types.iter().any(|t| is_grease(*t));
+            let suites: Vec<u16> = {
+                let hs = &out.record[5..];
+                let n = u16::from_be_bytes([hs[71], hs[72]]) as usize;
+                hs[73..73 + n]
+                    .chunks(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect()
+            };
+            assert_eq!(
+                out.offered_suites,
+                suites
+                    .iter()
+                    .copied()
+                    .filter(|s| matches!(s, 0x1301..=0x1303))
+                    .collect::<Vec<_>>()
+            );
+            match fp {
+                F::Firefox => {
+                    assert!(!grease, "{types:x?}");
+                    assert!(types.contains(&0x001c), "{types:x?}");
+                    assert_eq!(
+                        hello_ext(&out.record, 0x001b).unwrap(),
+                        [0x04, 0x00, 0x01, 0x00, 0x02]
+                    );
+                    assert_eq!(share_groups(&out.record), [0x001d, 0x0017]);
+                }
+                F::Safari | F::Ios => {
+                    assert!(grease, "{types:x?}");
+                    assert_eq!(hello_ext(&out.record, 0x001b).unwrap(), [0x02, 0x00, 0x01]);
+                    assert!(!share_groups(&out.record).contains(&GROUP_X25519_MLKEM768));
+                }
+                F::Chrome => {
+                    assert!(
+                        grease && types.contains(&0x44cd) && types.contains(&0xfe0d),
+                        "{types:x?}"
+                    );
+                    assert_eq!(hello_ext(&out.record, 0x001b).unwrap(), [0x02, 0x00, 0x02]);
+                    let groups = share_groups(&out.record);
+                    assert!(is_grease(groups[0]));
+                    assert_eq!(&groups[1..], [GROUP_X25519_MLKEM768, GROUP_X25519]);
+                    assert!(out.pq_mlkem_dk.is_some());
+                }
+                F::Edge | F::Qq | F::ThreeSixty => {
+                    assert!(grease, "{types:x?}");
+                    assert!(!share_groups(&out.record).contains(&GROUP_X25519_MLKEM768));
+                    assert!(out.pq_mlkem_dk.is_none());
+                }
+                F::Randomized => {}
+            }
+        }
+    }
 
     #[test]
     fn reality_client_hello_seals_and_verifies_authenticator() {
@@ -1678,7 +1639,7 @@ mod tests {
             server_name: "www.microsoft.com".to_string(),
             public_key: server_pub.to_bytes(),
             short_id: vec![0xab, 0xcd, 0xef, 0x01],
-            fingerprint: Fingerprint::Chrome,
+            fingerprint: crate::utls::UtlsFingerprint::Chrome,
             alpn: vec![],
             support_x25519mlkem768: true,
         };
@@ -1711,7 +1672,7 @@ mod tests {
         let aead = AeadCipher::new_aes256_gcm(&authkey);
         aead.open_in_place_detached(&nonce, &aad, &mut plain, &tag)
             .unwrap();
-        assert_eq!(&plain[0..4], &[26, 9, 8, 0]);
+        assert_eq!(&plain[0..4], &[26, 10, 31, 0]);
         assert_eq!(&plain[8..12], &[0xab, 0xcd, 0xef, 0x01]);
     }
 
@@ -1735,7 +1696,10 @@ mod tests {
 
     #[test]
     fn reality_client_hello_without_configured_alpn_offers_h2_and_http11() {
-        for fingerprint in [Fingerprint::Chrome, Fingerprint::Firefox] {
+        for fingerprint in [
+            crate::utls::UtlsFingerprint::Chrome,
+            crate::utls::UtlsFingerprint::Firefox,
+        ] {
             let cfg = RealityClientConfig {
                 server_name: "example.com".to_string(),
                 public_key: PublicKey::from(&StaticSecret::from([0x22u8; 32])).to_bytes(),
@@ -1763,7 +1727,10 @@ mod tests {
 
     #[test]
     fn reality_client_hello_without_mlkem_offers_only_x25519() {
-        for fingerprint in [Fingerprint::Chrome, Fingerprint::Firefox] {
+        for fingerprint in [
+            crate::utls::UtlsFingerprint::Chrome,
+            crate::utls::UtlsFingerprint::Firefox,
+        ] {
             let server_pub = PublicKey::from(&StaticSecret::from([0x22u8; 32]));
             let cfg = RealityClientConfig {
                 server_name: "example.com".to_string(),
@@ -1812,11 +1779,10 @@ mod tests {
             }
             assert!(!groups.is_empty());
             assert!(!groups.contains(&0x11ec), "{groups:x?}");
-            assert_eq!(groups[0], 0x001d);
-            assert_eq!(shares.len(), 1);
-            assert_eq!(shares[0].0, 0x001d);
+            assert!(!shares.iter().any(|s| s.0 == 0x11ec));
+            let x = shares.iter().find(|s| s.0 == 0x001d).unwrap();
             assert_eq!(
-                shares[0].1.as_slice(),
+                x.1.as_slice(),
                 PublicKey::from(&out.ephemeral_secret).as_bytes()
             );
         }
@@ -1829,7 +1795,7 @@ mod tests {
             server_name: "example.com".to_string(),
             public_key: server_pub.to_bytes(),
             short_id: vec![1, 2, 3, 4],
-            fingerprint: Fingerprint::Chrome,
+            fingerprint: crate::utls::UtlsFingerprint::Chrome,
             alpn: vec![],
             support_x25519mlkem768: false,
         };
@@ -1848,7 +1814,7 @@ mod tests {
             server_name: "example.com".to_string(),
             public_key: server_pub.to_bytes(),
             short_id: vec![0x01, 0x02, 0x03, 0x04],
-            fingerprint: Fingerprint::Firefox,
+            fingerprint: crate::utls::UtlsFingerprint::Chrome,
             alpn: vec!["h2".to_string()],
             support_x25519mlkem768: true,
         };
@@ -1933,7 +1899,7 @@ mod tests {
         sh.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         sh.extend_from_slice(&exts);
 
-        let parsed = parse_server_hello(&sh, out.offered_suites, &[]).unwrap();
+        let parsed = parse_server_hello(&sh, &out.offered_suites, &[]).unwrap();
         assert_eq!(parsed.suite, Tls13Suite::Aes128GcmSha256);
         let client_ss = compute_reality_shared_secret(&out, &parsed.key_share).unwrap();
         assert_eq!(client_ss, expected_ss);
@@ -1948,7 +1914,7 @@ mod tests {
             server_name: "a".repeat(256),
             public_key: server_pub.to_bytes(),
             short_id: vec![],
-            fingerprint: Fingerprint::Chrome,
+            fingerprint: crate::utls::UtlsFingerprint::Chrome,
             alpn: vec![],
             support_x25519mlkem768: true,
         };
@@ -1973,7 +1939,7 @@ mod tests {
             server_name: "example.com".to_string(),
             public_key: server_pub.to_bytes(),
             short_id: vec![],
-            fingerprint: Fingerprint::Chrome,
+            fingerprint: crate::utls::UtlsFingerprint::Chrome,
             alpn: vec!["x".repeat(200); 80],
             support_x25519mlkem768: true,
         };
@@ -2002,7 +1968,7 @@ mod tests {
         push_ext(&mut dup_ks, 0x002b, &[0x03, 0x04]).unwrap();
         push_ext(&mut dup_ks, 0x0033, &x25519_ks).unwrap();
         push_ext(&mut dup_ks, 0x0033, &x25519_ks).unwrap();
-        let all_suites = reality_cipher_suites(false);
+        let all_suites: &[u16] = &[0x1301, 0x1302, 0x1303];
         assert!(parse_server_hello(&make_sh(&dup_ks, &[]), all_suites, &[]).is_err());
 
         // Duplicate 0x002b supported_versions must be rejected
@@ -2418,18 +2384,9 @@ mod tests {
     }
 
     #[test]
-    fn reality_cipher_suites_keeps_aesgcm_preferred_and_omits_aes256_without_hw_aes() {
-        let no_hw_aes = reality_cipher_suites(true);
-        assert_eq!(no_hw_aes[0], 0x1301);
-        assert!(no_hw_aes.contains(&0x1303));
-        assert!(!no_hw_aes.contains(&0x1302));
-
-        let hw_aes = reality_cipher_suites(false);
-        assert_eq!(hw_aes[0], 0x1301);
-        assert!(hw_aes.contains(&0x1302));
-        assert!(hw_aes.contains(&0x1303));
-
-        // RFC 8446 §4.1.3: ServerHello selecting unoffered 0x1302 must be rejected when omitted.
+    fn server_hello_with_an_unoffered_suite_is_rejected() {
+        let no_hw_aes: &[u16] = &[0x1301, 0x1303];
+        let hw_aes: &[u16] = &[0x1301, 0x1302, 0x1303];
         let mut exts = Vec::new();
         push_ext(&mut exts, 0x002b, &[0x03, 0x04]).unwrap();
         let mut ks = Vec::new();
