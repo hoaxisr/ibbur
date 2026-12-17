@@ -1,0 +1,52 @@
+[package]
+name = "ibbur-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ibbur-inbound = { path = "../crates/ibbur-inbound" }
+ibbur-proto = { path = "../crates/ibbur-proto" }
+ibbur-router = { path = "../crates/ibbur-router" }
+
+[patch.crates-io]
+quinn-proto = { path = "../vendor/quinn-proto" }
+
+[[bin]]
+name = "l3_nat"
+path = "fuzz_targets/l3_nat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ruleset"
+path = "fuzz_targets/ruleset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false

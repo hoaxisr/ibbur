@@ -19,3 +19,21 @@ pub use router::{
     Sniffer,
 };
 pub use ruleset::RuleSetData;
+
+#[cfg(fuzzing)]
+pub mod fuzz_api {
+    pub fn dns_packet(pkt: &[u8]) {
+        for qtype in [1, 28, 65] {
+            drop(crate::dns::extract_dns_answer_ips(pkt, qtype));
+        }
+        drop(crate::dns::parse_dns_question(pkt));
+        drop(crate::dns::extract_https_rr_ech_configs(pkt));
+        drop(crate::dns::truncate_for_udp(pkt, pkt.to_vec()));
+        drop(crate::dns::parse_doh3_response(pkt));
+        for subnet in ["1.2.3.0/24", "2001:db8::/56"] {
+            if let Ok(ecs) = crate::dns::parse_edns_client_subnet(subnet) {
+                drop(crate::dns::try_inject_edns0_client_subnet(pkt, &ecs));
+            }
+        }
+    }
+}

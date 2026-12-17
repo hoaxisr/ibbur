@@ -202,7 +202,10 @@ fn extract_query_edns0_client_subnet(query: &[u8]) -> ClientQueryEcs {
 /// Attempts to inject RFC 7871 EDNS0 Client Subnet (Option Code 8) into a DNS query wire packet.
 /// Returns `Some(pkt)` when ECS is present (either already supplied or injected), or `None` when
 /// the packet is malformed or the OPT record would overflow `u16::MAX` (callers must bypass ECS cache).
-fn try_inject_edns0_client_subnet(query: &[u8], ecs: &EdnsClientSubnet) -> Option<Vec<u8>> {
+pub(crate) fn try_inject_edns0_client_subnet(
+    query: &[u8],
+    ecs: &EdnsClientSubnet,
+) -> Option<Vec<u8>> {
     if query.len() < 12 || (query[2] & 0x80) != 0 {
         return None;
     }

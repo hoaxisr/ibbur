@@ -15,3 +15,6 @@ portable-atomic.workspace = true
 uuid.workspace = true
 base64.workspace = true
 zeroize.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }

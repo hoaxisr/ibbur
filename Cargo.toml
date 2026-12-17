@@ -12,7 +12,7 @@ members = [
     "crates/ibbur-desync",
     "crates/ibbur-core",
 ]
-exclude = ["vendor"]
+exclude = ["vendor", "fuzz"]
 
 [workspace.package]
 version = "0.1.0"
