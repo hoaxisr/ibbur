@@ -439,7 +439,7 @@ struct EphemeralKeyShares {
 }
 
 impl EphemeralKeyShares {
-    fn generate(enable_pq: bool) -> Result<Self> {
+    fn generate(enable_pq: bool, reuse_x25519: bool) -> Result<Self> {
         let mut x_priv = [0u8; 32];
         random_bytes(&mut x_priv)?;
         let x25519_priv = X25519StaticSecret::from(x_priv);
@@ -451,9 +451,13 @@ impl EphemeralKeyShares {
         p256_pub.copy_from_slice(p256_ep.as_bytes());
 
         let (pq_x25519_priv, pq_x25519_pub, pq_mlkem_dk, pq_mlkem_ek) = if enable_pq {
-            let mut pq_x = [0u8; 32];
-            random_bytes(&mut pq_x)?;
-            let sk = X25519StaticSecret::from(pq_x);
+            let sk = if reuse_x25519 {
+                x25519_priv.clone()
+            } else {
+                let mut pq_x = [0u8; 32];
+                random_bytes(&mut pq_x)?;
+                X25519StaticSecret::from(pq_x)
+            };
             let pk = X25519PublicKey::from(&sk).to_bytes();
             let (dk, ek) = MlKem768::generate(&mut OsRng);
             let ek_bytes = ek.as_bytes().as_slice().to_vec();
@@ -943,7 +947,10 @@ impl UtlsTls13Engine {
             sid
         };
 
-        let key_shares = EphemeralKeyShares::generate(cfg.pq_enabled)?;
+        let key_shares = EphemeralKeyShares::generate(
+            cfg.pq_enabled,
+            cfg.fingerprint == UtlsFingerprint::Firefox,
+        )?;
 
         let mut ech_state = None;
         if let Some(ech_wire) = &cfg.ech_config_list {
@@ -3468,6 +3475,55 @@ mod tests {
         };
         let first = order();
         assert!((0..10).any(|_| order() != first));
+    }
+
+    #[test]
+    fn only_firefox_reuses_the_x25519_key_inside_the_hybrid_share() {
+        let verifier = build_server_cert_verifier(true, &[], None).unwrap();
+        for fp in [
+            UtlsFingerprint::Firefox,
+            UtlsFingerprint::Chrome,
+            UtlsFingerprint::Safari,
+        ] {
+            let cfg = UtlsClientConfig {
+                fingerprint: fp,
+                server_name: "example.com".to_string(),
+                disable_sni: false,
+                alpn: vec!["h2".to_string()],
+                verifier: Arc::clone(&verifier),
+                client_cert: None,
+                ech_config_list: None,
+                pq_enabled: true,
+                record_fragment: false,
+                quic_parrot: false,
+            };
+            let mut eng = UtlsTls13Engine::new(cfg, false, None).unwrap();
+            let ch = eng.take_handshake_out();
+            let exts = extract_ch_extensions(&ch);
+            let ks = &exts.iter().find(|(t, _)| *t == EXT_KEY_SHARE).unwrap().1;
+            let mut p = 2;
+            let (mut hybrid_half, mut x25519) = (None, None);
+            while p + 4 <= ks.len() {
+                let g = u16::from_be_bytes([ks[p], ks[p + 1]]);
+                let l = u16::from_be_bytes([ks[p + 2], ks[p + 3]]) as usize;
+                let d = ks[p + 4..p + 4 + l].to_vec();
+                if g == GROUP_X25519_MLKEM768 {
+                    hybrid_half = Some(d[l - 32..].to_vec());
+                } else if g == GROUP_X25519 {
+                    x25519 = Some(d);
+                }
+                p += 4 + l;
+            }
+            assert_eq!(
+                hybrid_half.unwrap() == x25519.unwrap(),
+                fp == UtlsFingerprint::Firefox,
+                "{fp:?}"
+            );
+            assert_eq!(
+                eng.key_shares.pq_x25519_pub.unwrap(),
+                X25519PublicKey::from(eng.key_shares.pq_x25519_priv.as_ref().unwrap()).to_bytes()
+            );
+        }
     }
 
     #[test]
