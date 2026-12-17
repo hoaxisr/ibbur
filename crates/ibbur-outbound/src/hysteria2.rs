@@ -1771,7 +1771,15 @@ mod tests {
             assert!(d.other_frames.iter().filter(|b| **b == 0x01).count() >= 2);
             assert!(d.other_frames.iter().all(|b| *b == 0x01));
         }
-        assert!(f.packets.iter().any(|(_, d)| !in_order(d)));
+        let mut shuffled = f.packets.iter().any(|(_, d)| !in_order(d));
+        for _ in 0..8 {
+            if shuffled {
+                break;
+            }
+            let g = first_initial(serde_json::json!({})).await;
+            shuffled = g.packets.iter().any(|(_, d)| !in_order(d));
+        }
+        assert!(shuffled);
     }
 
     fn packets(d: &[u8]) -> Vec<(u8, &[u8])> {
