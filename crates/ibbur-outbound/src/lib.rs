@@ -64,6 +64,9 @@ pub mod fuzz_api {
             .is_ok()
         {}
         std::hint::black_box(ibbur_proto::TargetAddr::decode_socks5_slice(d).is_ok());
+        if sel & 0xc0 == 0x40 {
+            return crate::mieru::fuzz_tcp_reader(d).await;
+        }
         if sel & 0xc0 == 0xc0 {
             return crate::vmess::fuzz_stream(sel, d).await;
         }

@@ -3275,7 +3275,60 @@ fn test_shape(username: &str) -> crate::mieru_tp::Shape {
 
 #[cfg(fuzzing)]
 pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
-    vec![decode_metadata(d).is_ok()]
+    let mut fresh = d.to_vec();
+    if let Some(ts) = fresh.get_mut(2..6) {
+        ts.copy_from_slice(&current_timestamp_min().to_be_bytes());
+    }
+    let le =
+        fresh
+            .get(METADATA_LEN..)
+            .and_then(|rest| match decode_metadata(&fresh[..METADATA_LEN]) {
+                Ok(SegmentMeta::DataAck(das)) => {
+                    Some(decode_low_entropy_encrypted_payload(rest, &das).is_ok())
+                }
+                _ => None,
+            });
+    vec![decode_metadata(d).is_ok(), le.unwrap_or(false)]
+}
+
+#[cfg(fuzzing)]
+pub(crate) async fn fuzz_tcp_reader(data: &[u8]) {
+    let hpw = hash_password(b"p", b"u");
+    let keys = derive_time_keys(&hpw, unix_now_secs());
+    let mut cipher = MieruCipher::new(keys[1], "u".to_string(), true);
+    let mut wire = Vec::new();
+    let mut rest = data;
+    while let [hi, lo, tail @ ..] = rest {
+        let tag = u16::from_be_bytes([*hi, *lo]);
+        let len = usize::from(tag & 0x0fff).min(tail.len());
+        let mut unit = tail[..len].to_vec();
+        rest = &tail[len..];
+        if tag & 0x4000 != 0
+            && let Some(ts) = unit.get_mut(2..6)
+        {
+            ts.copy_from_slice(&current_timestamp_min().to_be_bytes());
+        }
+        if tag & 0x8000 != 0 {
+            wire.extend_from_slice(&unit);
+        } else if cipher.encrypt(&unit, &mut wire).is_err() {
+            return;
+        }
+    }
+    let (writer_tx, _writer_rx) = mpsc::channel(512);
+    let (seg_tx, _seg_rx) = mpsc::channel(1024);
+    let sessions = Arc::new(RwLock::new((0..4).map(|i| (i, seg_tx.clone())).collect()));
+    drop(
+        run_tcp_reader(
+            crate::fuzz_api::feed(&wire),
+            writer_tx,
+            sessions,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicU64::new(0)),
+            "u".to_string(),
+            hpw,
+        )
+        .await,
+    );
 }
 
 #[cfg(fuzzing)]

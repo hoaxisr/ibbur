@@ -1844,8 +1844,51 @@ pub(crate) async fn fuzz_stream(sel: u8, data: &[u8]) {
         &secrets.resp_key,
         &secrets.resp_iv,
     );
+    if sel & 0x20 != 0 {
+        let xudp = VmessXudpStream::from_stream(crate::fuzz_api::feed(data), target);
+        let mut buf = [0u8; 2048];
+        while xudp.recv_from(&mut buf).await.is_ok() {}
+        return;
+    }
     let (cli, mut srv) = tokio::io::duplex(4096);
-    let mut st = VmessTcpStream::new(Box::new(cli), sec, Vec::new(), secrets);
+    let udp = (sel & 0x10 != 0).then(|| {
+        ChunkDecoder::new(
+            sec,
+            secrets.opt,
+            &secrets.body_key,
+            &secrets.body_iv,
+            &secrets.resp_key,
+            &secrets.resp_iv,
+        )
+    });
+    let opt = secrets.opt;
+    let (body_key, body_iv) = (secrets.body_key, secrets.body_iv);
+    let mut st = match udp {
+        Some(decoder) => {
+            let (rd, wr) = tokio::io::split(Box::new(cli) as ProxyStream);
+            Err(VmessPacketAddrStream {
+                inner: VmessUdpStream {
+                    target: target.clone(),
+                    rd: Mutex::new(VmessUdpReadState {
+                        rd,
+                        resp_verified: false,
+                        resp_key,
+                        resp_iv,
+                        response_v: resp_v,
+                        decoder,
+                    }),
+                    wr: Mutex::new(VmessUdpWriteState {
+                        wr,
+                        pending_header: None,
+                        encoder: ChunkEncoder::new(
+                            sec, opt, &body_key, &body_iv, &body_key, &body_iv,
+                        ),
+                    }),
+                },
+            })
+        }
+        None => Ok(VmessTcpStream::new(Box::new(cli), sec, Vec::new(), secrets)),
+    };
     let mut wire = Vec::new();
     let mut rest = data;
     while let [hi, lo, tail @ ..] = rest {
@@ -1893,7 +1936,10 @@ pub(crate) async fn fuzz_stream(sel: u8, data: &[u8]) {
     };
     let read = async move {
         let mut buf = [0u8; 4096];
-        while st.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+        match &mut st {
+            Ok(tcp) => while tcp.read(&mut buf).await.is_ok_and(|n| n > 0) {},
+            Err(udp) => while udp.recv_from(&mut buf).await.is_ok() {},
+        }
         drop(st);
     };
     tokio::join!(write, read);
