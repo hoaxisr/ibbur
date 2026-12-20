@@ -1,9 +1,8 @@
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use http::Uri;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
@@ -12,9 +11,7 @@ use ibbur_proto::config::OutboundConfig;
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, connect_udp_with_fallback, dial_tcp_stream, dial_udp_via_detour};
-use crate::transport::{
-    PrefixedStream, StreamSecurity, StreamTransport, validate_header_name, validate_header_val,
-};
+use crate::transport::{PrefixedStream, StreamSecurity, StreamTransport};
 
 const MAX_HTTP_CONNECT_HDR: usize = 16_384;
 
@@ -40,11 +37,8 @@ impl SocksOutbound {
             .server_port
             .filter(|&p| p != 0)
             .ok_or_else(|| anyhow::anyhow!("socks '{}' missing server_port", cfg.tag))?;
-        if let Some(ver) = cfg
-            .version
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let ver = cfg.version_text();
+        if let Some(ver) = ver.as_deref().filter(|s| !s.is_empty())
             && ver != "5"
         {
             bail!(
@@ -403,11 +397,62 @@ pub struct HttpOutbound {
     server: TargetAddr,
     auth_header: Option<String>,
     extra_headers: Vec<(String, String)>,
+    host: Option<String>,
+    path: Option<String>,
     security: StreamSecurity,
     dial_opts: DialOptions,
 }
 
 impl HttpOutbound {
+    fn connect_request(&self, target: &TargetAddr) -> Result<String> {
+        let dest = go_socksaddr(target);
+        let mut headers: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+        for (k, v) in &self.extra_headers {
+            headers.entry(k).or_default().push(v);
+        }
+        headers
+            .entry("Proxy-Connection")
+            .or_insert_with(|| vec!["Keep-Alive"]);
+        if let Some(a) = &self.auth_header {
+            headers.insert("Proxy-Authorization", vec![a]);
+        }
+        let ua = headers
+            .remove("User-Agent")
+            .and_then(|v| v.first().copied());
+        for k in ["Content-Length", "Transfer-Encoding", "Trailer"] {
+            headers.remove(k);
+        }
+        let fqdn = match target {
+            TargetAddr::Domain(h, _) if go_domain_ip(h).is_none() => h.as_str(),
+            _ => "",
+        };
+        let (uri, host) = match (&self.path, &self.host) {
+            (Some(p), _) => (go_request_path(p)?, go_host_header(&dest)),
+            (None, Some(h)) if h != fqdn => (dest.clone(), go_host_header(h)),
+            _ => {
+                let h = go_host_header(&dest);
+                (h.clone(), h)
+            }
+        };
+        if uri.bytes().any(|b| b < b' ' || b == 0x7f) {
+            bail!("net/http: can't write control character in Request.URL");
+        }
+        let mut req = format!("CONNECT {uri} HTTP/1.1\r\nHost: {host}\r\n");
+        if let Some(ua) = ua.filter(|u| !u.is_empty()).map(go_header_value) {
+            req.push_str(&format!("User-Agent: {ua}\r\n"));
+        }
+        for (k, vs) in headers {
+            if !go_valid_field_name(k) {
+                continue;
+            }
+            for v in vs {
+                req.push_str(&format!("{k}: {}\r\n", go_header_value(v)));
+            }
+        }
+        req.push_str("\r\n");
+        Ok(req)
+    }
+
     pub fn from_config(cfg: &OutboundConfig, dial_opts: DialOptions) -> Result<Self> {
         let host = cfg
             .server
@@ -421,7 +466,7 @@ impl HttpOutbound {
 
         let user = cfg.username.as_deref().unwrap_or("");
         let pass = cfg.password.as_deref().unwrap_or("");
-        let auth_header = if !user.is_empty() || !pass.is_empty() {
+        let auth_header = if !user.is_empty() {
             let encoded =
                 base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
             Some(format!("Basic {encoded}"))
@@ -430,18 +475,38 @@ impl HttpOutbound {
         };
 
         let mut extra_headers = Vec::new();
+        let mut host_header = None;
         for (k, vals) in &cfg.headers {
-            // RFC 7230 OWS trimming (SP/HTAB only so leading/trailing CR/LF are rejected)
-            let key = k.trim_matches(|c| c == ' ' || c == '\t');
-            validate_header_name(key)?;
-            if key.eq_ignore_ascii_case("host") || key.eq_ignore_ascii_case("proxy-authorization") {
-                continue;
+            let key = go_canonical_header(k);
+            for v in &vals.0 {
+                if key == "Host" {
+                    host_header.get_or_insert_with(|| v.clone());
+                } else {
+                    extra_headers.push((key.clone(), v.clone()));
+                }
             }
-            for raw_v in &vals.0 {
-                let val = raw_v.trim_matches(|c| c == ' ' || c == '\t');
-                validate_header_val(key, val)?;
-                extra_headers.push((key.to_string(), val.to_string()));
-            }
+        }
+        let host_header = host_header.filter(|h| !h.is_empty());
+        let path = cfg.path.clone().filter(|p| !p.is_empty());
+        let tls = cfg.tls.as_ref().is_some_and(|t| t.enabled);
+        let version = cfg.http_version().unwrap_or(0);
+        if version == 3 && !tls {
+            bail!("TLS required");
+        }
+        if host_header.is_some() && path.is_some() {
+            bail!("Host header and path are not allowed at the same time");
+        }
+        let http1_only = host_header.is_some() || path.is_some();
+        let version = match version {
+            0 if http1_only => 1,
+            0 => 2,
+            v => v,
+        };
+        if version >= 2 && http1_only {
+            bail!("path and Host header are only supported by HTTP/1");
+        }
+        if version == 2 && !tls && cfg.disable_version_fallback {
+            bail!("HTTP/2 requires TLS");
         }
 
         let security = StreamSecurity::from_config(cfg.tls.as_ref(), host, &StreamTransport::None)
@@ -452,6 +517,8 @@ impl HttpOutbound {
             server: TargetAddr::from_host_port(host, port),
             auth_header,
             extra_headers,
+            host: host_header,
+            path,
             security,
             dial_opts,
         })
@@ -477,9 +544,6 @@ impl Outbound for HttpOutbound {
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
-            let authority = format_validated_connect_authority(target)
-                .with_context(|| format!("http '{}' invalid target authority", self.tag))?;
-
             let tcp = dial_tcp_stream(&self.server, &self.dial_opts)
                 .await
                 .with_context(|| format!("http '{}' dial server {}", self.tag, self.server))?;
@@ -494,15 +558,7 @@ impl Outbound for HttpOutbound {
                 )
                 .await?;
 
-            let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-            if let Some(auth) = &self.auth_header {
-                req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-            }
-            for (k, v) in &self.extra_headers {
-                req.push_str(&format!("{k}: {v}\r\n"));
-            }
-            req.push_str("\r\n");
-
+            let req = self.connect_request(target)?;
             let leftover = tokio::time::timeout(self.dial_opts.connect_timeout, async {
                 stream.write_all(req.as_bytes()).await?;
                 stream.flush().await?;
@@ -568,42 +624,439 @@ fn connect_status(head: &[u8]) -> Result<()> {
     }
 }
 
-fn format_validated_connect_authority(target: &TargetAddr) -> Result<String> {
-    let authority = match target {
-        TargetAddr::Ip(SocketAddr::V4(v4)) => format!("{}:{}", v4.ip(), v4.port()),
-        TargetAddr::Ip(SocketAddr::V6(v6)) => format!("[{}]:{}", v6.ip(), v6.port()),
-        TargetAddr::Domain(host, port) => {
-            let clean = host.trim_start_matches('[').trim_end_matches(']');
-            if clean.is_empty()
-                || clean
-                    .bytes()
-                    .any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'@' | b'/' | b'?' | b'#'))
-            {
-                bail!("invalid CONNECT host '{host}'");
-            }
-            if clean.parse::<Ipv6Addr>().is_ok() {
-                format!("[{clean}]:{port}")
-            } else {
-                format!("{clean}:{port}")
-            }
-        }
-    };
-    let uri = Uri::builder()
-        .authority(authority.as_str())
-        .build()
-        .with_context(|| format!("invalid HTTP CONNECT authority '{authority}'"))?;
-    let auth = uri
-        .authority()
-        .ok_or_else(|| anyhow::anyhow!("missing authority in '{authority}'"))?;
-    if auth.host().is_empty() || auth.port_u16().is_none() || auth.as_str().contains('@') {
-        bail!("invalid HTTP CONNECT authority '{authority}'");
+fn go_canonical_header(name: &str) -> String {
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+    {
+        return name.to_string();
     }
-    Ok(authority)
+    let mut up = true;
+    name.chars()
+        .map(|c| {
+            let c = if up {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            };
+            up = c == '-';
+            c
+        })
+        .collect()
+}
+
+fn go_valid_field_name(k: &str) -> bool {
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+fn go_header_value(v: &str) -> String {
+    v.replace(['\r', '\n'], " ")
+        .trim_matches([' ', '\t'])
+        .to_string()
+}
+
+fn go_host_header(h: &str) -> String {
+    let valid = h
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&b));
+    if !valid {
+        return String::new();
+    }
+    if h.starts_with('[')
+        && let Some(end) = h.rfind(']')
+        && let Some(zone) = h[..end].rfind('%')
+    {
+        return format!("{}{}", &h[..zone], &h[end..]);
+    }
+    h.to_string()
+}
+
+fn go_socksaddr(target: &TargetAddr) -> String {
+    match target {
+        TargetAddr::Ip(SocketAddr::V6(v6)) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => format!("{v4}:{}", v6.port()),
+            None => format!("[{}]:{}", v6.ip(), v6.port()),
+        },
+        TargetAddr::Ip(SocketAddr::V4(v4)) => v4.to_string(),
+        TargetAddr::Domain(h, p) => match go_domain_ip(h) {
+            Some(ip) => format!("{ip}:{p}"),
+            None if h.contains(':') => format!("[{h}]:{p}"),
+            None => format!("{h}:{p}"),
+        },
+    }
+}
+
+fn go_domain_ip(h: &str) -> Option<String> {
+    let inner = h
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(h);
+    let (addr, zone) = match inner.split_once('%') {
+        Some((a, z)) if !z.is_empty() => (a, Some(z)),
+        Some(_) => return None,
+        None => (inner, None),
+    };
+    match (addr.parse::<IpAddr>().ok()?, zone) {
+        (IpAddr::V4(v4), None) => Some(v4.to_string()),
+        (IpAddr::V6(v6), None) => Some(format!("[{v6}]")),
+        (IpAddr::V6(v6), Some(z)) => Some(format!("[{v6}%{z}]")),
+        _ => None,
+    }
+}
+
+fn go_path_keeps(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&b)
+}
+
+fn go_request_path(p: &str) -> Result<String> {
+    let bytes = p.as_bytes();
+    let mut raw = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            let Some(v) = hex
+                .filter(|_| bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit())
+            else {
+                let end = (i + 3).min(bytes.len());
+                bail!(
+                    "invalid URL escape {:?}",
+                    String::from_utf8_lossy(&bytes[i..end])
+                );
+            };
+            raw.push(v);
+            i += 3;
+        } else {
+            raw.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let valid = bytes
+        .iter()
+        .all(|&b| b == b'%' || b"!$&'()*+,;=:@[]".contains(&b) || go_path_keeps(b));
+    let out = if valid {
+        p.to_string()
+    } else {
+        raw.iter()
+            .map(|&b| {
+                if go_path_keeps(b) {
+                    (b as char).to_string()
+                } else {
+                    format!("%{b:02X}")
+                }
+            })
+            .collect()
+    };
+    Ok(if out.is_empty() { "/".into() } else { out })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn http_out(extra: &str) -> HttpOutbound {
+        let cfg: OutboundConfig = serde_json::from_str(&format!(
+            r#"{{"type":"http","tag":"h","server":"127.0.0.1","server_port":1{extra}}}"#
+        ))
+        .unwrap();
+        HttpOutbound::from_config(&cfg, DialOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn connect_requests_are_written_like_go_request_write() {
+        let a = TargetAddr::from_host_port("a.test", 443);
+        for (extra, want) in [
+            (
+                "",
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","username":"u","password":"p""#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Authorization: Basic dTpw\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"X-B":"1","a-x":"2"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nA-X: 2\r\nProxy-Connection: Keep-Alive\r\nX-B: 1\r\n\r\n",
+            ),
+            (
+                r#","path":"/p""#,
+                "CONNECT /p HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","path":"/a b""#,
+                "CONNECT /a%20b HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","path":"p?q=1""#,
+                "CONNECT p%3Fq=1 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"Host":"h.example","User-Agent":"ua1"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: h.example\r\nUser-Agent: ua1\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"proxy-connection":"close","x":["1","2"]}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: close\r\nX: 1\r\nX: 2\r\n\r\n",
+            ),
+            (
+                r#","username":"u","password":"p","headers":{"Proxy-Authorization":"Basic zz"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Authorization: Basic dTpw\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"Proxy-Authorization":"Basic zz"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Authorization: Basic zz\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"content-length":"5","transfer-encoding":"x","trailer":"t","connection":"y"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nConnection: y\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"Host":"a.test"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+            (
+                r#","headers":{"host":"a.test:443"}"#,
+                "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nProxy-Connection: Keep-Alive\r\n\r\n",
+            ),
+        ] {
+            assert_eq!(
+                http_out(extra).connect_request(&a).unwrap(),
+                want,
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn http_versions_fail_to_initialize_like_the_reference() {
+        let err = |extra: &str| {
+            let cfg: OutboundConfig = serde_json::from_str(&format!(
+                r#"{{"type":"http","tag":"h","server":"127.0.0.1","server_port":1{extra}}}"#
+            ))
+            .unwrap();
+            HttpOutbound::from_config(&cfg, DialOptions::default())
+                .err()
+                .map(|e| e.to_string())
+        };
+        for (extra, want) in [
+            (r#","version":3"#, Some("TLS required")),
+            (r#","version":3.0"#, Some("TLS required")),
+            (
+                r#","version":2.0,"path":"/p""#,
+                Some("path and Host header are only supported by HTTP/1"),
+            ),
+            (
+                r#","version":2,"path":"/p""#,
+                Some("path and Host header are only supported by HTTP/1"),
+            ),
+            (
+                r#","version":3,"headers":{"Host":"h"}"#,
+                Some("TLS required"),
+            ),
+            (
+                r#","version":3,"path":"/p","headers":{"Host":"h"}"#,
+                Some("TLS required"),
+            ),
+            (
+                r#","version":2,"disable_version_fallback":true"#,
+                Some("HTTP/2 requires TLS"),
+            ),
+            (
+                r#","path":"/p","headers":{"Host":"h"},"version":2"#,
+                Some("Host header and path are not allowed at the same time"),
+            ),
+            (r#","version":2"#, None),
+            (r#","version":1,"path":"/p""#, None),
+            (r#","path":"/p""#, None),
+        ] {
+            assert_eq!(err(extra).as_deref(), want, "{extra}");
+        }
+    }
+
+    #[test]
+    fn connect_requests_clean_host_names_and_values_like_go() {
+        let a = TargetAddr::from_host_port("a.test", 443);
+        let base = "Proxy-Connection: Keep-Alive\r\n";
+        for (extra, want) in [
+            (
+                r#","headers":{"Host":"h ex"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: \r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{"Host":" h.example "}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: \r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{"Host":"u@h"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: \r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{"Host":"[fe80::1%eth0]:80"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: [fe80::1]:80\r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{" Host":"h.example"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{" X":"1","Z":"2"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n{base}Z: 2\r\n\r\n"),
+            ),
+            (
+                r#","headers":{"X Y":"1","Z":"2"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n{base}Z: 2\r\n\r\n"),
+            ),
+            (
+                r#","headers":{"X":"ü"}"#,
+                format!(
+                    "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n{base}X: \u{fc}\r\n\r\n"
+                ),
+            ),
+            (
+                r#","headers":{"X":" a\r\nb "}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n{base}X: a  b\r\n\r\n"),
+            ),
+            (
+                r#","password":"p""#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n{base}\r\n"),
+            ),
+            (
+                r#","path":"/p","version":1"#,
+                format!("CONNECT /p HTTP/1.1\r\nHost: a.test:443\r\n{base}\r\n"),
+            ),
+        ] {
+            assert_eq!(
+                http_out(extra).connect_request(&a).unwrap(),
+                want,
+                "{extra}"
+            );
+        }
+        let o = http_out("");
+        for (t, want) in [
+            (
+                TargetAddr::from_host_port("a b.test", 443),
+                format!("CONNECT  HTTP/1.1\r\nHost: \r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::from_host_port("a%b", 443),
+                format!("CONNECT a%b:443 HTTP/1.1\r\nHost: a%b:443\r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::Ip("[::ffff:1.2.3.4]:443".parse().unwrap()),
+                format!("CONNECT 1.2.3.4:443 HTTP/1.1\r\nHost: 1.2.3.4:443\r\n{base}\r\n"),
+            ),
+        ] {
+            assert_eq!(o.connect_request(&t).unwrap(), want, "{t}");
+        }
+        for (extra, want) in [
+            (
+                r#","headers":{"Host":"[a%b%c]"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: [a%b]\r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{"Host":"[a]%b]"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: [a]]\r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{"Host":"[a%b]c]d"}"#,
+                format!("CONNECT a.test:443 HTTP/1.1\r\nHost: [a]d\r\n{base}\r\n"),
+            ),
+            (
+                r#","headers":{"User-Agent":" "}"#,
+                format!(
+                    "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\nUser-Agent: \r\n{base}\r\n"
+                ),
+            ),
+        ] {
+            assert_eq!(
+                http_out(extra).connect_request(&a).unwrap(),
+                want,
+                "{extra}"
+            );
+        }
+        for (t, want) in [
+            (
+                TargetAddr::from_host_port("[fe80::1%eth0]", 443),
+                format!("CONNECT [fe80::1]:443 HTTP/1.1\r\nHost: [fe80::1]:443\r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::from_host_port("fe80::1%eth0", 443),
+                format!("CONNECT [fe80::1]:443 HTTP/1.1\r\nHost: [fe80::1]:443\r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::Domain("::ffff:1.2.3.4".into(), 443),
+                format!(
+                    "CONNECT [::ffff:1.2.3.4]:443 HTTP/1.1\r\nHost: [::ffff:1.2.3.4]:443\r\n{base}\r\n"
+                ),
+            ),
+            (
+                TargetAddr::Domain("[a]".into(), 443),
+                format!("CONNECT [a]:443 HTTP/1.1\r\nHost: [a]:443\r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::Domain("[a:b]".into(), 443),
+                format!("CONNECT [[a:b]]:443 HTTP/1.1\r\nHost: [[a:b]]:443\r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::Domain("[x%y]".into(), 443),
+                format!("CONNECT [x]:443 HTTP/1.1\r\nHost: [x]:443\r\n{base}\r\n"),
+            ),
+            (
+                TargetAddr::Domain("[fe80::1%]".into(), 443),
+                format!("CONNECT [[fe80::1]:443 HTTP/1.1\r\nHost: [[fe80::1]:443\r\n{base}\r\n"),
+            ),
+        ] {
+            assert_eq!(o.connect_request(&t).unwrap(), want, "{t}");
+        }
+        for (h, want) in [
+            (
+                "fe80::1%eth0",
+                "CONNECT [fe80::1%eth0]:443 HTTP/1.1\r\nHost: fe80::1%eth0\r\n",
+            ),
+            (
+                "[fe80::1%eth0]",
+                "CONNECT [fe80::1%eth0]:443 HTTP/1.1\r\nHost: [fe80::1]\r\n",
+            ),
+        ] {
+            let same = http_out(&format!(r#","headers":{{"Host":"{h}"}}"#));
+            assert_eq!(
+                same.connect_request(&TargetAddr::Domain(h.into(), 443))
+                    .unwrap(),
+                format!("{want}{base}\r\n"),
+                "{h}"
+            );
+        }
+        for v in [r#"" ""#, r#"" 5 ""#, r#""""#] {
+            let cfg: OutboundConfig = serde_json::from_str(&format!(
+                r#"{{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1,"version":{v}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                SocksOutbound::from_config(&cfg, DialOptions::default()).is_err(),
+                v != r#""""#,
+                "{v}"
+            );
+        }
+        let over = http_out(r#","headers":{"Host":"h.example"}"#);
+        for t in ["a\r\nX: y", "a\tb", "a\x7fb"] {
+            assert!(
+                over.connect_request(&TargetAddr::Domain(t.into(), 443))
+                    .is_err(),
+                "{t:?}"
+            );
+        }
+        assert_eq!(
+            http_out(r#","path":"/p""#)
+                .connect_request(&TargetAddr::from_host_port("a b", 443))
+                .unwrap(),
+            format!("CONNECT /p HTTP/1.1\r\nHost: \r\n{base}\r\n")
+        );
+    }
 
     #[test]
     fn connect_succeeds_only_on_an_http_200_status_line() {
@@ -832,27 +1285,15 @@ mod tests {
             headers: bad_hdrs,
             ..Default::default()
         };
-        assert!(HttpOutbound::from_config(&bad_cfg, DialOptions::default()).is_err());
-
-        // CONNECT authority validation: rejects userinfo, path, empty host; brackets raw IPv6
-        assert!(format_validated_connect_authority(&TargetAddr::Domain("".into(), 443)).is_err());
-        for host in ["a\r\nX: y", "a b", "a\0b", "a\tb"] {
-            assert!(
-                format_validated_connect_authority(&TargetAddr::Domain(host.into(), 443)).is_err(),
-                "{host:?}"
-            );
-        }
         assert!(
-            format_validated_connect_authority(&TargetAddr::Domain("user@evil.test".into(), 443))
-                .is_err()
-        );
-        assert!(
-            format_validated_connect_authority(&TargetAddr::Domain("evil.test/path".into(), 443))
-                .is_err()
+            HttpOutbound::from_config(&bad_cfg, DialOptions::default())
+                .unwrap()
+                .connect_request(&TargetAddr::Domain("2001:db8::1".into(), 443))
+                .unwrap()
+                .ends_with("X-Test: ok\r\n\r\n")
         );
         assert_eq!(
-            format_validated_connect_authority(&TargetAddr::Domain("2001:db8::1".into(), 443))
-                .unwrap(),
+            go_socksaddr(&TargetAddr::Domain("2001:db8::1".into(), 443)),
             "[2001:db8::1]:443"
         );
     }

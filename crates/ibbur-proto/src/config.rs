@@ -852,7 +852,11 @@ pub struct OutboundConfig {
 
     // SOCKS5 / HTTP outbound options
     #[serde(default)]
-    pub version: Option<String>,
+    pub path: Option<String>,
+    #[serde(default)]
+    pub disable_version_fallback: bool,
+    #[serde(default)]
+    pub version: Option<serde_json::Value>,
     #[serde(default)]
     pub network: Option<String>,
     #[serde(default)]
@@ -1071,6 +1075,70 @@ pub struct OutboundConfig {
     pub foreign_interface: Option<String>,
     #[serde(default, alias = "fallback_outbound", alias = "fallback")]
     pub desync_fallback: Option<String>,
+}
+
+fn go_int(v: &serde_json::Value) -> Option<i64> {
+    v.as_f64()
+        .filter(|f| f.fract() == 0.0 && f.abs() < 9_223_372_036_854_775_808.0)
+        .map(|f| f as i64)
+}
+
+pub fn outbound_version_decode_error(root: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let kind = |v: &Value| match v {
+        Value::Bool(_) => "bool".to_string(),
+        Value::Number(_) => "number".to_string(),
+        Value::String(_) => "string".to_string(),
+        Value::Array(_) => "array".to_string(),
+        Value::Object(_) => "object".to_string(),
+        Value::Null => "null".to_string(),
+    };
+    for (i, ob) in root.get("outbounds")?.as_array()?.iter().enumerate() {
+        let Some(v) = ob
+            .get("version")
+            .filter(|v| !v.is_null() && !crate::keys::value_empty(v))
+        else {
+            continue;
+        };
+        match ob.get("type").and_then(Value::as_str) {
+            Some("socks") if !v.is_string() => {
+                return Some(format!(
+                    "outbounds[{i}].version: json: cannot unmarshal {} into Go struct field SOCKSOutboundOptions.version of type string",
+                    kind(v)
+                ));
+            }
+            Some("http") => {
+                let n = go_int(v);
+                let Some(n) = n else {
+                    let what = match v {
+                        Value::Number(x) => format!("number {x}"),
+                        other => kind(other),
+                    };
+                    return Some(format!(
+                        "outbounds[{i}].version: json: cannot unmarshal {what} into Go struct field _HTTPOutboundOptions.version of type int"
+                    ));
+                };
+                if !(0..=3).contains(&n) {
+                    return Some(format!("outbounds[{i}]: unknown HTTP version: {n}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+impl OutboundConfig {
+    pub fn http_version(&self) -> Option<i64> {
+        self.version.as_ref().and_then(go_int)
+    }
+
+    pub fn version_text(&self) -> Option<String> {
+        self.version.as_ref().map(|v| match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        })
+    }
 }
 
 /// Adaptive learning & cache tuning options for `type: "desync"` outbounds
@@ -2509,11 +2577,7 @@ impl OutboundConfig {
                 if ob.server_port.unwrap_or(0) == 0 {
                     bail!("socks outbound '{}' missing server_port", ob.tag);
                 }
-                if let Some(ver) = ob
-                    .version
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if let Some(ver) = ob.version_text().filter(|s| !s.is_empty())
                     && ver != "5"
                 {
                     bail!(
@@ -4064,6 +4128,52 @@ mod tests {
             ),
         ] {
             assert!(Config::from_json_str(&body).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn outbound_versions_fail_decode_like_the_reference() {
+        let at = |ob: &str| {
+            outbound_version_decode_error(
+                &serde_json::from_str(&format!(
+                    r#"{{"outbounds":[{{"type":"direct","tag":"d"}},{ob}]}}"#
+                ))
+                .unwrap(),
+            )
+        };
+        let socks = "json: cannot unmarshal number into Go struct field SOCKSOutboundOptions.version of type string";
+        let http = |t: &str| {
+            format!(
+                "json: cannot unmarshal {t} into Go struct field _HTTPOutboundOptions.version of type int"
+            )
+        };
+        for (ob, want) in [
+            (r#"{"type":"socks","version":5}"#, Some(format!("outbounds[1].version: {socks}"))),
+            (r#"{"type":"socks","version":true}"#, Some("outbounds[1].version: json: cannot unmarshal bool into Go struct field SOCKSOutboundOptions.version of type string".to_string())),
+            (r#"{"type":"socks","version":"5"}"#, None),
+            (r#"{"type":"socks","version":"4"}"#, None),
+            (r#"{"type":"http","version":"1"}"#, Some(format!("outbounds[1].version: {}", http("string")))),
+            (r#"{"type":"http","version":1.5}"#, Some(format!("outbounds[1].version: {}", http("number 1.5")))),
+            (r#"{"type":"http","version":4}"#, Some("outbounds[1]: unknown HTTP version: 4".to_string())),
+            (r#"{"type":"http","version":-1}"#, Some("outbounds[1]: unknown HTTP version: -1".to_string())),
+            (r#"{"type":"http","version":5.0}"#, Some("outbounds[1]: unknown HTTP version: 5".to_string())),
+            (r#"{"type":"http","version":3}"#, None),
+            (r#"{"type":"http","version":0}"#, None),
+            (r#"{"type":"http"}"#, None),
+            (r#"{"type":"vless","version":"x"}"#, None),
+            (r#"{"type":"http","version":[]}"#, None),
+            (r#"{"type":"socks","version":{}}"#, None),
+
+        ] {
+            assert_eq!(at(ob), want, "{ob}");
+        }
+        for big in ["99999999999999999999", "1e30", "-1e19"] {
+            assert!(
+                at(&format!(r#"{{"type":"http","version":{big}}}"#)).is_some_and(
+                    |e| e.starts_with("outbounds[1].version: json: cannot unmarshal number")
+                ),
+                "{big}"
+            );
         }
     }
 
