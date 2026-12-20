@@ -35,18 +35,25 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
                 .ok_or_else(|| anyhow!("{field}: duration overflow in '{raw}'"))?;
             idx += 1;
         }
-        let mut frac_val: u128 = 0;
-        let mut frac_scale: u128 = 1;
+        let mut frac_val: u64 = 0;
+        let mut frac_scale: f64 = 1.0;
         let mut saw_frac = false;
         if idx < bytes.len() && bytes[idx] == b'.' {
             idx += 1;
-            let mut frac_digits = 0u32;
+            let mut overflow = false;
             while idx < bytes.len() && bytes[idx].is_ascii_digit() {
                 saw_frac = true;
-                if frac_digits < 9 {
-                    frac_val = frac_val * 10 + (bytes[idx] - b'0') as u128;
-                    frac_scale *= 10;
-                    frac_digits += 1;
+                if !overflow {
+                    let y = (frac_val <= (i64::MAX as u64) / 10)
+                        .then(|| frac_val * 10 + (bytes[idx] - b'0') as u64)
+                        .filter(|y| *y <= 1 << 63);
+                    match y {
+                        Some(y) => {
+                            frac_val = y;
+                            frac_scale *= 10.0;
+                        }
+                        None => overflow = true,
+                    }
                 }
                 idx += 1;
             }
@@ -77,14 +84,7 @@ pub fn parse_go_duration_strict(raw: &str, field: &str) -> Result<Duration> {
         let int_ns = int_val
             .checked_mul(unit_ns)
             .ok_or_else(|| anyhow!("{field}: duration overflow in '{raw}'"))?;
-        let frac_ns = if frac_scale > 1 {
-            frac_val
-                .checked_mul(unit_ns)
-                .map(|v| v / frac_scale)
-                .ok_or_else(|| anyhow!("{field}: duration overflow in '{raw}'"))?
-        } else {
-            0
-        };
+        let frac_ns = (frac_val as f64 * (unit_ns as f64 / frac_scale)) as u128;
         total_ns = total_ns
             .checked_add(int_ns)
             .and_then(|v| v.checked_add(frac_ns))
@@ -115,6 +115,29 @@ mod tests {
             "18446744073709551615s",
         ] {
             assert!(parse_go_duration_strict(bad, "t").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fractions_keep_every_digit_like_go() {
+        for (raw, ns) in [
+            ("0.0000000001h", 360),
+            ("0.0000000009h", 3240),
+            ("0.00000000001h", 36),
+            ("0.0000000001m", 6),
+            ("0.000000000001d", 86),
+            ("0.0000000001s", 0),
+            ("0.9999999999ns", 0),
+            ("1.5h", 5_400_000_000_000),
+            ("0.12345678901234567890123s", 123_456_789),
+            ("0.18446744073709551619s", 184_467_440),
+            ("0.00018446744073709551619s", 184_467),
+        ] {
+            assert_eq!(
+                parse_go_duration_strict(raw, "t").unwrap(),
+                Duration::from_nanos(ns),
+                "{raw}"
+            );
         }
     }
 
