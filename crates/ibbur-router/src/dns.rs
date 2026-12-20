@@ -4644,6 +4644,15 @@ mod tests {
     use ibbur_proto::{BoxFuture, Outbound, OutboundRef, PacketStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    async fn udp_and_tcp_on_one_port() -> (UdpSocket, tokio::net::TcpListener) {
+        loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            if let Ok(tcp) = tokio::net::TcpListener::bind(udp.local_addr().unwrap()).await {
+                return (udp, tcp);
+            }
+        }
+    }
+
     fn make_query(txid: u16, domain: &str, qtype: u16) -> Vec<u8> {
         let mut q = vec![
             (txid >> 8) as u8,
@@ -5451,7 +5460,8 @@ mod tests {
         let mut cut = build_fakeip_response(&q, qend, QTYPE_A, &[1, 1, 1, 1]);
         cut[2] |= 0x02;
         let full = build_fakeip_response(&q, qend, QTYPE_A, &[2, 2, 2, 2]);
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = udp_and_tcp_on_one_port().await;
+        drop(tcp);
         let sa = udp.local_addr().unwrap();
         let cut_c = cut.clone();
         tokio::spawn(async move {
@@ -6653,9 +6663,8 @@ mod tests {
 
     #[tokio::test]
     async fn dns_timeout_covers_the_tcp_retry_after_a_truncated_answer() {
-        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (udp, tcp) = udp_and_tcp_on_one_port().await;
         let sa = udp.local_addr().unwrap();
-        let tcp = tokio::net::TcpListener::bind(sa).await.unwrap();
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
