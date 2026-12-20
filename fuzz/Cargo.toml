@@ -12,7 +12,6 @@ libfuzzer-sys = "0.4"
 ibbur-inbound = { path = "../crates/ibbur-inbound" }
 ibbur-proto = { path = "../crates/ibbur-proto" }
 ibbur-router = { path = "../crates/ibbur-router" }
-ibbur-servers = { path = "../crates/ibbur-servers" }
 ibbur-desync = { path = "../crates/ibbur-desync" }
 ibbur-outbound = { path = "../crates/ibbur-outbound" }
 ibbur-crypto = { path = "../crates/ibbur-crypto" }
@@ -64,27 +63,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "vless_server"
-path = "fuzz_targets/vless_server.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "reality_server"
-path = "fuzz_targets/reality_server.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "fake_tls"
-path = "fuzz_targets/fake_tls.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "tls_parse"
 path = "fuzz_targets/tls_parse.rs"
 test = false
@@ -122,13 +100,6 @@ bench = false
 [[bin]]
 name = "mux"
 path = "fuzz_targets/mux.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "tg_stream"
-path = "fuzz_targets/tg_stream.rs"
 test = false
 doc = false
 bench = false

@@ -7,8 +7,6 @@ members = [
     "crates/ibbur-outbound",
     "crates/ibbur-inbound",
     "crates/ibbur-api",
-    "crates/ibbur-servers",
-    "crates/ibbur-scout",
     "crates/ibbur-desync",
     "crates/ibbur-core",
 ]
@@ -88,8 +86,6 @@ ibbur-router = { path = "crates/ibbur-router" }
 ibbur-outbound = { path = "crates/ibbur-outbound", default-features = false }
 ibbur-inbound = { path = "crates/ibbur-inbound" }
 ibbur-api = { path = "crates/ibbur-api", default-features = false }
-ibbur-servers = { path = "crates/ibbur-servers" }
-ibbur-scout = { path = "crates/ibbur-scout" }
 ibbur-desync = { path = "crates/ibbur-desync" }
 
 [profile.release]

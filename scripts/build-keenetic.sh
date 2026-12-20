@@ -7,7 +7,7 @@ set -euo pipefail
 #   - mips-unknown-linux-musl    (MIPS big-endian soft-float, pure-Rust)
 #
 # Optional env:
-#   IBBUR_PROFILE=full (default) | lite  (lite omits servers/scout for 16/32 MiB flash routers)
+#   IBBUR_PROFILE=full (default) | lite  (lite omits desync for 16/32 MiB flash routers)
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"

@@ -23,20 +23,14 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::autolist_api::{
     handle_add_autolist, handle_clear_autolist, handle_delete_autolist, handle_get_autolist,
 };
-#[cfg(feature = "scout")]
-use crate::scout_api::ScoutController;
 
 const MAX_API_HEADER_BYTES: usize = 32_768;
 const MAX_API_BODY_BYTES: usize = 65_536;
-#[cfg(feature = "scout")]
-const MAX_SCOUT_API_BODY_BYTES: usize = 512 * 1024;
 const MAX_WS_CLIENT_FRAME_BYTES: usize = 65_536;
 const MAX_CONCURRENT_API_CONNS: usize = 64;
 const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const API_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_LOGS_PING_INTERVAL: Duration = Duration::from_secs(30);
-#[cfg(feature = "scout")]
-const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 fn enable_api_keepalive(stream: &TcpStream) {
@@ -57,13 +51,9 @@ pub struct ClashApiState {
     pub router: Arc<Router>,
     pub stats: Arc<StatsRegistry>,
     pub logs: LogBroadcaster,
-    #[cfg(feature = "scout")]
-    pub(crate) scout: Arc<ScoutController>,
 }
 
 impl ClashApiState {
-    /// Constructs a `ClashApiState` with all feature-gated internal controllers initialized,
-    /// keeping `ibbur-api`'s `scout` Cargo feature strictly additive under feature unification.
     pub fn new(
         version: String,
         secret: Option<String>,
@@ -79,8 +69,6 @@ impl ClashApiState {
             router,
             stats,
             logs,
-            #[cfg(feature = "scout")]
-            scout: Arc::new(ScoutController::new()),
         }
     }
 }
@@ -564,7 +552,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         te_unsupported,
         auth_header,
         awgm_token_header,
-        last_event_id,
         upgrade_ws,
         connection_upgrade,
         ws_key,
@@ -587,7 +574,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         let mut te_unsupported = false;
         let mut auth_header: Option<Zeroizing<String>> = None;
         let mut awgm_token_header: Option<Zeroizing<String>> = None;
-        let mut last_event_id: Option<u64> = None;
         let mut upgrade_ws = false;
         let mut connection_upgrade = false;
         let mut ws_key: Option<String> = None;
@@ -636,8 +622,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
                     if !val.is_empty() {
                         awgm_token_header = Some(Zeroizing::new(val.to_string()));
                     }
-                } else if k.eq_ignore_ascii_case("last-event-id") {
-                    last_event_id = val.parse::<u64>().ok();
                 } else if k.eq_ignore_ascii_case("upgrade") {
                     if val.eq_ignore_ascii_case("websocket") {
                         upgrade_ws = true;
@@ -668,7 +652,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             te_unsupported,
             auth_header,
             awgm_token_header,
-            last_event_id,
             upgrade_ws,
             connection_upgrade,
             ws_key,
@@ -768,13 +751,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         return Ok(());
     }
 
-    #[cfg(feature = "scout")]
-    let max_body = if method_owned == "POST" && path_owned == "/v1/scout/start" {
-        MAX_SCOUT_API_BODY_BYTES
-    } else {
-        MAX_API_BODY_BYTES
-    };
-    #[cfg(not(feature = "scout"))]
     let max_body = MAX_API_BODY_BYTES;
 
     if let Some(cl) = content_len
@@ -1015,64 +991,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         _ => {}
     }
-
-    #[cfg(feature = "scout")]
-    match (method, path) {
-        ("POST", "/v1/scout/start") => {
-            let replace = query
-                .get("replace")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            let res = state
-                .scout
-                .start(body.as_slice(), replace, Arc::clone(&state.outbounds));
-            body.zeroize_all();
-            match res {
-                Ok(started) => {
-                    let payload = serde_json::to_string(&started)?;
-                    write_json(&mut stream, 202, "Accepted", &payload).await?;
-                }
-                Err((404, msg)) => {
-                    let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 404, "Not Found", &payload).await?;
-                }
-                Err((409, msg)) => {
-                    let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 409, "Conflict", &payload).await?;
-                }
-                Err((_, msg)) => {
-                    let payload = serde_json::to_string(&serde_json::json!({ "message": msg }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
-                }
-            }
-            return Ok(());
-        }
-        ("GET", "/v1/scout/status") => {
-            let snap = state.scout.status();
-            let payload = serde_json::to_string(&snap)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
-            return Ok(());
-        }
-        ("POST", "/v1/scout/stop") => {
-            let resp = state.scout.stop();
-            let payload = serde_json::to_string(&resp)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
-            return Ok(());
-        }
-        ("GET", "/v1/scout/stream") => {
-            let since_id = last_event_id
-                .or_else(|| query.get("since").and_then(|s| s.parse::<u64>().ok()))
-                .unwrap_or(0);
-            let follow = query
-                .get("follow")
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-            drop(body);
-            stream_http_scout_sse(stream, state, since_id, follow).await?;
-            return Ok(());
-        }
-        _ => {}
-    }
-    #[cfg(not(feature = "scout"))]
-    let _ = last_event_id;
 
     match (method, path) {
         ("GET", "/") => {
@@ -1590,195 +1508,6 @@ async fn stream_http_logs(
     Ok(())
 }
 
-#[cfg(feature = "scout")]
-async fn write_http_sse_headers(wr: &mut OwnedWriteHalf) -> Result<()> {
-    let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: text/event-stream; charset=utf-8\r\n\
-                Cache-Control: no-cache\r\n\
-                X-Accel-Buffering: no\r\n\
-                Access-Control-Allow-Origin: *\r\n\
-                Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
-                Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
-                Transfer-Encoding: chunked\r\n\
-                Connection: close\r\n\r\n";
-    tokio::time::timeout(API_WRITE_TIMEOUT, async {
-        wr.write_all(head.as_bytes()).await?;
-        wr.flush().await
-    })
-    .await
-    .context("Clash API SSE header write timeout")??;
-    Ok(())
-}
-
-#[cfg(feature = "scout")]
-async fn write_http_chunk_raw(wr: &mut OwnedWriteHalf, data: &[u8]) -> Result<()> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    let prefix = format!("{:x}\r\n", data.len());
-    tokio::time::timeout(API_WRITE_TIMEOUT, async {
-        wr.write_all(prefix.as_bytes()).await?;
-        wr.write_all(data).await?;
-        wr.write_all(b"\r\n").await?;
-        wr.flush().await
-    })
-    .await
-    .context("Clash API SSE chunk write timeout")??;
-    Ok(())
-}
-
-#[cfg(feature = "scout")]
-async fn write_http_chunk_end(wr: &mut OwnedWriteHalf) -> Result<()> {
-    tokio::time::timeout(API_WRITE_TIMEOUT, async {
-        wr.write_all(b"0\r\n\r\n").await?;
-        wr.flush().await
-    })
-    .await
-    .context("Clash API SSE EOF write timeout")??;
-    Ok(())
-}
-
-#[cfg(feature = "scout")]
-fn format_sse_frame(id: u64, event_type: &str, data: &str) -> String {
-    let clean_type: String = event_type
-        .chars()
-        .filter(|&c| c != '\r' && c != '\n')
-        .collect();
-    let ev_name = if clean_type.is_empty() {
-        "message"
-    } else {
-        clean_type.as_str()
-    };
-    let mut out = format!("id: {id}\nevent: {ev_name}\n");
-    if data.is_empty() {
-        out.push_str("data: \n");
-    } else {
-        for line in data.split('\n') {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            for part in line.split('\r') {
-                out.push_str("data: ");
-                out.push_str(part);
-                out.push('\n');
-            }
-        }
-    }
-    out.push('\n');
-    out
-}
-
-#[cfg(feature = "scout")]
-async fn stream_http_scout_sse(
-    stream: TcpStream,
-    state: Arc<ClashApiState>,
-    since_id: u64,
-    follow: bool,
-) -> Result<()> {
-    let (mut rd, mut wr) = stream.into_split();
-    write_http_sse_headers(&mut wr).await?;
-
-    let sub = state.scout.subscribe(since_id);
-    let target_scan_id = sub.scan_id;
-    let mut rx = sub.rx;
-    let mut last_sent_id = since_id;
-    let mut saw_terminal = false;
-    for ev in sub.backlog {
-        if !follow && ev.scan_id != target_scan_id {
-            continue;
-        }
-        let frame = format_sse_frame(ev.id, &ev.event_type, &ev.data);
-        if write_http_chunk_raw(&mut wr, frame.as_bytes())
-            .await
-            .is_err()
-        {
-            return Ok(());
-        }
-        last_sent_id = ev.id;
-        if ev.event_type == "done" || ev.event_type == "error" {
-            saw_terminal = true;
-        }
-    }
-
-    if !follow && (!sub.active || saw_terminal) {
-        let _ = write_http_chunk_end(&mut wr).await;
-        return Ok(());
-    }
-
-    let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    keepalive.tick().await;
-    let mut drain = [0u8; 64];
-
-    loop {
-        tokio::select! {
-            _ = keepalive.tick() => {
-                if write_http_chunk_raw(&mut wr, b": keepalive\n\n").await.is_err() {
-                    break;
-                }
-            }
-            res = rx.recv() => {
-                match res {
-                    Ok(ev) => {
-                        if !follow && ev.scan_id != target_scan_id {
-                            let _ = write_http_chunk_end(&mut wr).await;
-                            break;
-                        }
-                        if ev.id <= last_sent_id {
-                            continue;
-                        }
-                        last_sent_id = ev.id;
-                        let frame = format_sse_frame(ev.id, &ev.event_type, &ev.data);
-                        if write_http_chunk_raw(&mut wr, frame.as_bytes()).await.is_err() {
-                            break;
-                        }
-                        if !follow && (ev.event_type == "done" || ev.event_type == "error") {
-                            let _ = write_http_chunk_end(&mut wr).await;
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let (missed, still_active, cur_scan_id) = state
-                            .scout
-                            .replay_since(last_sent_id, (!follow).then_some(target_scan_id));
-                        let mut write_failed = false;
-                        for ev in missed {
-                            if ev.id <= last_sent_id {
-                                continue;
-                            }
-                            last_sent_id = ev.id;
-                            let frame = format_sse_frame(ev.id, &ev.event_type, &ev.data);
-                            if write_http_chunk_raw(&mut wr, frame.as_bytes()).await.is_err() {
-                                write_failed = true;
-                                break;
-                            }
-                            if ev.event_type == "done" || ev.event_type == "error" {
-                                saw_terminal = true;
-                            }
-                        }
-                        if write_failed {
-                            break;
-                        }
-                        if !follow && (saw_terminal || !still_active || cur_scan_id != target_scan_id) {
-                            let _ = write_http_chunk_end(&mut wr).await;
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let _ = write_http_chunk_end(&mut wr).await;
-                        break;
-                    }
-                }
-            }
-            res = rd.read(&mut drain) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Desync2Request {
@@ -2236,7 +1965,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn endpoint_swap_and_scout_sse_control_api_e2e() {
+    async fn endpoint_swap_control_api_e2e() {
         let cfg: Config = serde_json::from_str(
             r#"{
                 "endpoints": [
@@ -2311,138 +2040,6 @@ mod tests {
         .await;
         assert!(resp_400.starts_with("HTTP/1.1 400"));
 
-        // 3. Scout API start -> SSE stream -> status (with empty MASQUE candidates for fast deterministic finish)
-        #[cfg(feature = "scout")]
-        {
-            let start_body =
-                r#"{"mode":"masque","auto_swap_tag":"warp-m","masque":{"candidates":[]}}"#;
-            let resp_start = http_roundtrip(
-                addr,
-                &format!(
-                    "POST /v1/scout/start HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer tok123\r\nContent-Length: {}\r\n\r\n{start_body}",
-                    start_body.len()
-                ),
-            )
-            .await;
-            assert!(
-                resp_start.starts_with("HTTP/1.1 202"),
-                "unexpected start resp: {resp_start}"
-            );
-
-            let resp_sse = http_roundtrip(
-                addr,
-                "GET /v1/scout/stream?token=tok123 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            )
-            .await;
-            assert!(
-                resp_sse.contains("Content-Type: text/event-stream"),
-                "unexpected SSE resp: {resp_sse}"
-            );
-            assert!(
-                resp_sse.contains("event: start"),
-                "missing start event: {resp_sse}"
-            );
-            assert!(
-                resp_sse.contains("event: done"),
-                "missing done event: {resp_sse}"
-            );
-
-            let resp_status = http_roundtrip(
-                addr,
-                "GET /v1/scout/status HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\n\r\n",
-            )
-            .await;
-            assert!(resp_status.starts_with("HTTP/1.1 200"));
-            assert!(resp_status.contains("\"finished\":true"));
-            assert!(resp_status.contains("\"exit_code\":0"));
-
-            // Running scan returns 409 on overlapping start and stops cleanly via /v1/scout/stop
-            let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let silent_port = silent.local_addr().unwrap().port();
-            let slow_body = format!(
-                r#"{{"mode":"masque","timeout_ms":5000,"masque":{{"candidates":[{{"transport":"h3","endpoint":"127.0.0.1","port":{silent_port}}}]}}}}"#
-            );
-            let r1 = http_roundtrip(
-                addr,
-                &format!(
-                    "POST /v1/scout/start HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\nContent-Length: {}\r\n\r\n{slow_body}",
-                    slow_body.len()
-                ),
-            )
-            .await;
-            assert!(r1.starts_with("HTTP/1.1 202"));
-            let r_conflict = http_roundtrip(
-                addr,
-                &format!(
-                    "POST /v1/scout/start HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\nContent-Length: {}\r\n\r\n{slow_body}",
-                    slow_body.len()
-                ),
-            )
-            .await;
-            assert!(r_conflict.starts_with("HTTP/1.1 409"));
-            let r_stop = http_roundtrip(
-                addr,
-                "POST /v1/scout/stop HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\n\r\n",
-            )
-            .await;
-            assert!(r_stop.starts_with("HTTP/1.1 200"));
-            assert!(r_stop.contains("\"stopped\":true"));
-
-            // Replace=1 terminates Scan A's active follow=0 SSE stream cleanly without splicing Scan B
-            let r_a = http_roundtrip(
-                addr,
-                &format!(
-                    "POST /v1/scout/start?replace=1 HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\nContent-Length: {}\r\n\r\n{slow_body}",
-                    slow_body.len()
-                ),
-            )
-            .await;
-            assert!(r_a.starts_with("HTTP/1.1 202"));
-            let sse_a_task = tokio::spawn(async move {
-                http_roundtrip(
-                    addr,
-                    "GET /v1/scout/stream?token=tok123 HTTP/1.1\r\nHost: localhost\r\n\r\n",
-                )
-                .await
-            });
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let r_b = http_roundtrip(
-                addr,
-                &format!(
-                    "POST /v1/scout/start?replace=1 HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\nContent-Length: {}\r\n\r\n{start_body}",
-                    start_body.len()
-                ),
-            )
-            .await;
-            assert!(r_b.starts_with("HTTP/1.1 202"));
-            let sse_a = tokio::time::timeout(Duration::from_secs(3), sse_a_task)
-                .await
-                .expect("replaced scan SSE stream should terminate cleanly")
-                .unwrap();
-            assert!(
-                sse_a.contains("event: done"),
-                "Scan A SSE must terminate with done: {sse_a}"
-            );
-            assert!(
-                sse_a.contains("\"replaced\":true"),
-                "Scan A SSE must reflect replaced synthetic done: {sse_a}"
-            );
-            // Replay with Last-Event-ID >= latest event closes immediately when scan is finished
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            let sse_dedup = tokio::time::timeout(
-                Duration::from_secs(2),
-                http_roundtrip(
-                    addr,
-                    "GET /v1/scout/stream HTTP/1.1\r\nHost: localhost\r\nX-Awgm-Token: tok123\r\nLast-Event-ID: 999999\r\n\r\n",
-                ),
-            )
-            .await
-            .expect("Last-Event-ID past terminal event must close immediately");
-            assert!(sse_dedup.contains("Content-Type: text/event-stream"));
-            assert!(!sse_dedup.contains("event: "));
-            drop(silent);
-        }
-
         // 4. HTTP framing hardening: chunked Transfer-Encoding, malformed/overflow Content-Length, TE+CL conflict
         let chunk_payload = r#"{"endpoint":"162.159.198.4:443","sni":"vk.com","transport":"h3"}"#;
         let chunked_req = format!(
@@ -2495,15 +2092,6 @@ mod tests {
         )
         .await;
         assert!(resp_huge_chunk_line.starts_with("HTTP/1.1 413"));
-
-        #[cfg(feature = "scout")]
-        {
-            let frame = format_sse_frame(7, "hit\nevent: forged", "line1\r\nline2\nline3\rline4");
-            assert_eq!(
-                frame,
-                "id: 7\nevent: hitevent: forged\ndata: line1\ndata: line2\ndata: line3\ndata: line4\n\n"
-            );
-        }
 
         // Verify EndpointSwapSpec redacts preshared_key in Debug formatting
         let redacted = EndpointSwapSpec {

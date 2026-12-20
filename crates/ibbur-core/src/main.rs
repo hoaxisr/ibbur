@@ -4,10 +4,6 @@ mod desync_cmd;
 mod desync_probe;
 mod netlink;
 mod remote_rule_set;
-#[cfg(feature = "scout")]
-mod scout_cmd;
-#[cfg(feature = "servers")]
-mod servers_cmd;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -95,8 +91,6 @@ fn print_usage() {
          \tibbur generate <uuid | reality-keypair | wg-keypair | rand [hex|base64] [bytes]>\n\
          \tibbur probe-tls <host[:port]> [--sni <hostname>]\n\
          \tibbur rule-set <match|decompile|compile> [options]\n\
-         \tibbur servers [check] -c <servers.json>\n\
-         \tibbur scout [--version|--selftest] < config.json  (or invoke via 'awgm-warpscout' symlink)\n\
          \tibbur desync <profiles|check|probe> [options]\n"
     );
 }
@@ -463,14 +457,10 @@ fn load_config_from_args(args: &[String]) -> Result<Config> {
 }
 
 fn build_profile_name() -> &'static str {
-    match (
-        cfg!(feature = "servers"),
-        cfg!(feature = "scout"),
-        cfg!(feature = "desync"),
-    ) {
-        (true, true, true) => "full",
-        (false, false, false) => "lite",
-        _ => "custom",
+    if cfg!(feature = "desync") {
+        "full"
+    } else {
+        "lite"
     }
 }
 
@@ -481,23 +471,6 @@ fn cmd_version(args: &[String]) {
     let crypto = ibbur_crypto::crypto_backend_name();
     let profile = build_profile_name();
     if as_json {
-        let servers: Vec<&str> = if cfg!(feature = "servers") {
-            vec![
-                "telegram-faketls",
-                "telegram-raw",
-                "tg-web",
-                "vless-xhttp",
-                "vless-reality",
-                "finiteproto",
-            ]
-        } else {
-            Vec::new()
-        };
-        let scout: Vec<&str> = if cfg!(feature = "scout") {
-            vec!["warp-wg", "warp-awg", "proton-wg", "masque-h3", "masque-h2"]
-        } else {
-            Vec::new()
-        };
         let mut features: Vec<&str> = vec![
             "reality",
             "xtls-rprx-vision",
@@ -546,13 +519,6 @@ fn cmd_version(args: &[String]) {
             "clash-ws",
             "srs",
         ];
-        if cfg!(feature = "servers") {
-            features.push("native-servers");
-        }
-        if cfg!(feature = "scout") {
-            features.push("native-scout");
-            features.push("scout-api");
-        }
         let mut outbounds = vec![
             "direct",
             "block",
@@ -590,8 +556,6 @@ fn cmd_version(args: &[String]) {
             "inbounds": ["socks", "http", "mixed", "tproxy", "redirect", "tun"],
             "outbounds": outbounds,
             "endpoints": ["wireguard", "awg", "masque"],
-            "servers": servers,
-            "scout": scout,
             "features": features
         });
         println!("{}", serde_json::to_string_pretty(&info).unwrap());
@@ -1237,13 +1201,6 @@ fn run_with_reload(args: &[String]) -> Result<()> {
     })
 }
 
-fn is_direct_warpscout_invocation(argv0: &str) -> bool {
-    std::path::Path::new(argv0)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.to_ascii_lowercase().contains("warpscout"))
-}
-
 const AWGM_BOX_BUILD: u16 = 28;
 
 fn strip_global_flags(args: Vec<String>) -> Vec<String> {
@@ -1308,18 +1265,6 @@ fn real_main(args: &[String]) -> Result<()> {
     let argv0 = std::env::args().next().unwrap_or_default();
     let args = args.to_vec();
 
-    // Drop-in `awgm-warpscout` symlink mode: enter `scout` directly when argv[0] basename
-    // contains `warpscout` (preserving exact exit codes 0/1/2/3 and stdin/stdout NDJSON).
-    #[cfg(feature = "scout")]
-    if is_direct_warpscout_invocation(&argv0) {
-        let code = scout_cmd::cmd_scout_sync(&args);
-        std::process::exit(code.as_i32());
-    }
-    #[cfg(not(feature = "scout"))]
-    if is_direct_warpscout_invocation(&argv0) {
-        bail!("scout is disabled in this 'lite' build of ibbur");
-    }
-
     if args.first().is_some_and(|a| a == "desync2") {
         #[cfg(feature = "desync")]
         {
@@ -1379,20 +1324,6 @@ fn real_main(args: &[String]) -> Result<()> {
             rt.block_on(cmd_probe_tls(&args[1..]))
         }
         "run" => run_with_reload(&args[1..]),
-        #[cfg(feature = "servers")]
-        "servers" => servers_cmd::cmd_servers_sync(&args[1..], VERSION),
-        #[cfg(not(feature = "servers"))]
-        "servers" => bail!("'servers' subcommand is disabled in this 'lite' build of ibbur"),
-        #[cfg(feature = "scout")]
-        "scout" => {
-            let code = scout_cmd::cmd_scout_sync(&args[1..]);
-            if code != ibbur_scout::ScoutExitCode::Ok {
-                std::process::exit(code.as_i32());
-            }
-            Ok(())
-        }
-        #[cfg(not(feature = "scout"))]
-        "scout" => bail!("'scout' subcommand is disabled in this 'lite' build of ibbur"),
         other => {
             print_usage();
             bail!("unknown subcommand '{other}'");
@@ -2064,15 +1995,6 @@ mod tests {
             Some("real")
         );
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn direct_warpscout_dispatch_matches_symlink_basenames() {
-        assert!(is_direct_warpscout_invocation("/opt/sbin/awgm-warpscout"));
-        assert!(is_direct_warpscout_invocation("awgm-warpscout.exe"));
-        assert!(is_direct_warpscout_invocation("warpscout"));
-        assert!(!is_direct_warpscout_invocation("/opt/bin/ibbur"));
-        assert!(!is_direct_warpscout_invocation("/opt/sbin/tunvless"));
     }
 
     #[test]

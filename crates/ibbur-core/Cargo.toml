@@ -10,10 +10,8 @@ path = "src/main.rs"
 
 [features]
 default = ["full"]
-full = ["servers", "scout", "desync"]
+full = ["desync"]
 lite = []
-servers = ["dep:ibbur-servers"]
-scout = ["dep:ibbur-scout", "ibbur-api/scout"]
 desync = ["dep:ibbur-desync", "dep:tokio-rustls", "ibbur-outbound/desync", "ibbur-api/desync"]
 aws-lc = ["ibbur-crypto/aws-lc"]
 
@@ -36,8 +34,6 @@ ibbur-router.workspace = true
 ibbur-outbound = { workspace = true, default-features = false }
 ibbur-inbound.workspace = true
 ibbur-api = { workspace = true, default-features = false }
-ibbur-servers = { workspace = true, optional = true }
-ibbur-scout = { workspace = true, optional = true }
 ibbur-desync = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]

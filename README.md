@@ -1,6 +1,6 @@
 # ibbur
 
-Единое статическое Rust-ядро для роутеров Keenetic (Entware: `aarch64`, `mipsel`, `mips`), созданное как drop-in замена сразу нескольких тяжёлых бинарников в экосистеме `awg-manager`: `sing-box`, `usque` (WARP MASQUE), `amneziawg-go` (с поддержкой AWG 3.0 / 3.1), сканера `awgm-warpscout`, а также прокси/VPN-серверов (`VLESS XHTTP`, `REALITY`, `FiniteProto`, `Telegram MTProto/WebProxy`).
+Единое статическое Rust-ядро для роутеров Keenetic (Entware: `aarch64`, `mipsel`, `mips`), созданное как drop-in замена сразу нескольких тяжёлых бинарников в экосистеме `awg-manager`: `sing-box`, `usque` (WARP MASQUE), `amneziawg-go` (с поддержкой AWG 3.0 / 3.1).
 
 > **Статус:** `v0.1.0-preview` — рабочий preview-снимок, проверенный вживую на Keenetic Giga KN-1010 (MT7621 MIPS32 880 МГц, 256 МБ RAM, KeeneticOS 5.1.10).
 
@@ -14,10 +14,6 @@
   - роутер с правилами, `.srs` (binary rulesets), FakeIP + DNS, автогруппами `urltest`/`selector`/`fallback`;
   - Clash API + WebSocket-стриминг трафика, логов и соединений;
   - прямой **L3-bypass TUN** (`TUN ↔ WG / AWG 3.0 / AWG 3.1 / MASQUE`, без терминации TCP, с привязкой к NDMS `OpkgTunN` через `external_configuration: true`).
-- **`ibbur scout`** — встроенный сканер WARP (WG/AWG), WARP MASQUE (H3/H2) и ProtonVPN (WG handshake + trace) с JSONL-протоколом.
-- **`ibbur servers`** — нативные серверы в одном процессе (с единым контрольным API, горячей перезагрузкой, учётом трафика/квот и IP-guard):
-  - `VLESS XHTTP`, `VLESS REALITY`, `FiniteProto (FP01 / fp/1)` (включая мультиплексирование на одном порту),
-  - `Telegram MTProto` (FakeTLS / DD / Raw) и `Telegram WebProxy`.
 - **`ibbur desync`** — модуль обхода DPI (TCP/QUIC desync + фоновый подбор стратегий `BackgroundLearner` + fallback).
 
 ### Поддерживаемые клиентские протоколы и транспорты
@@ -41,16 +37,14 @@
 
 ```text
 crates/
-├── ibbur-core/ # CLI, sing-box drop-in (run/check), scout/servers/desync
+├── ibbur-core/ # CLI, sing-box drop-in (run/check), desync
 ├── ibbur-proto/     # Конфиги (sing-box JSON), парсер share-ссылок (link.rs), общие трейты
 ├── ibbur-crypto/    # TLS/uTLS/ECH, REALITY, XTLS-Vision, QUIC/Mieru/AEAD (aws-lc на ARM64, pure-Rust на MIPS)
 ├── ibbur-inbound/   # TUN (L3-bypass + собственная терминация TCP), TPROXY, REDIRECT, SOCKS5, HTTP, Mixed, L3 NAT
 ├── ibbur-outbound/  # Реализации всех клиентских протоколов, WG/AWG 3.1, MASQUE, транспорты, автогруппы
 ├── ibbur-router/    # Маршрутизация, .srs rulesets, DNS, FakeIP, автолисты
-├── ibbur-api/       # Clash API, WebSocket-стриминг, API сканера/автолистов
-├── ibbur-desync/    # TCP/QUIC DPI desync, фоновый learner и redial/fallback
-├── ibbur-scout/     # Сканер WARP / MASQUE / ProtonVPN
-└── ibbur-servers/   # Серверы: VLESS XHTTP, REALITY, FiniteProto, Telegram MTProto/WebProxy, ACL & guard
+├── ibbur-api/       # Clash API, WebSocket-стриминг, API автолистов
+└── ibbur-desync/    # TCP/QUIC DPI desync, фоновый learner и redial/fallback
 ```
 
 ---
@@ -103,7 +97,7 @@ cargo test --workspace
 # и Rust nightly + rust-src для mipsel/mips (-Z build-std)
 ./scripts/build-keenetic.sh all
 
-# Lite-профиль (без servers/scout, для роутеров с малой flash)
+# Lite-профиль (без desync, для роутеров с малой flash)
 IBBUR_PROFILE=lite ./scripts/build-keenetic.sh all
 ```
 
