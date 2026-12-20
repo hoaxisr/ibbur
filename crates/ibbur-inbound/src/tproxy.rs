@@ -22,9 +22,7 @@ pub async fn run_tproxy_inbound(
     ready: crate::manager::Ready,
 ) -> Result<()> {
     let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
-    let port = cfg
-        .listen_port
-        .ok_or_else(|| anyhow::anyhow!("tproxy inbound '{}' missing listen_port", cfg.tag))?;
+    let port = cfg.listen_port.unwrap_or(0);
     let bind_addr = parse_listen_addr(host, port)?;
 
     let net = cfg

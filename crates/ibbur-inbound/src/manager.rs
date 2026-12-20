@@ -212,6 +212,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_inbound_without_a_port_listens_on_an_ephemeral_one() {
+        for kind in ["mixed", "socks", "http", "redirect"] {
+            let cfg: InboundConfig = serde_json::from_str(&format!(
+                r#"{{"type":"{kind}","tag":"in","listen":"127.0.0.1"}}"#
+            ))
+            .unwrap();
+            let handles = start_inbounds(&[cfg], rt())
+                .await
+                .map_err(|e| format!("{kind}: {e:#}"))
+                .unwrap();
+            handles.into_iter().for_each(|h| h.abort());
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_bind_fails_the_start() {
         let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = busy.local_addr().unwrap().port();

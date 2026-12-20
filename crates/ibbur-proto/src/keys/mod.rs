@@ -295,7 +295,7 @@ const UNION_ARRAYS: &[&str] = &[
     "network_namespaces",
 ];
 
-fn value_empty(v: &Value) -> bool {
+pub fn value_empty(v: &Value) -> bool {
     match v {
         Value::Object(m) => m.values().all(value_empty),
         Value::Array(a) => a.iter().all(value_empty),

@@ -331,10 +331,10 @@ impl DnsUpstream {
             Self::Udp { detour, .. }
             | Self::Tcp { detour, .. }
             | Self::Dot { detour, .. }
-            | Self::Doh { detour, .. } => detour.is_some(),
-            Self::Doq { .. } | Self::Doh3 { .. } | Self::Local | Self::FakeIp | Self::Rcode(_) => {
-                false
-            }
+            | Self::Doh { detour, .. }
+            | Self::Doq { detour, .. }
+            | Self::Doh3 { detour, .. } => detour.is_some(),
+            Self::Local | Self::FakeIp | Self::Rcode(_) => false,
         }
     }
 
@@ -1054,13 +1054,10 @@ impl DnsServer {
         check_resolver_dependencies(&servers, &servers_by_tag)?;
 
         if servers.is_empty() {
-            servers_by_tag.insert("default".to_string(), 0);
+            servers_by_tag.insert("local".to_string(), 0);
             servers.push(NamedDnsServer {
-                tag: "default".to_string(),
-                upstream: DnsUpstream::Udp {
-                    target: TargetAddr::Ip("1.1.1.1:53".parse().unwrap()),
-                    detour: None,
-                },
+                tag: "local".to_string(),
+                upstream: DnsUpstream::Local,
                 client_subnet: None,
                 resolver: None,
             });
@@ -1181,16 +1178,13 @@ impl DnsServer {
 
     pub fn default_for_hijack(fakeip: Option<Arc<FakeIpPool>>, default_mark: Option<u32>) -> Self {
         let mut servers_by_tag = HashMap::new();
-        servers_by_tag.insert("default".to_string(), 0);
+        servers_by_tag.insert("local".to_string(), 0);
         let legacy_fakeip_all = fakeip.is_some();
         Self {
             listen_addr: None,
             servers: vec![NamedDnsServer {
-                tag: "default".to_string(),
-                upstream: DnsUpstream::Udp {
-                    target: TargetAddr::Ip("1.1.1.1:53".parse().unwrap()),
-                    detour: None,
-                },
+                tag: "local".to_string(),
+                upstream: DnsUpstream::Local,
                 client_subnet: None,
                 resolver: None,
             }],
@@ -2318,6 +2312,18 @@ fn parse_host_port_default(raw: &str, default_port: u16) -> Result<(String, u16)
         return Ok((h.to_string(), port));
     }
     Ok((trimmed.to_string(), default_port))
+}
+
+pub fn dns_transport_kind(cfg: &DnsServerConfig) -> Option<&'static str> {
+    match parse_dns_server_config(cfg).ok()? {
+        DnsUpstream::Udp { .. } => Some("udp"),
+        DnsUpstream::Tcp { .. } => Some("tcp"),
+        DnsUpstream::Dot { .. } => Some("tls"),
+        DnsUpstream::Doh { .. } => Some("https"),
+        DnsUpstream::Doq { .. } => Some("quic"),
+        DnsUpstream::Doh3 { .. } => Some("h3"),
+        DnsUpstream::Local | DnsUpstream::FakeIp | DnsUpstream::Rcode(_) => None,
+    }
 }
 
 fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
@@ -6083,7 +6089,7 @@ mod tests {
             let mut cache = srv.cache.as_ref().unwrap().lock().unwrap();
             cache.put(
                 (
-                    "default".to_string(),
+                    "local".to_string(),
                     "cached.example.com".to_string(),
                     QTYPE_A,
                     None,
@@ -6107,6 +6113,37 @@ mod tests {
             fakeip.lookup_domain(IpAddr::V4(mapped_ip)).as_deref(),
             Some("stay.example.com")
         );
+    }
+
+    #[test]
+    fn detoured_servers_of_every_remote_type_skip_the_domain_resolver() {
+        for kind in ["udp", "tcp", "tls", "https", "quic", "h3"] {
+            let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+                "servers": [
+                    {"type": "udp", "tag": "a", "server": "1.1.1.1"},
+                    {"type": kind, "tag": "d", "server": "dns.example", "detour": "s"}
+                ]
+            }))
+            .unwrap();
+            assert!(DnsServer::from_config(&cfg, None, None).is_ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn without_servers_the_fallback_is_the_system_resolver_tagged_local() {
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "rules": [{"domain": ["a.example"], "server": "local"}]
+        }))
+        .unwrap();
+        for srv in [
+            DnsServer::from_config(&cfg, None, None).unwrap(),
+            DnsServer::default_for_hijack(None, None),
+        ] {
+            assert_eq!(srv.servers.len(), 1);
+            assert_eq!(srv.servers[0].tag, "local");
+            assert!(matches!(srv.servers[0].upstream, DnsUpstream::Local));
+            assert_eq!(srv.servers_by_tag.get("local"), Some(&0));
+        }
     }
 
     #[test]

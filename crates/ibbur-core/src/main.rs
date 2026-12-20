@@ -344,6 +344,12 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         if let Some(e) = ibbur_proto::keys::unknown_key(&raw) {
             bail!("decode config at {}: {e}", path.display());
         }
+        if let Some(at) = val.as_object().and_then(empty_domain_resolver_at) {
+            bail!(
+                "decode config at {}: {at}: empty domain_resolver.server",
+                path.display()
+            );
+        }
         let mut val = val;
         ibbur_proto::keys::prune_empty(&mut val);
         for hit in ibbur_proto::keys::mark_unmodelled_rules(&mut val) {
@@ -381,12 +387,70 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
                 })?;
             }
         }
+        http_clients_of(&obj)
+            .map_err(|e| anyhow::anyhow!("decode config at {}: {e}", path.display()))?;
         merge_config_object(&mut merged, obj);
     }
+    http_clients_of(&merged).map_err(|e| anyhow::anyhow!("unmarshal merged config: {e}"))?;
     let cfg: Config =
         serde_json::from_value(Value::Object(merged)).context("failed to deserialize config")?;
     cfg.validate()?;
     Ok(cfg)
+}
+
+fn http_clients_of(obj: &Map<String, Value>) -> Result<()> {
+    let clients: Vec<ibbur_proto::config::HttpClientConfig> = obj
+        .get("http_clients")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    ibbur_proto::config::check_http_clients(&clients)
+}
+
+fn empty_domain_resolver_at(obj: &Map<String, Value>) -> Option<String> {
+    let bad = |v: Option<&Value>, strict: bool| {
+        v.and_then(Value::as_object).is_some_and(|o| {
+            (strict || !ibbur_proto::keys::value_empty(&Value::Object(o.clone())))
+                && o.get("server")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+        })
+    };
+    let first = |list: Option<&Value>, nested: &[&str], strict: bool| {
+        list.and_then(Value::as_array)?.iter().position(|it| {
+            let holder = nested.iter().try_fold(it, |v, k| v.get(k));
+            bad(holder.and_then(|h| h.get("domain_resolver")), strict)
+        })
+    };
+    let route = obj.get("route");
+    for (list, path, strict) in [
+        (
+            obj.get("dns").and_then(|d| d.get("servers")),
+            "dns.servers",
+            false,
+        ),
+        (obj.get("endpoints"), "endpoints", false),
+        (obj.get("outbounds"), "outbounds", false),
+        (obj.get("http_clients"), "http_clients", true),
+    ] {
+        if let Some(i) = first(list, &[], strict) {
+            return Some(format!("{path}[{i}].domain_resolver"));
+        }
+    }
+    if let Some(i) = first(obj.get("outbounds"), &["realm", "http_client"], false) {
+        return Some(format!("outbounds[{i}].realm.http_client.domain_resolver"));
+    }
+    if bad(obj.get("ntp").and_then(|n| n.get("domain_resolver")), true) {
+        return Some("ntp.domain_resolver".to_string());
+    }
+    if bad(route.and_then(|r| r.get("default_domain_resolver")), true) {
+        return Some("route.default_domain_resolver".to_string());
+    }
+    first(
+        route.and_then(|r| r.get("rule_set")),
+        &["http_client"],
+        false,
+    )
+    .map(|i| format!("route.rule_set[{i}].http_client.domain_resolver"))
 }
 
 fn split_desync_strategy(v: &mut Value) {
@@ -950,6 +1014,23 @@ fn save_fakeip(store: Option<&ibbur_proto::cache_file::CacheFile>, pool: Option<
     }
 }
 
+fn start_dns_detours(cfg: &Config, outbounds: &OutboundRegistry) -> Result<()> {
+    for srv in cfg.dns.iter().flat_map(|d| &d.servers) {
+        let Some(kind) = ibbur_router::dns::dns_transport_kind(srv) else {
+            continue;
+        };
+        if let Some(detour) = srv.detour.as_deref().filter(|s| !s.is_empty())
+            && outbounds.get(detour).is_none()
+        {
+            bail!(
+                "start service: start dns-transport: start dns/{kind}[{}]: outbound detour not found: {detour}",
+                srv.tag
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn start_instance(
     cfg: Config,
     fakeip: Option<Arc<FakeIpPool>>,
@@ -963,6 +1044,11 @@ async fn start_instance(
 
     let router = Arc::new(Router::from_config(&cfg, fakeip.clone())?);
     let outbounds = OutboundRegistry::from_config(&cfg)?;
+
+    start_dns_detours(&cfg, &outbounds)?;
+    cfg.start_http_clients(ibbur_proto::config::deprecated_feature_enabled(
+        "MISSING_DOMAIN_RESOLVER",
+    ))?;
     let stats = StatsRegistry::new();
 
     let mut bg_tasks = Vec::new();
@@ -1518,6 +1604,105 @@ mod tests {
     }
 
     #[test]
+    fn http_client_tags_fail_at_decode_per_file_and_after_merge() {
+        let (dir, err) = load_err(
+            "hc1",
+            &[("00-a.json", r#"{"http_clients":[{"tag":"a"},{"tag":"a"}]}"#)],
+        );
+        assert_eq!(
+            err,
+            format!(
+                "decode config at {}: duplicate http client tag: a",
+                dir.join("00-a.json").display()
+            )
+        );
+        let (dir, err) = load_err(
+            "hc2",
+            &[("00-a.json", r#"{"http_clients":[{"tag":"a"},{}]}"#)],
+        );
+        assert_eq!(
+            err,
+            format!(
+                "decode config at {}: missing http client tag",
+                dir.join("00-a.json").display()
+            )
+        );
+        let (_, err) = load_err(
+            "hc3",
+            &[
+                ("00-a.json", r#"{"http_clients":[{"tag":"a"}]}"#),
+                ("10-b.json", r#"{"http_clients":[{"tag":"a"}]}"#),
+            ],
+        );
+        assert_eq!(err, "unmarshal merged config: duplicate http client tag: a");
+    }
+
+    #[test]
+    fn an_empty_domain_resolver_object_is_fine_in_dial_fields() {
+        let dir = std::env::temp_dir().join(format!("ibbur-dr-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("00-a.json");
+        std::fs::write(
+            &f,
+            r#"{"outbounds":[{"type":"direct","tag":"d","domain_resolver":{"tcp":[{}]}}],"dns":{"servers":[{"type":"udp","tag":"x","server":"1.1.1.1","domain_resolver":{}}]},"route":{"rule_set":[{"type":"remote","tag":"r","url":"https://a/b.srs","http_client":{"domain_resolver":{"a":[[]],"ech":{"config":[]}}}}]}}"#,
+        )
+        .unwrap();
+        assert!(load_config_files(&[f]).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_object_domain_resolver_needs_a_server_at_decode() {
+        for (body, path) in [
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"d","domain_resolver":{"server":"","strategy":"ipv4_only"}}]}"#,
+                "outbounds[0].domain_resolver",
+            ),
+            (
+                r#"{"route":{"default_domain_resolver":{"server":""}}}"#,
+                "route.default_domain_resolver",
+            ),
+            (
+                r#"{"dns":{"servers":[{"type":"udp","tag":"x","server":"a.com","domain_resolver":{"server":""}}]}}"#,
+                "dns.servers[0].domain_resolver",
+            ),
+            (
+                r#"{"endpoints":[{"type":"wireguard","tag":"w","domain_resolver":{"strategy":"ipv4_only"}}]}"#,
+                "endpoints[0].domain_resolver",
+            ),
+            (
+                r#"{"route":{"default_domain_resolver":{}}}"#,
+                "route.default_domain_resolver",
+            ),
+            (
+                r#"{"http_clients":[{"tag":"h","domain_resolver":{}}]}"#,
+                "http_clients[0].domain_resolver",
+            ),
+            (
+                r#"{"ntp":{"enabled":true,"server":"time.example","domain_resolver":{}}}"#,
+                "ntp.domain_resolver",
+            ),
+            (
+                r#"{"route":{"rule_set":[{"type":"remote","tag":"r","url":"https://a/b.srs","http_client":{"domain_resolver":{"server":""}}}]}}"#,
+                "route.rule_set[0].http_client.domain_resolver",
+            ),
+            (
+                r#"{"outbounds":[{"type":"hysteria2","tag":"h","password":"p","tls":{"enabled":true},"realm":{"server_url":"https://r.example","realm_id":"x","http_client":{"domain_resolver":{"server":""}}}}]}"#,
+                "outbounds[0].realm.http_client.domain_resolver",
+            ),
+        ] {
+            let (dir, err) = load_err("dr", &[("00-a.json", body)]);
+            assert_eq!(
+                err,
+                format!(
+                    "decode config at {}: {path}: empty domain_resolver.server",
+                    dir.join("00-a.json").display()
+                )
+            );
+        }
+    }
+
+    #[test]
     fn mistyped_outbound_field_is_attributed_to_file_and_local_index() {
         let (dir, err) = load_err(
             "field",
@@ -1995,6 +2180,81 @@ mod tests {
             Some("real")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn starting_fails_on_an_unknown_dns_detour_with_the_reference_text() {
+        let cfg = Config::from_json_str(
+            r#"{"outbounds":[{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1}],"dns":{"servers":[{"type":"udp","tag":"ok","server":"1.1.1.1","detour":"s"},{"type":"tls","tag":"d","server":"1.1.1.1","detour":"X"}]}}"#,
+        )
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        assert_eq!(
+            start_dns_detours(&cfg, &reg).unwrap_err().to_string(),
+            "start service: start dns-transport: start dns/tls[d]: outbound detour not found: X"
+        );
+        let fine = Config::from_json_str(
+            r#"{"outbounds":[{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1}],"dns":{"servers":[{"type":"udp","tag":"ok","server":"1.1.1.1","detour":"s"}]}}"#,
+        )
+        .unwrap();
+        assert!(start_dns_detours(&fine, &OutboundRegistry::from_config(&fine).unwrap()).is_ok());
+        let local = Config::from_json_str(
+            r#"{"route":{"default_domain_resolver":"l"},"dns":{"servers":[{"type":"local","tag":"l","detour":"X"},{"type":"fakeip","tag":"f","inet4_range":"198.18.0.0/15","detour":"X"}]}}"#,
+        )
+        .unwrap();
+        assert!(start_dns_detours(&local, &OutboundRegistry::from_config(&local).unwrap()).is_ok());
+        for kind in ["tcp", "https", "quic", "h3"] {
+            let cfg = Config::from_json_str(&format!(
+                r#"{{"route":{{"default_domain_resolver":"q"}},"dns":{{"servers":[{{"type":"{kind}","tag":"q","server":"1.1.1.1","detour":"X"}}]}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                start_dns_detours(&cfg, &OutboundRegistry::from_config(&cfg).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "start service: start dns-transport: start dns/{kind}[q]: outbound detour not found: X"
+                )
+            );
+        }
+        for (srv, kind) in [
+            (
+                r#"{"tag":"q","address":"tls://1.1.1.1","detour":"X"}"#,
+                "tls",
+            ),
+            (
+                r#"{"tag":"q","type":"doq","server":"1.1.1.1","detour":"X"}"#,
+                "quic",
+            ),
+            (
+                r#"{"tag":"q","type":"UDP","server":"1.1.1.1","detour":"X"}"#,
+                "udp",
+            ),
+        ] {
+            let cfg: Config = serde_json::from_str(&format!(
+                r#"{{"route":{{"default_domain_resolver":"q"}},"dns":{{"servers":[{srv}]}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                start_dns_detours(&cfg, &OutboundRegistry::from_config(&cfg).unwrap())
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "start service: start dns-transport: start dns/{kind}[q]: outbound detour not found: X"
+                ),
+                "{srv}"
+            );
+        }
+        let spaced = Config::from_json_str(
+            r#"{"outbounds":[{"type":"socks","tag":"s","server":"127.0.0.1","server_port":1}],"dns":{"servers":[{"type":"tls","tag":"q","server":"1.1.1.1","detour":" s"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            start_dns_detours(&spaced, &OutboundRegistry::from_config(&spaced).unwrap())
+                .unwrap_err()
+                .to_string(),
+            "start service: start dns-transport: start dns/tls[q]: outbound detour not found:  s"
+        );
     }
 
     #[test]

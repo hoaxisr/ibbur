@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -227,6 +227,73 @@ pub struct HttpClientConfig {
     pub tag: String,
     #[serde(default)]
     pub detour: Option<String>,
+    #[serde(default)]
+    pub domain_resolver: Option<DomainResolverField>,
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn go_zero_field(key: &str, v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let duration = matches!(
+        key,
+        "connect_timeout"
+            | "tcp_keep_alive"
+            | "tcp_keep_alive_interval"
+            | "fallback_delay"
+            | "idle_timeout"
+            | "keep_alive_period"
+    );
+    match v {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ if matches!(
+            key,
+            "tls"
+                | "udp_fragment"
+                | "stream_receive_window"
+                | "connection_receive_window"
+                | "inet4_bind_address"
+                | "inet6_bind_address"
+                | "network_strategy"
+                | "finalmask"
+        ) =>
+        {
+            false
+        }
+        Value::Bool(b) => !b,
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        Value::String(s) if duration => {
+            crate::duration::parse_go_duration_strict(s.trim_start_matches('-'), key)
+                .is_ok_and(|d| d.is_zero())
+        }
+        Value::String(s) if key == "routing_mark" => {
+            let digits = ["0x", "0X", "0b", "0B", "0o", "0O"]
+                .iter()
+                .find_map(|p| s.strip_prefix(p))
+                .unwrap_or(s);
+            digits.bytes().all(|b| b == b'0' || b == b'_')
+        }
+        Value::String(s) if key == "domain_strategy" => s.is_empty() || s == "as_is",
+        Value::String(s) => {
+            s.is_empty() && !matches!(key, "network_type" | "fallback_network_type")
+        }
+    }
+}
+
+impl HttpClientRef {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Tag(t) => t.is_empty(),
+            Self::Inline(c) => {
+                c.tag.is_empty()
+                    && c.detour.as_deref().is_none_or(str::is_empty)
+                    && c.domain_resolver.is_none()
+                    && c.extra.iter().all(|(k, v)| go_zero_field(k, v))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2634,6 +2701,145 @@ impl OutboundConfig {
     }
 }
 
+pub fn check_http_clients(clients: &[HttpClientConfig]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for client in clients {
+        if client.tag.is_empty() {
+            bail!("missing http client tag");
+        }
+        if !seen.insert(client.tag.as_str()) {
+            bail!("duplicate http client tag: {}", client.tag);
+        }
+    }
+    Ok(())
+}
+
+fn host_is_domain(h: &str) -> bool {
+    let h = h
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(h);
+    crate::addr::parse_zoned_ip(h).is_none()
+}
+
+fn go_split_host(s: &str) -> Option<&str> {
+    let colon = s.rfind(':')?;
+    let (host, after_open, after_close) = if s.starts_with('[') {
+        let end = s.find(']')?;
+        if end + 1 != colon {
+            return None;
+        }
+        (&s[1..end], 1, end + 1)
+    } else {
+        let host = &s[..colon];
+        if host.contains(':') {
+            return None;
+        }
+        (host, 0, colon + 1)
+    };
+    if s[after_open..].contains('[') || s[after_close..].contains(']') {
+        return None;
+    }
+    Some(host)
+}
+
+fn socksaddr_is_domain(s: &str) -> bool {
+    let host = go_split_host(s).unwrap_or(s);
+    !host.is_empty() && host_is_domain(host)
+}
+
+fn client_dial(
+    detour: Option<&str>,
+    resolver: Option<&str>,
+    dns_tags: &HashSet<&str>,
+) -> std::result::Result<bool, String> {
+    match resolver.filter(|t| !t.is_empty()) {
+        Some(t) if !dns_tags.contains(t) => Err(format!("domain resolver not found: {t}")),
+        Some(_) => Ok(false),
+        None => Ok(detour.is_none_or(str::is_empty)),
+    }
+}
+
+fn shared_client_dial(
+    c: &HttpClientConfig,
+    dns_tags: &HashSet<&str>,
+) -> std::result::Result<bool, String> {
+    client_dial(
+        c.detour.as_deref(),
+        c.domain_resolver.as_ref().and_then(|r| r.server()),
+        dns_tags,
+    )
+    .map_err(|e| format!("create shared http_client[{}]: {e}", c.tag))
+}
+
+fn deprecation(allowed: bool) -> Result<()> {
+    if !allowed {
+        eprintln!("ERROR[0000] {MISSING_DOMAIN_RESOLVER_DEPRECATED}");
+        bail!(
+            "to continuing using this feature, set environment variable ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true"
+        );
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| eprintln!("WARN[0000] {MISSING_DOMAIN_RESOLVER_DEPRECATED}"));
+    Ok(())
+}
+
+fn stun_is_domain(ob: &OutboundConfig) -> bool {
+    ob.outbound_type == "hysteria2"
+        && ob
+            .realm
+            .as_ref()
+            .is_some_and(|r| r.stun_servers.0.iter().any(|s| socksaddr_is_domain(s)))
+}
+
+fn dialer_resolves_domains(ob: &OutboundConfig) -> bool {
+    let server_is_domain = || {
+        ob.server
+            .as_deref()
+            .is_some_and(|h| !h.is_empty() && host_is_domain(h))
+    };
+    let (remote_is_domain, resolver_on_detour) = match ob.outbound_type.as_str() {
+        "direct" | "desync" | "desync2" => (true, false),
+        "naive" => (true, true),
+        "hysteria2" => (server_is_domain() || stun_is_domain(ob), stun_is_domain(ob)),
+        "selector" | "urltest" | "fallback" | "block" | "dns" | "masque" => (false, false),
+        _ => (server_is_domain(), false),
+    };
+    remote_is_domain
+        && (resolver_on_detour || ob.detour.as_deref().is_none_or(str::is_empty))
+        && ob
+            .domain_resolver
+            .as_ref()
+            .and_then(|r| r.server())
+            .is_none()
+}
+
+fn endpoint_resolves_domains(ep: &EndpointConfig) -> bool {
+    let remote_is_domain = match ep.endpoint_type.as_str() {
+        "wireguard" | "awg" => ep
+            .peers
+            .iter()
+            .any(|p| host_is_domain(p.address.as_deref().unwrap_or(""))),
+        _ => false,
+    };
+    remote_is_domain
+        && ep
+            .domain_resolver
+            .as_ref()
+            .and_then(|r| r.server())
+            .is_none()
+}
+
+const MISSING_DOMAIN_RESOLVER_DEPRECATED: &str = "missing `route.default_domain_resolver` or `domain_resolver` in dial fields is deprecated in sing-box 1.12.0 and will be removed in sing-box 1.14.0, checkout documentation for migration: https://sing-box.sagernet.org/migration/#migrate-outbound-dns-rule-items-to-domain-resolver";
+
+fn go_parse_bool_true(v: &str) -> bool {
+    matches!(v, "1" | "t" | "T" | "TRUE" | "true" | "True")
+}
+
+pub fn deprecated_feature_enabled(name: &str) -> bool {
+    std::env::var(format!("ENABLE_DEPRECATED_{name}")).is_ok_and(|v| go_parse_bool_true(&v))
+}
+
 impl Config {
     pub fn from_json_str(s: &str) -> Result<Self> {
         let cfg: Config = serde_json::from_str(s)?;
@@ -2641,8 +2847,193 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn uses_fallback_direct(&self) -> bool {
+        self.outbounds.is_empty() && self.route_final().is_none()
+    }
+
+    pub fn default_outbound_tag(&self) -> String {
+        self.route_final()
+            .or_else(|| self.outbounds.first().map(|o| o.tag.as_str()))
+            .unwrap_or("direct")
+            .to_string()
+    }
+
+    pub fn route_final(&self) -> Option<&str> {
+        self.route
+            .as_ref()
+            .and_then(|r| r.final_outbound.as_deref())
+            .filter(|f| !f.is_empty())
+    }
+
+    fn needs_domain_resolver(&self) -> bool {
+        self.route
+            .as_ref()
+            .and_then(|r| r.default_domain_resolver.as_ref())
+            .and_then(|r| r.server())
+            .is_none()
+            && self.dns.as_ref().map_or(0, |d| d.servers.len()) >= 2
+    }
+
+    fn dns_tags(&self) -> HashSet<&str> {
+        self.dns
+            .iter()
+            .flat_map(|d| &d.servers)
+            .map(|s| s.tag.as_str())
+            .collect()
+    }
+
+    pub fn start_http_clients(&self, deprecated_allowed: bool) -> Result<()> {
+        let needed = self.needs_domain_resolver();
+        let dns_tags = self.dns_tags();
+        let shared = |t: &str| self.http_clients.iter().find(|c| c.tag == t);
+        let default_unknown = self
+            .route
+            .as_ref()
+            .and_then(|r| r.default_domain_resolver.as_ref())
+            .and_then(|r| r.server())
+            .filter(|t| !dns_tags.contains(t));
+        let fallback = |prefix: &str| -> Result<()> {
+            if let Some(z) = default_unknown {
+                bail!("{prefix}default domain resolver not found: {z}");
+            }
+            if needed {
+                deprecation(deprecated_allowed)?;
+            }
+            Ok(())
+        };
+        let check = |c: &HttpClientConfig, prefix: &str| -> Result<()> {
+            match shared_client_dial(c, &dns_tags) {
+                Err(e) => bail!("{prefix}{e}"),
+                Ok(true) => fallback(&format!("{prefix}create shared http_client[{}]: ", c.tag)),
+                Ok(false) => Ok(()),
+            }
+        };
+        let route = self.route.as_ref();
+        let prefix = "start service: start http-client: resolve default http client: ";
+        let default = match route
+            .and_then(|r| r.default_http_client.as_deref())
+            .filter(|t| !t.is_empty())
+        {
+            Some(t) => {
+                Some(shared(t).ok_or_else(|| anyhow!("{prefix}http_client not found: {t}"))?)
+            }
+            None => self.http_clients.first(),
+        };
+        if let Some(c) = default {
+            check(c, prefix)?;
+        }
+        for (i, rs) in route.iter().flat_map(|r| &r.rule_set).enumerate() {
+            let Some(hc) = rs.http_client.as_ref().filter(|h| !h.is_empty()) else {
+                continue;
+            };
+            if rs.source_type != "remote" {
+                continue;
+            }
+            let prefix = format!(
+                "start service: start router: initialize rule-set[{i}]: create rule-set http client: "
+            );
+            if rs.download_detour.as_deref().is_some_and(|d| !d.is_empty()) {
+                bail!("{prefix}http_client is conflict with deprecated download_detour field");
+            }
+            match hc {
+                HttpClientRef::Tag(t) => {
+                    let c =
+                        shared(t).ok_or_else(|| anyhow!("{prefix}http_client not found: {t}"))?;
+                    check(c, &prefix)?;
+                }
+                HttpClientRef::Inline(c) => match client_dial(
+                    c.detour.as_deref(),
+                    c.domain_resolver.as_ref().and_then(|r| r.server()),
+                    &dns_tags,
+                ) {
+                    Err(e) => bail!("{prefix}{e}"),
+                    Ok(true) => fallback(&prefix)?,
+                    Ok(false) => {}
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn realm_client_dial(
+        &self,
+        i: usize,
+        ob: &OutboundConfig,
+        dns_tags: &HashSet<&str>,
+    ) -> Result<Option<(String, bool)>> {
+        let Some(realm) = ob
+            .realm
+            .as_ref()
+            .filter(|_| ob.outbound_type == "hysteria2")
+        else {
+            return Ok(None);
+        };
+        let ctx = |e: String| anyhow!("initialize outbound[{i}]: create realm http client: {e}");
+        if let Some(serde_json::Value::String(t)) = &realm.http_client
+            && !t.is_empty()
+        {
+            let c = self
+                .http_clients
+                .iter()
+                .find(|c| c.tag == *t)
+                .ok_or_else(|| ctx(format!("http_client not found: {t}")))?;
+            let dial = shared_client_dial(c, dns_tags).map_err(ctx)?;
+            return Ok(Some((format!("create shared http_client[{t}]: "), dial)));
+        }
+        let hc = realm.http_client.clone().unwrap_or_default();
+        let resolver = match hc.get("domain_resolver") {
+            Some(serde_json::Value::String(t)) => Some(t.as_str()),
+            Some(v) => v.get("server").and_then(|t| t.as_str()),
+            None => None,
+        };
+        let dial = client_dial(
+            hc.get("detour").and_then(|t| t.as_str()),
+            resolver,
+            dns_tags,
+        )
+        .map_err(ctx)?;
+        Ok(Some((String::new(), dial)))
+    }
+
+    pub fn check_domain_resolvers(&self, deprecated_allowed: bool) -> Result<bool> {
+        let needed = self.needs_domain_resolver();
+        let dns_tags = self.dns_tags();
+        let mut reported = false;
+        let mut report = || -> Result<()> {
+            if needed {
+                deprecation(deprecated_allowed)?;
+                reported = true;
+            }
+            Ok(())
+        };
+        if self.endpoints.iter().any(endpoint_resolves_domains) {
+            report()?;
+        }
+        for (i, ob) in self.outbounds.iter().enumerate() {
+            if dialer_resolves_domains(ob) {
+                if needed && (ob.outbound_type == "naive" || stun_is_domain(ob)) {
+                    bail!(
+                        "initialize outbound[{i}]: missing domain resolver for domain server address"
+                    );
+                }
+                report()?;
+            }
+            if let Some((_, true)) = self.realm_client_dial(i, ob, &dns_tags)? {
+                report()?;
+            }
+        }
+        if self.uses_fallback_direct() {
+            report()?;
+        }
+        Ok(reported)
+    }
+
     pub fn validate(&self) -> Result<()> {
+        check_http_clients(&self.http_clients)?;
         let mut outbound_tags = HashSet::new();
+        if self.uses_fallback_direct() {
+            outbound_tags.insert("direct");
+        }
         for ob in &self.outbounds {
             if ob.tag.is_empty() {
                 bail!("outbound of type '{}' has empty tag", ob.outbound_type);
@@ -2827,40 +3218,6 @@ impl Config {
                         forwarding_dns_tags.insert(tag);
                     }
                 }
-                if let Some(detour) = srv
-                    .detour
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let is_quic_dns = srv
-                        .server_type
-                        .as_deref()
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .is_some_and(|t| matches!(t.as_str(), "quic" | "doq" | "h3" | "doh3"))
-                        || srv
-                            .address
-                            .as_deref()
-                            .or(srv.server.as_deref())
-                            .map(str::trim)
-                            .is_some_and(|a| {
-                                let low = a.to_ascii_lowercase();
-                                low.starts_with("quic://") || low.starts_with("h3://")
-                            });
-                    if is_quic_dns {
-                        bail!(
-                            "dns server '{}' (DoQ/DoH3) does not support detour",
-                            srv.tag
-                        );
-                    }
-                    if !outbound_tags.contains(detour) {
-                        bail!(
-                            "dns server '{}' detour references unknown outbound '{}'",
-                            srv.tag,
-                            detour
-                        );
-                    }
-                }
                 if let Some(cs) = srv
                     .client_subnet
                     .as_deref()
@@ -2896,26 +3253,25 @@ impl Config {
                     })?;
                 }
             }
-            if !dns.servers.is_empty() {
-                if let Some(fin) = dns
-                    .final_server
+            if let Some(fin) = dns
+                .final_server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !dns_server_tags.contains(fin)
+            {
+                bail!("dns.final references unknown dns server '{}'", fin);
+            }
+            for rule in &dns.rules {
+                if let Some(srv) = rule
+                    .server
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    && !dns_server_tags.contains(fin)
+                    && !dns_server_tags.contains(srv)
+                    && !(dns.servers.is_empty() && rule.server.as_deref() == Some("local"))
                 {
-                    bail!("dns.final references unknown dns server '{}'", fin);
-                }
-                for rule in &dns.rules {
-                    if let Some(srv) = rule
-                        .server
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && !dns_server_tags.contains(srv)
-                    {
-                        bail!("dns rule references unknown dns server '{}'", srv);
-                    }
+                    bail!("dns rule references unknown dns server '{}'", srv);
                 }
             }
         }
@@ -2955,52 +3311,35 @@ impl Config {
             .and_then(|r| r.server())
         {
             if !dns_server_tags.contains(dr_tag) {
-                let resolves = |ob: &OutboundConfig| {
-                    let remote_is_domain = match ob.outbound_type.as_str() {
-                        "direct" | "naive" => true,
-                        _ => ob.server.as_deref().is_some_and(|h| {
-                            !h.is_empty()
-                                && h.trim_start_matches('[')
-                                    .trim_end_matches(']')
-                                    .parse::<std::net::IpAddr>()
-                                    .is_err()
-                        }),
-                    };
-                    remote_is_domain
-                        && ob.detour.as_deref().is_none_or(str::is_empty)
-                        && ob
-                            .domain_resolver
-                            .as_ref()
-                            .and_then(|r| r.server())
-                            .is_none()
-                };
-                if let Some(i) = self.outbounds.iter().position(resolves) {
-                    bail!("initialize outbound[{i}]: default domain resolver not found: {dr_tag}");
+                if let Some(i) = self.endpoints.iter().position(endpoint_resolves_domains) {
+                    bail!("initialize endpoint[{i}]: default domain resolver not found: {dr_tag}");
                 }
-                if self.outbounds.is_empty()
-                    && self.endpoints.is_empty()
-                    && self
-                        .route
-                        .as_ref()
-                        .and_then(|r| r.final_outbound.as_deref())
-                        .is_none_or(str::is_empty)
-                {
+                let dns_tags = self.dns_tags();
+                for (i, ob) in self.outbounds.iter().enumerate() {
+                    if dialer_resolves_domains(ob) {
+                        bail!(
+                            "initialize outbound[{i}]: default domain resolver not found: {dr_tag}"
+                        );
+                    }
+                    if let Some((p, true)) = self.realm_client_dial(i, ob, &dns_tags)? {
+                        bail!(
+                            "initialize outbound[{i}]: create realm http client: {p}default domain resolver not found: {dr_tag}"
+                        );
+                    }
+                }
+                if self.uses_fallback_direct() {
                     bail!(
                         "create direct outbound for fallback: default domain resolver not found: {dr_tag}"
                     );
                 }
-                bail!(
-                    "route.default_domain_resolver references unknown dns server '{}'",
-                    dr_tag
-                );
-            }
-            if !forwarding_dns_tags.contains(dr_tag) {
+            } else if !forwarding_dns_tags.contains(dr_tag) {
                 bail!(
                     "route.default_domain_resolver '{}' must reference a forwarding DNS server (not fakeip/rcode)",
                     dr_tag
                 );
             }
         }
+        self.check_domain_resolvers(deprecated_feature_enabled("MISSING_DOMAIN_RESOLVER"))?;
 
         let mut inbound_tags = HashSet::new();
         for (i, ib) in self.inbounds.iter().enumerate() {
@@ -3010,16 +3349,7 @@ impl Config {
                 bail!("duplicate inbound tag '{}'", ib.tag);
             }
             match ib.inbound_type.as_str() {
-                "socks" | "socks5" | "http" | "mixed" | "tproxy" | "redirect" => {
-                    if ib.listen_port.unwrap_or(0) == 0 {
-                        bail!(
-                            "inbound '{}' ({}) missing listen_port",
-                            ib.tag,
-                            ib.inbound_type
-                        );
-                    }
-                }
-                "tun" => {}
+                "socks" | "socks5" | "http" | "mixed" | "tproxy" | "redirect" | "tun" => {}
                 other => {
                     bail!("unsupported inbound type '{}' (tag '{}')", other, ib.tag);
                 }
@@ -3027,8 +3357,8 @@ impl Config {
         }
 
         if let Some(route) = &self.route {
-            if let Some(fin) = &route.final_outbound
-                && !outbound_tags.contains(fin.as_str())
+            if let Some(fin) = self.route_final()
+                && !outbound_tags.contains(fin)
             {
                 bail!("route.final references unknown outbound '{}'", fin);
             }
@@ -3315,6 +3645,514 @@ mod tests {
     }
 
     #[test]
+    fn unknown_dns_final_or_rule_server_fails_without_any_dns_servers() {
+        let fin =
+            r#"{"dns": {"final": "my-dns"}, "outbounds": [{"type": "direct", "tag": "direct"}]}"#;
+        assert!(Config::from_json_str(fin).is_err());
+        let rule = r#"{"dns": {"rules": [{"domain": ["example.com"], "server": "dns-doh"}]}}"#;
+        assert!(Config::from_json_str(rule).is_err());
+    }
+
+    #[test]
+    fn rules_may_name_the_fallback_direct_only_when_nothing_else_is_configured() {
+        let rule = |extra: &str| {
+            format!(
+                r#"{{{extra}"route": {{"rules": [{{"inbound": ["a"], "outbound": "direct"}}]}}}}"#
+            )
+        };
+        assert!(Config::from_json_str(&rule("")).is_ok());
+        assert!(
+            Config::from_json_str(&rule(r#""outbounds": [{"type": "block", "tag": "b"}], "#))
+                .is_err()
+        );
+        let other = r#"{"route": {"rules": [{"inbound": ["a"], "outbound": "proxy"}]}}"#;
+        assert!(Config::from_json_str(other).is_err());
+    }
+
+    #[test]
+    fn an_unknown_dns_detour_passes_check_like_the_reference() {
+        let cfg =
+            r#"{"dns":{"servers":[{"type":"udp","tag":"d","server":"1.1.1.1","detour":"X"}]}}"#;
+        assert!(Config::from_json_str(cfg).is_ok());
+    }
+
+    #[test]
+    fn listening_inbounds_without_a_port_pass_check_like_the_reference() {
+        for kind in ["socks", "http", "mixed", "tproxy", "redirect"] {
+            let cfg = format!(r#"{{"inbounds":[{{"type":"{kind}","tag":"a"}}]}}"#);
+            assert!(Config::from_json_str(&cfg).is_ok(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_resolving_dialer_without_any_domain_resolver_fails_once_dns_has_two_servers() {
+        let two = r#""dns":{"servers":[{"tag":"a","type":"udp","server":"1.1.1.1"},{"tag":"b","type":"udp","server":"9.9.9.9"}]}"#;
+        let one = r#""dns":{"servers":[{"tag":"a","type":"udp","server":"1.1.1.1"}]}"#;
+        let err = |body: String| {
+            serde_json::from_str::<Config>(&format!("{{{body}}}"))
+                .unwrap()
+                .check_domain_resolvers(false)
+                .err()
+                .map(|e| e.to_string())
+        };
+        let msg = "to continuing using this feature, set environment variable ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true";
+        assert_eq!(err(two.to_string()).as_deref(), Some(msg));
+        assert_eq!(
+            err(format!(
+                r#"{two},"outbounds":[{{"type":"direct","tag":"d"}}]"#
+            ))
+            .as_deref(),
+            Some(msg)
+        );
+        assert_eq!(err(one.to_string()), None);
+        assert_eq!(
+            err(format!(
+                r#"{two},"outbounds":[{{"type":"direct","tag":"d","domain_resolver":"a"}}]"#
+            )),
+            None
+        );
+        assert_eq!(
+            err(format!(
+                r#"{two},"outbounds":[{{"type":"socks","tag":"s","server":"10.0.0.1","server_port":1}}]"#
+            )),
+            None
+        );
+        assert_eq!(
+            err(format!(
+                r#"{two},"route":{{"default_domain_resolver":"a"}}"#
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn http_clients_need_a_unique_tag() {
+        let err = |c: &str| {
+            Config::from_json_str(&format!(r#"{{"http_clients":{c}}}"#))
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(err(r#"[{"tag":"a"},{"tag":"b"}]"#), None);
+        assert_eq!(
+            err(r#"[{"tag":"a"},{"tag":"a"}]"#).as_deref(),
+            Some("duplicate http client tag: a")
+        );
+        assert_eq!(
+            err(r#"[{"tag":"a"},{}]"#).as_deref(),
+            Some("missing http client tag")
+        );
+    }
+
+    #[test]
+    fn the_fallback_direct_ignores_endpoints_and_an_empty_final() {
+        let wg = r#"{"type":"wireguard","tag":"wg","address":["10.0.0.2/32"],"private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCK3ESpwSt04=","peers":[{"address":"1.2.3.4","port":51820,"public_key":"Z1XXLsKYkYxuiYjJIkRvtIKFepCYHTgON+GwPq7SOV4=","allowed_ips":["0.0.0.0/0"]}]}"#;
+        let rule = r#""route":{"rules":[{"inbound":["a"],"outbound":"direct"}]}"#;
+        let endpoints_only = format!(r#"{{"endpoints":[{wg}],{rule}}}"#);
+        let cfg = Config::from_json_str(&endpoints_only).unwrap();
+        assert!(cfg.uses_fallback_direct());
+        assert_eq!(cfg.default_outbound_tag(), "direct");
+        let empty_final =
+            r#"{"route":{"final":"","rules":[{"inbound":["a"],"outbound":"direct"}]}}"#;
+        assert_eq!(
+            Config::from_json_str(empty_final)
+                .unwrap()
+                .default_outbound_tag(),
+            "direct"
+        );
+        let block = r#"{"outbounds":[{"type":"block","tag":"b"}],"route":{"final":""}}"#;
+        assert_eq!(
+            Config::from_json_str(block).unwrap().default_outbound_tag(),
+            "b"
+        );
+        let fin = r#"{"outbounds":[{"type":"block","tag":"b"},{"type":"block","tag":"c"}],"route":{"final":"c"}}"#;
+        assert_eq!(
+            Config::from_json_str(fin).unwrap().default_outbound_tag(),
+            "c"
+        );
+        let dr = format!(
+            r#"{{"endpoints":[{wg}],"dns":{{"servers":[{{"tag":"a","type":"udp","server":"1.1.1.1"}}]}},"route":{{"default_domain_resolver":"zz"}}}}"#
+        );
+        assert_eq!(
+            Config::from_json_str(&dr).unwrap_err().to_string(),
+            "create direct outbound for fallback: default domain resolver not found: zz"
+        );
+    }
+
+    #[test]
+    fn dns_rules_may_name_the_fallback_local_server_only_without_servers() {
+        let rule = r#"{"dns":{"rules":[{"domain":["a.com"],"server":"local"}]}}"#;
+        assert!(Config::from_json_str(rule).is_ok());
+        assert!(Config::from_json_str(&rule.replace("\"local\"", "\" local\"")).is_err());
+        assert!(Config::from_json_str(r#"{"dns":{"final":"local"}}"#).is_err());
+        let with = r#"{"dns":{"servers":[{"tag":"x","type":"udp","server":"1.1.1.1"}],"rules":[{"domain":["a.com"],"server":"local"}]}}"#;
+        assert!(Config::from_json_str(with).is_err());
+    }
+
+    #[test]
+    fn resolving_dialers_follow_the_reference_detour_and_endpoint_rules() {
+        let cfg = |body: &str| -> Config {
+            serde_json::from_str(&format!(
+                r#"{{"dns":{{"servers":[{{"tag":"a","type":"udp","server":"1.1.1.1"}},{{"tag":"b","type":"udp","server":"9.9.9.9"}}]}},{body}}}"#
+            ))
+            .unwrap()
+        };
+        let socks = r#"{"type":"socks","tag":"s","server":"10.0.0.1","server_port":1}"#;
+        let deprecated = "to continuing using this feature, set environment variable ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true";
+        let hard = |what: &str| {
+            format!("initialize {what}: missing domain resolver for domain server address")
+        };
+        let wg = |extra: &str, addr: &str| {
+            format!(r#"{{"type":"wireguard","tag":"wg"{extra},"peers":[{{"address":"{addr}"}}]}}"#)
+        };
+        let hy2 = |ob: &str, realm: &str| {
+            format!(
+                r#""outbounds":[{socks},{{"type":"hysteria2","tag":"h","password":"p","tls":{{"enabled":true}}{ob},"realm":{{"server_url":"https://r.example","realm_id":"x"{realm}}}}}]"#
+            )
+        };
+        let ok = || (Ok(false), Ok(false));
+        let warn = || (Err(deprecated.to_string()), Ok(true));
+        let fatal = |m: String| (Err(m.clone()), Err(m));
+        for (body, want) in [
+            (
+                format!(r#""outbounds":[{socks},{{"type":"desync","tag":"d"}}]"#),
+                warn(),
+            ),
+            (
+                format!(r#""outbounds":[{socks},{{"type":"desync2","tag":"d"}}]"#),
+                warn(),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks},{{"type":"naive","tag":"n","server":"n.example","server_port":443,"detour":"s"}}]"#
+                ),
+                fatal(hard("outbound[1]")),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks},{{"type":"masque","tag":"m","server":"m.example"}},{{"type":"naive","tag":"n","server":"1.2.3.4","server_port":443}}]"#
+                ),
+                fatal(hard("outbound[2]")),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks},{{"type":"desync","tag":"d"}},{{"type":"naive","tag":"n","server":"n.example","server_port":443}}]"#
+                ),
+                (Err(deprecated.to_string()), Err(hard("outbound[2]"))),
+            ),
+            (
+                r#""outbounds":[{"type":"desync","tag":"d"}],"endpoints":[{"type":"masque","tag":"m","server":"m.example"}]"#.to_string(),
+                warn(),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks},{{"type":"trojan","tag":"t","server":"t.example","server_port":443,"detour":"s"}}]"#
+                ),
+                ok(),
+            ),
+            (
+                r#""outbounds":[{"type":"socks","tag":"s","server":"fe80::1%eth0","server_port":1}]"#.to_string(),
+                ok(),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks}],"endpoints":[{}],"route":{{"final":"s"}}"#,
+                    wg("", "wg.example")
+                ),
+                warn(),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks}],"endpoints":[{}],"route":{{"final":"s"}}"#,
+                    wg(r#","detour":"s""#, "wg.example")
+                ),
+                warn(),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks}],"endpoints":[{}],"route":{{"final":"s"}}"#,
+                    wg(r#","detour":"s""#, "1.2.3.4")
+                ),
+                ok(),
+            ),
+            (
+                format!(
+                    r#""outbounds":[{socks}],"endpoints":[{}],"route":{{"final":"s"}}"#,
+                    wg(r#","domain_resolver":"a""#, "wg.example")
+                ),
+                ok(),
+            ),
+            (format!(r#""endpoints":[{}]"#, wg("", "1.2.3.4")), warn()),
+            (format!(r#""outbounds":[{socks}]"#), ok()),
+            (hy2(r#","detour":"s""#, r#","stun_servers":["stun.example:3478"]"#), fatal(hard("outbound[1]"))),
+            (hy2("", r#","stun_servers":["stun.example:3478"],"http_client":{"detour":"s"}"#), fatal(hard("outbound[1]"))),
+            (hy2(r#","domain_resolver":"a""#, r#","stun_servers":["stun.example:3478"]"#), warn()),
+            (hy2("", r#","stun_servers":["1.2.3.4:3478"]"#), warn()),
+            (hy2("", r#","stun_servers":["[::1]:3478"]"#), warn()),
+            (hy2("", r#","stun_servers":["[[::1]]:3478"]"#), fatal(hard("outbound[1]"))),
+            (hy2("", r#","stun_servers":["[::1]:34:78"]"#), fatal(hard("outbound[1]"))),
+            (hy2("", r#","stun_servers":["[::1]:[3478"]"#), fatal(hard("outbound[1]"))),
+            (hy2("", r#","stun_servers":["[::1]:3478]"]"#), fatal(hard("outbound[1]"))),
+            (format!(r#"{},"http_clients":[{{"tag":"g","detour":"s"}}]"#, hy2("", r#","http_client":"""#)), warn()),
+            (format!(r#"{},"http_clients":[{{"tag":"g","detour":"s"}}]"#, hy2("", r#","http_client":"g""#)), ok()),
+            (format!(r#"{},"http_clients":[{{"tag":"k","detour":"s"}},{{"tag":"g"}}]"#, hy2("", r#","http_client":"g""#)), warn()),
+            (hy2("", r#","http_client":"g""#), fatal("initialize outbound[1]: create realm http client: http_client not found: g".to_string())),
+            (
+                format!(r#"{},"http_clients":[{{"tag":"g","detour":"s","domain_resolver":"zz"}}]"#, hy2("", r#","http_client":"g""#)),
+                fatal("initialize outbound[1]: create realm http client: create shared http_client[g]: domain resolver not found: zz".to_string()),
+            ),
+            (hy2(r#","domain_resolver":"a""#, ""), warn()),
+            (hy2("", r#","http_client":{"detour":"s"}"#), ok()),
+            (hy2("", r#","http_client":{"domain_resolver":"a"}"#), ok()),
+            (hy2("", r#","http_client":{"domain_resolver":"zz"}"#), fatal("initialize outbound[1]: create realm http client: domain resolver not found: zz".to_string())),
+        ] {
+            let c = cfg(&body);
+            let got = |allowed| c.check_domain_resolvers(allowed).map_err(|e| e.to_string());
+            assert_eq!((got(false), got(true)), want, "{body}");
+        }
+        let with_default = cfg(
+            r#""outbounds":[{"type":"desync","tag":"d"}],"route":{"default_domain_resolver":"a"}"#,
+        );
+        assert!(matches!(
+            with_default.check_domain_resolvers(false),
+            Ok(false)
+        ));
+        let unknown_default = |realm: &str, clients: &str| {
+            Config::from_json_str(&format!(
+                r#"{{"dns":{{"servers":[{{"tag":"a","type":"udp","server":"1.1.1.1"}}]}},"http_clients":[{clients}],"route":{{"default_domain_resolver":"zz"}},"outbounds":[{{"type":"socks","tag":"s","server":"10.0.0.1","server_port":1}},{{"type":"hysteria2","tag":"h","password":"p","tls":{{"enabled":true}},"realm":{{"server_url":"https://r.example","realm_id":"x"{realm}}}}}]}}"#
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        assert_eq!(
+            unknown_default(r#","http_client":"g""#, r#"{"tag":"g"}"#),
+            "initialize outbound[1]: create realm http client: create shared http_client[g]: default domain resolver not found: zz"
+        );
+        assert_eq!(
+            unknown_default("", r#"{"tag":"g","detour":"s"}"#),
+            "initialize outbound[1]: create realm http client: default domain resolver not found: zz"
+        );
+        assert_eq!(
+            unknown_default(r#","http_client":"q""#, r#"{"tag":"g"}"#),
+            "initialize outbound[1]: create realm http client: http_client not found: q"
+        );
+        let one_dns: Config = serde_json::from_str(r#"{"outbounds":[{"type":"hysteria2","tag":"h","password":"p","tls":{"enabled":true},"realm":{"server_url":"https://r.example","realm_id":"x","http_client":{"domain_resolver":"zz"}}}]}"#).unwrap();
+        assert_eq!(
+            one_dns
+                .check_domain_resolvers(true)
+                .unwrap_err()
+                .to_string(),
+            "initialize outbound[0]: create realm http client: domain resolver not found: zz"
+        );
+        let two = r#"{"tag":"a","type":"udp","server":"1.1.1.1"},{"tag":"b","type":"udp","server":"9.9.9.9"}"#;
+        let one = r#"{"tag":"a","type":"udp","server":"1.1.1.1"}"#;
+        let start = |servers: &str, body: &str| {
+            serde_json::from_str::<Config>(&format!(
+                r#"{{"dns":{{"servers":[{servers}]}},{body}}}"#
+            ))
+            .unwrap()
+            .start_http_clients(false)
+            .map_err(|e| e.to_string())
+        };
+        let rs = |hc: &str| {
+            format!(
+                r#""route":{{"rule_set":[{{"type":"remote","tag":"r","url":"https://a/x.srs","http_client":"{hc}"}}]}}"#
+            )
+        };
+        let deprecated = Err("to continuing using this feature, set environment variable ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true".to_string());
+        let rs1 = |extra: &str| {
+            format!(
+                r#""route":{{"rule_set":[{{"type":"local","tag":"l","path":"/l.srs"}},{{"type":"remote","tag":"r","url":"https://a/x.srs"{extra}}}]}}"#
+            )
+        };
+        let at1 = |e: &str| {
+            Err(format!(
+                "start service: start router: initialize rule-set[1]: create rule-set http client: {e}"
+            ))
+        };
+        for (servers, body, want) in [
+            (two, r#""http_clients":[{"tag":"g","detour":"s"},{"tag":"h"}]"#.to_string(), Ok(())),
+            (two, r#""http_clients":[{"tag":"h"},{"tag":"g","detour":"s"}],"route":{"default_http_client":"g"}"#.to_string(), Ok(())),
+            (two, format!(r#""http_clients":[{{"tag":"h","detour":"s"}},{{"tag":"k"}}],{}"#, rs("h")), Ok(())),
+            (two, r#""http_clients":[{"tag":"h"},{"tag":"g","detour":"s"}]"#.to_string(), deprecated.clone()),
+            (two, format!(r#""http_clients":[{{"tag":"k","detour":"s"}},{{"tag":"h"}}],{}"#, rs("h")), deprecated.clone()),
+            (two, r#""http_clients":[{"tag":"h","domain_resolver":"a"}]"#.to_string(), Ok(())),
+            (one, r#""http_clients":[{"tag":"h"}]"#.to_string(), Ok(())),
+            (
+                one,
+                r#""http_clients":[{"tag":"h","detour":"s"}],"route":{"default_http_client":"zz"}"#.to_string(),
+                Err("start service: start http-client: resolve default http client: http_client not found: zz".to_string()),
+            ),
+            (
+                one,
+                r#""http_clients":[{"tag":"h","detour":"s","domain_resolver":"zz"}]"#.to_string(),
+                Err("start service: start http-client: resolve default http client: create shared http_client[h]: domain resolver not found: zz".to_string()),
+            ),
+            (
+                one,
+                format!(r#""http_clients":[{{"tag":"k","detour":"s"}},{{"tag":"h","detour":"s","domain_resolver":"zz"}}],{}"#, rs("h")),
+                Err("start service: start router: initialize rule-set[0]: create rule-set http client: create shared http_client[h]: domain resolver not found: zz".to_string()),
+            ),
+            (
+                one,
+                rs("nope"),
+                Err("start service: start router: initialize rule-set[0]: create rule-set http client: http_client not found: nope".to_string()),
+            ),
+            (
+                one,
+                format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","download_detour":"s","http_client":"k""#)),
+                at1("http_client is conflict with deprecated download_detour field"),
+            ),
+            (one, rs1(r#","download_detour":"s","http_client":{"detour":"s"}"#), at1("http_client is conflict with deprecated download_detour field")),
+            (one, rs1(r#","download_detour":"s","http_client":{}"#), Ok(())),
+            (one, rs1(r#","http_client":{"detour":"s","domain_resolver":"zz"}"#), at1("domain resolver not found: zz")),
+            (two, rs1(r#","http_client":{"version":2}"#), deprecated.clone()),
+            (two, rs1(r#","http_client":{"domain_resolver":{"server":"a","strategy":"ipv4_only"}}"#), Ok(())),
+            (two, rs1(r#","http_client":{"detour":"s"}"#), Ok(())),
+            (one, format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","http_client":"""#)), Ok(())),
+            (one, rs1(r#","http_client":"nope""#), at1("http_client not found: nope")),
+            (two, format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","http_client":{"version":0}"#)), Ok(())),
+            (two, format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","http_client":{"tcp_fast_open":false}"#)), Ok(())),
+            (
+                one,
+                format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","http_client":{"connect_timeout":"0s"}"#))
+                    .replace(r#""route":{"#, r#""route":{"default_domain_resolver":"zz","#),
+                Ok(()),
+            ),
+            (one, format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","download_detour":"s","http_client":{"version":0}"#)), Ok(())),
+            (two, format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","http_client":{"udp_fragment":false}"#)), deprecated.clone()),
+            (
+                one,
+                r#""http_clients":[{"tag":"h"}],"route":{"default_domain_resolver":"zz"}"#.to_string(),
+                Err("start service: start http-client: resolve default http client: create shared http_client[h]: default domain resolver not found: zz".to_string()),
+            ),
+            (
+                one,
+                format!(r#""http_clients":[{{"tag":"k","detour":"s"}}],{}"#, rs1(r#","http_client":{"version":2}"#)).replace(r#""route":{"#, r#""route":{"default_domain_resolver":"zz","#),
+                at1("default domain resolver not found: zz"),
+            ),
+            (one, r#""http_clients":[{"tag":"h","detour":"s"}],"route":{"default_domain_resolver":"zz"}"#.to_string(), Ok(())),
+        ] {
+            assert_eq!(start(servers, &body), want, "{body}");
+        }
+        let one_server: Config = serde_json::from_str(r#"{"dns":{"servers":[{"tag":"a","type":"udp","server":"1.1.1.1"}]},"outbounds":[{"type":"naive","tag":"n","server":"n.example","server_port":443}]}"#).unwrap();
+        assert!(matches!(
+            one_server.check_domain_resolvers(false),
+            Ok(false)
+        ));
+    }
+
+    #[test]
+    fn only_a_balanced_bracket_pair_marks_an_ip_host() {
+        for h in ["1.2.3.4", "::1", "[::1]", "fe80::1%eth0", "[fe80::1%eth0]"] {
+            assert!(!host_is_domain(h), "{h}");
+        }
+        for h in ["a.example", "1.2.3.4]", "[1.2.3.4", "[[::1]]", "[1.2.3.4]x"] {
+            assert!(host_is_domain(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_default_domain_resolver_passes_until_something_needs_it() {
+        let socks = r#"{"type":"socks","tag":"s","server":"10.0.0.1","server_port":1}"#;
+        let wg = r#"{"type":"wireguard","tag":"w","address":["10.0.0.2/32"],"private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCK3ESpwSt04=","peers":[{"address":"1.2.3.4","port":1,"public_key":"Z1XXLsKYkYxuiYjJIkRvtIKFepCYHTgON+GwPq7SOV4=","allowed_ips":["0.0.0.0/0"]}]}"#;
+        let dns = r#""dns":{"servers":[{"tag":"a","type":"udp","server":"1.1.1.1"}]},"#;
+        for body in [
+            format!(r#"{{{dns}"outbounds":[{socks}],"route":{{"default_domain_resolver":"zz"}}}}"#),
+            format!(r#"{{"outbounds":[{socks}],"route":{{"default_domain_resolver":"zz"}}}}"#),
+            format!(
+                r#"{{{dns}"endpoints":[{wg}],"outbounds":[{socks}],"route":{{"default_domain_resolver":"zz"}}}}"#
+            ),
+        ] {
+            assert!(Config::from_json_str(&body).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn an_http_client_is_empty_like_go_reflect_is_zero() {
+        let parse = |v: &str| serde_json::from_str::<HttpClientRef>(v).unwrap();
+        for v in [
+            r#""""#,
+            "{}",
+            r#"{"detour":""}"#,
+            r#"{"version":0}"#,
+            r#"{"connect_timeout":"0s"}"#,
+            r#"{"idle_timeout":"0ms"}"#,
+            r#"{"routing_mark":"0"}"#,
+            r#"{"routing_mark":0}"#,
+            r#"{"engine":""}"#,
+            r#"{"tcp_fast_open":false}"#,
+            r#"{"headers":{}}"#,
+            r#"{"tls":{}}"#,
+            r#"{"udp_fragment":null}"#,
+            r#"{"network_type":[]}"#,
+            r#"{"idle_timeout":"-0s"}"#,
+            r#"{"connect_timeout":"+0"}"#,
+            r#"{"connect_timeout":".0s"}"#,
+            r#"{"fallback_delay":"0μs"}"#,
+            r#"{"tcp_keep_alive":"0.0000000001s"}"#,
+            r#"{"connect_timeout":"0h0m0s"}"#,
+            r#"{"routing_mark":"0x0"}"#,
+            r#"{"routing_mark":"0b0"}"#,
+            r#"{"routing_mark":"0O0"}"#,
+            r#"{"routing_mark":"0x_0"}"#,
+            r#"{"routing_mark":"000_0"}"#,
+            r#"{"domain_strategy":"as_is"}"#,
+            r#"{"domain_strategy":""}"#,
+            r#"{"version":0.0}"#,
+        ] {
+            assert!(parse(v).is_empty(), "{v}");
+        }
+        for v in [
+            r#""g""#,
+            r#"{"tag":"g"}"#,
+            r#"{"detour":"s"}"#,
+            r#"{"domain_resolver":""}"#,
+            r#"{"udp_fragment":false}"#,
+            r#"{"stream_receive_window":0}"#,
+            r#"{"tls":{"enabled":false}}"#,
+            r#"{"version":2}"#,
+            r#"{"headers":{"a":["b"]}}"#,
+            r#"{"connect_timeout":"1s"}"#,
+            r#"{"connect_timeout":"0.000000001s"}"#,
+            r#"{"engine":"0"}"#,
+            r#"{"bind_interface":"0s"}"#,
+            r#"{"netns":"0.0"}"#,
+            r#"{"protect_path":"0abc"}"#,
+            r#"{"network_type":""}"#,
+            r#"{"fallback_network_type":""}"#,
+            r#"{"routing_mark":"0x1"}"#,
+            r#"{"routing_mark":"0b1"}"#,
+            r#"{"connect_timeout":"0.0000000001h"}"#,
+            r#"{"domain_strategy":"prefer_ipv4"}"#,
+            r#"{"udp_fragment":true}"#,
+        ] {
+            assert!(!parse(v).is_empty(), "{v}");
+        }
+    }
+
+    #[test]
+    fn an_endpoint_is_blamed_first_for_an_unknown_default_domain_resolver() {
+        let wg = r#"{"type":"wireguard","tag":"w","address":["10.0.0.2/32"],"private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCK3ESpwSt04=","peers":[{"address":"wg.example","port":1,"public_key":"Z1XXLsKYkYxuiYjJIkRvtIKFepCYHTgON+GwPq7SOV4=","allowed_ips":["0.0.0.0/0"]}]}"#;
+        let body = format!(
+            r#"{{"endpoints":[{wg}],"outbounds":[{{"type":"direct","tag":"d"}}],"route":{{"default_domain_resolver":"zz"}}}}"#
+        );
+        assert_eq!(
+            Config::from_json_str(&body).unwrap_err().to_string(),
+            "initialize endpoint[0]: default domain resolver not found: zz"
+        );
+    }
+
+    #[test]
+    fn deprecated_feature_switches_parse_like_go_parse_bool() {
+        for v in ["1", "t", "T", "TRUE", "true", "True"] {
+            assert!(go_parse_bool_true(v), "{v}");
+        }
+        for v in ["", "0", "yes", "on", "tRUE", " true", "2"] {
+            assert!(!go_parse_bool_true(v), "{v}");
+        }
+    }
+
+    #[test]
     fn validates_new_outbounds_detour_cycles_and_dns_query_types() {
         let valid = r#"{
             "dns": {
@@ -3327,6 +4165,7 @@ mod tests {
                 ],
                 "final": "cf"
             },
+            "route": {"default_domain_resolver": "cf"},
             "outbounds": [
                 {"type": "direct", "tag": "direct"},
                 {"type": "socks", "tag": "hop", "server": "127.0.0.1", "server_port": 1080, "version": "5"},

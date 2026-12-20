@@ -84,7 +84,10 @@ fn detour_for(cfg: &Config, rs: &RuleSetConfig) -> Result<Option<String>> {
             .map(|c| c.detour.clone())
             .ok_or_else(|| anyhow!("http_client not found: {tag}"))
     };
-    match (&rs.http_client, rs.download_detour.as_deref()) {
+    match (
+        rs.http_client.as_ref().filter(|h| !h.is_empty()),
+        rs.download_detour.as_deref(),
+    ) {
         (Some(_), Some(d)) if !d.is_empty() => {
             bail!("http_client is conflict with deprecated download_detour field")
         }
@@ -93,16 +96,16 @@ fn detour_for(cfg: &Config, rs: &RuleSetConfig) -> Result<Option<String>> {
         (None, Some(d)) if !d.is_empty() => Ok(Some(d.to_string())),
         _ => {
             let route = cfg.route.as_ref();
-            if let Some(t) = route.and_then(|r| r.default_http_client.as_deref()) {
+            if let Some(t) = route
+                .and_then(|r| r.default_http_client.as_deref())
+                .filter(|t| !t.is_empty())
+            {
                 return from_client(t);
             }
             if let Some(c) = cfg.http_clients.first() {
                 return Ok(c.detour.clone());
             }
-            Ok(route
-                .and_then(|r| r.final_outbound.clone())
-                .or_else(|| cfg.outbounds.first().map(|o| o.tag.clone()))
-                .or_else(|| Some(String::new())))
+            Ok(Some(cfg.default_outbound_tag()))
         }
     }
 }
@@ -526,6 +529,40 @@ mod tests {
             ),
             Ok(Some("dd".into()))
         );
+        for (route, rs, want) in [
+            (
+                serde_json::json!({}),
+                serde_json::json!({"http_client": ""}),
+                Some("via-c1"),
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"http_client": {"version": 0, "connect_timeout": "0s", "routing_mark": "0"}}),
+                Some("via-c1"),
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"http_client": {"udp_fragment": false}}),
+                None,
+            ),
+            (
+                serde_json::json!({"default_http_client": ""}),
+                serde_json::json!({}),
+                Some("via-c1"),
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"http_client": {"tls": {}}, "download_detour": "dd"}),
+                Some("dd"),
+            ),
+            (
+                serde_json::json!({}),
+                serde_json::json!({"http_client": {"engine": ""}, "download_detour": "dd"}),
+                Some("dd"),
+            ),
+        ] {
+            assert_eq!(pick(route, rs.clone()), Ok(want.map(String::from)), "{rs}");
+        }
         assert_eq!(
             pick(
                 serde_json::json!({}),

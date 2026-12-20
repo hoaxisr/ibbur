@@ -642,13 +642,7 @@ pub struct Router {
 
 impl Router {
     pub fn from_config(cfg: &Config, fakeip: Option<Arc<FakeIpPool>>) -> Result<Self> {
-        let fallback_outbound = cfg
-            .route
-            .as_ref()
-            .and_then(|r| r.final_outbound.clone())
-            .or_else(|| cfg.outbounds.first().map(|o| o.tag.clone()))
-            .or_else(|| cfg.endpoints.first().map(|e| e.tag.clone()))
-            .unwrap_or_else(|| "direct".to_string());
+        let fallback_outbound = cfg.default_outbound_tag();
 
         let route_cfg: RouteConfig = cfg.route.clone().unwrap_or_default();
         let mut rule_sets = HashMap::new();

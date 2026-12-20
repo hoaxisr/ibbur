@@ -177,8 +177,21 @@ impl OutboundRegistry {
             map.write().unwrap().insert(ep.tag.clone(), built);
         }
 
+        let fallback_direct: Vec<OutboundConfig> = if cfg.uses_fallback_direct() {
+            vec![serde_json::from_value(
+                serde_json::json!({"type": "direct", "tag": "direct"}),
+            )?]
+        } else {
+            Vec::new()
+        };
+        let outbounds = if fallback_direct.is_empty() {
+            &cfg.outbounds
+        } else {
+            &fallback_direct
+        };
+
         // Pass 1b: instantiate leaf outbounds
-        for (i, ob) in cfg.outbounds.iter().enumerate() {
+        for (i, ob) in outbounds.iter().enumerate() {
             order.push(ob.tag.clone());
             let detour = ob
                 .detour
@@ -226,7 +239,7 @@ impl OutboundRegistry {
         }
 
         // Pass 2: instantiate selector, urltest, and fallback groups
-        for (i, ob) in cfg.outbounds.iter().enumerate() {
+        for (i, ob) in outbounds.iter().enumerate() {
             let mut build_group = || -> Result<()> {
                 match ob.outbound_type.as_str() {
                     "selector" => {
@@ -305,7 +318,7 @@ impl OutboundRegistry {
             .iter()
             .map(|e| (e.tag.clone(), e.endpoint_type.clone()))
             .chain(
-                cfg.outbounds
+                outbounds
                     .iter()
                     .map(|o| (o.tag.clone(), o.outbound_type.clone())),
             )
@@ -662,6 +675,9 @@ const UTLS_FINGERPRINTS: &[&str] = &[
 ];
 
 fn check_like_reference(ob: &OutboundConfig) -> Result<()> {
+    if ob.outbound_type == "direct" && ob.detour.as_deref().is_some_and(|d| !d.is_empty()) {
+        bail!("`detour` is not supported in direct context");
+    }
     let tls = ob.tls.as_ref().filter(|t| t.enabled);
     if tls.is_none() && matches!(ob.outbound_type.as_str(), "hysteria2" | "tuic" | "anytls") {
         bail!("TLS required");
@@ -1184,7 +1200,7 @@ mod tests {
         let cfg: Config = serde_json::from_str(
             r#"{"outbounds":[
                 {"type":"direct","tag":"leaf"},
-                {"type":"direct","tag":"hop","detour":"leaf"},
+                {"type":"socks","tag":"hop","server":"127.0.0.1","server_port":1,"detour":"leaf"},
                 {"type":"selector","tag":"sel","outbounds":["leaf","hop"]},
                 {"type":"urltest","tag":"auto","outbounds":["leaf"]}
             ]}"#,
@@ -1269,6 +1285,33 @@ mod tests {
         assert_eq!(keys, ["a", "b"]);
         assert!(reg.test_group_delay("a", &url, 3000).await.is_none());
         assert!(reg.test_group_delay("nope", &url, 3000).await.is_none());
+    }
+
+    #[test]
+    fn a_direct_outbound_refuses_a_detour_like_the_reference() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"outbounds":[{"type":"block","tag":"b"},{"type":"direct","tag":"d","detour":"b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            format!("{:#}", OutboundRegistry::from_config(&cfg).err().unwrap()),
+            "initialize outbound[1]: `detour` is not supported in direct context"
+        );
+    }
+
+    #[test]
+    fn an_empty_config_gets_the_fallback_direct_and_a_configured_one_does_not() {
+        let empty: Config = serde_json::from_str("{}").unwrap();
+        let reg = OutboundRegistry::from_config(&empty).unwrap();
+        assert_eq!(reg.get("direct").unwrap().tag(), "direct");
+        let one: Config =
+            serde_json::from_str(r#"{"outbounds":[{"type":"block","tag":"b"}]}"#).unwrap();
+        assert!(
+            OutboundRegistry::from_config(&one)
+                .unwrap()
+                .get("direct")
+                .is_none()
+        );
     }
 
     async fn web_204() -> String {
