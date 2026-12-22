@@ -30,6 +30,12 @@ pub mod fuzz_api {
         drop(crate::dns::extract_https_rr_ech_configs(pkt));
         drop(crate::dns::truncate_for_udp(pkt, pkt.to_vec()));
         drop(crate::dns::parse_doh3_response(pkt));
+        for key in [4, 6] {
+            let mut reply = pkt.to_vec();
+            crate::dns::drop_address_hint(&mut reply, key);
+            let ttl = crate::dns::reply_ttl(&reply);
+            crate::dns::set_reply_ttl(&mut reply, ttl);
+        }
         for subnet in ["1.2.3.0/24", "2001:db8::/56"] {
             if let Ok(ecs) = crate::dns::parse_edns_client_subnet(subnet) {
                 drop(crate::dns::try_inject_edns0_client_subnet(pkt, &ecs));
