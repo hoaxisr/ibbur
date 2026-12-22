@@ -19,6 +19,50 @@ const MAX_SRS_TRIE_LABELS: usize = 2_000_000;
 const MAX_SRS_TRIE_NODES: usize = 1_000_000;
 const MAX_SRS_DEPTH: usize = 16;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Flow<'a> {
+    pub(crate) domain: Option<&'a str>,
+    pub(crate) ips: &'a [IpAddr],
+    pub(crate) port: u16,
+    pub(crate) network: Option<&'a str>,
+    pub(crate) source: Option<IpAddr>,
+    pub(crate) match_source: bool,
+}
+
+pub(crate) const SOURCE_ADDRESS: u8 = 1;
+pub(crate) const DESTINATION_ADDRESS: u8 = 2;
+pub(crate) const DESTINATION_PORT: u8 = 4;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Groups {
+    required: u8,
+    satisfied: u8,
+}
+
+impl Groups {
+    pub(crate) fn require(&mut self, group: u8, hit: bool) {
+        self.required |= group;
+        if hit {
+            self.satisfied |= group;
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            required: self.required | other.required,
+            satisfied: self.satisfied | other.satisfied,
+        }
+    }
+
+    pub(crate) fn done(self) -> bool {
+        self.required & !self.satisfied == 0
+    }
+}
+
+pub(crate) fn any_contains(nets: &[IpNet], ips: &[IpAddr]) -> bool {
+    ips.iter().any(|ip| nets.iter().any(|n| n.contains(ip)))
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DefaultRuleSet {
     pub domains: HashSet<String>,
@@ -32,11 +76,13 @@ pub struct DefaultRuleSet {
     pub ip_cidrs: Vec<IpNet>,
     pub ports: HashSet<u16>,
     pub port_ranges: Vec<(u16, u16)>,
+    networks: Vec<String>,
+    source_ip_cidrs: Vec<IpNet>,
     pub invert: bool,
     /// Set when a non-inverted SRS default rule contained an unsupported AND-constraint
-    /// (e.g., `network`, `source_ip_cidr`, `process_name`) so it fails closed instead of widening.
+    /// (e.g., `source_port`, `process_name`) so it fails closed instead of widening.
     pub unsatisfiable: bool,
-    /// Preserves non-runtime-matched AND-constraint fields (e.g. `network`, `source_ip_cidr`,
+    /// Preserves non-runtime-matched AND-constraint fields (e.g. `source_port`,
     /// `default_interface_address`) verbatim for lossless `rule-set decompile` so mixed rules
     /// never shrink into pure `ip_cidr`-only rules.
     pub extra_source_fields: BTreeMap<String, serde_json::Value>,
@@ -71,10 +117,6 @@ impl DefaultRuleSet {
         false
     }
 
-    pub fn matches_ip(&self, ip: IpAddr) -> bool {
-        self.ip_cidrs.iter().any(|net| net.contains(&ip))
-    }
-
     pub fn matches_port(&self, port: u16) -> bool {
         if self.ports.contains(&port) {
             return true;
@@ -92,33 +134,40 @@ impl DefaultRuleSet {
             || !self.domain_regexes.is_empty()
     }
 
-    pub fn matches(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> bool {
-        if self.unsatisfiable {
-            return false;
+    fn groups(&self, flow: &Flow<'_>) -> Option<Groups> {
+        if self.unsatisfiable
+            || !self.networks.is_empty()
+                && !flow
+                    .network
+                    .is_some_and(|n| self.networks.iter().any(|x| x == n))
+        {
+            return None;
         }
-        let has_domain = self.has_domain_rules();
-        let has_ip = !self.ip_cidrs.is_empty();
-        let has_dest = has_domain || has_ip;
-        let has_port = !self.ports.is_empty() || !self.port_ranges.is_empty();
+        let mut groups = Groups::default();
+        if !self.source_ip_cidrs.is_empty() {
+            let hit = any_contains(&self.source_ip_cidrs, flow.source.as_slice());
+            groups.require(SOURCE_ADDRESS, hit);
+        }
+        if self.has_domain_rules() {
+            let hit = flow.domain.is_some_and(|d| self.matches_domain(d));
+            groups.require(DESTINATION_ADDRESS, hit);
+        }
+        if !self.ip_cidrs.is_empty() {
+            let (group, ips) = if flow.match_source {
+                (SOURCE_ADDRESS, flow.source.as_slice())
+            } else {
+                (DESTINATION_ADDRESS, flow.ips)
+            };
+            groups.require(group, any_contains(&self.ip_cidrs, ips));
+        }
+        if !self.ports.is_empty() || !self.port_ranges.is_empty() {
+            groups.require(DESTINATION_PORT, self.matches_port(flow.port));
+        }
+        (groups.required != 0 || !self.networks.is_empty()).then_some(groups)
+    }
 
-        // Upstream sing-box `route/rule/rule_headless.go` places all domain matchers and
-        // `ip_cidr` in the same `destinationAddress` OR-group, then ANDs distinct groups
-        // (destination address AND destination port).
-        let matched = if !has_dest && !has_port {
-            false
-        } else {
-            let mut ok = true;
-            if has_dest {
-                let dom_ok = has_domain && domain.is_some_and(|d| self.matches_domain(d));
-                let ip_ok = has_ip && ip.is_some_and(|a| self.matches_ip(a));
-                ok &= dom_ok || ip_ok;
-            }
-            if ok && has_port {
-                ok &= self.matches_port(port);
-            }
-            ok
-        };
-        if self.invert { !matched } else { matched }
+    fn matches(&self, flow: &Flow<'_>) -> bool {
+        self.groups(flow).is_some_and(Groups::done) != self.invert
     }
 }
 
@@ -133,18 +182,22 @@ pub enum RuleSetRule {
 }
 
 impl RuleSetRule {
-    pub fn matches(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> bool {
+    fn matches(&self, flow: &Flow<'_>) -> bool {
         match self {
-            RuleSetRule::Default(d) => d.matches(domain, ip, port),
+            RuleSetRule::Default(d) => d.matches(flow),
             RuleSetRule::Logical {
                 is_and,
                 rules,
                 invert,
             } => {
+                let flow = &Flow {
+                    match_source: false,
+                    ..*flow
+                };
                 let matched = if *is_and {
-                    !rules.is_empty() && rules.iter().all(|r| r.matches(domain, ip, port))
+                    !rules.is_empty() && rules.iter().all(|r| r.matches(flow))
                 } else {
-                    rules.iter().any(|r| r.matches(domain, ip, port))
+                    rules.iter().any(|r| r.matches(flow))
                 };
                 if *invert { !matched } else { matched }
             }
@@ -215,6 +268,8 @@ impl SourceRuleEntry {
 
     fn has_conditions(&self) -> bool {
         self.has_unsupported_runtime_and_constraints()
+            || !self.network.0.is_empty()
+            || !self.source_ip_cidr.0.is_empty()
             || !self.domain.0.is_empty()
             || !self.domain_suffix.0.is_empty()
             || !self.domain_keyword.0.is_empty()
@@ -225,9 +280,7 @@ impl SourceRuleEntry {
     }
 
     fn has_unsupported_runtime_and_constraints(&self) -> bool {
-        !self.network.0.is_empty()
-            || !self.source_ip_cidr.0.is_empty()
-            || !self.source_port.0.is_empty()
+        !self.source_port.0.is_empty()
             || !self.source_port_range.0.is_empty()
             || !self.process_name.0.is_empty()
             || !self.process_path.0.is_empty()
@@ -292,20 +345,12 @@ impl SourceRuleEntry {
         let mut rule = DefaultRuleSet::default();
         let mut had_skipped_and = false;
         let mut had_skipped_or = false;
+        rule.networks = self.network.0.clone();
+        for c in &self.source_ip_cidr.0 {
+            rule.source_ip_cidrs.push(parse_ip_or_cidr(c)?);
+        }
         if self.has_unsupported_runtime_and_constraints() {
             had_skipped_and = true;
-            if !self.network.0.is_empty() {
-                rule.extra_source_fields
-                    .insert("network".into(), serde_json::json!(self.network.0));
-            }
-            if !self.source_ip_cidr.0.is_empty() {
-                let mut normalized = Vec::with_capacity(self.source_ip_cidr.0.len());
-                for c in &self.source_ip_cidr.0 {
-                    normalized.push(parse_ip_or_cidr(c)?.to_string());
-                }
-                rule.extra_source_fields
-                    .insert("source_ip_cidr".into(), serde_json::json!(normalized));
-            }
             if !self.source_port.0.is_empty() {
                 rule.extra_source_fields
                     .insert("source_port".into(), serde_json::json!(self.source_port.0));
@@ -385,14 +430,13 @@ impl SourceRuleEntry {
             rule.port_ranges.push(parse_port_range(r)?);
         }
         rule.invert = self.invert;
-        let had_skipped_any = had_skipped_and || had_skipped_or;
-        if rule.invert && had_skipped_any {
+        if rule.invert && had_skipped_or {
             bail!("inverted source rule-set entry contains unsupported match items");
         }
         if had_skipped_and {
             rule.unsatisfiable = true;
         }
-        Ok((RuleSetRule::Default(Box::new(rule)), had_skipped_any))
+        Ok((RuleSetRule::Default(Box::new(rule)), had_skipped_or))
     }
 }
 
@@ -472,7 +516,25 @@ impl RuleSetData {
     }
 
     pub fn matches(&self, domain: Option<&str>, ip: Option<IpAddr>, port: u16) -> bool {
-        self.rules.iter().any(|r| r.matches(domain, ip, port))
+        self.matches_flow(&Flow {
+            domain,
+            ips: ip.as_slice(),
+            port,
+            ..Flow::default()
+        })
+    }
+
+    fn matches_flow(&self, flow: &Flow<'_>) -> bool {
+        self.rules.iter().any(|r| r.matches(flow))
+    }
+
+    pub(crate) fn matches_within(&self, flow: &Flow<'_>, outer: Groups) -> bool {
+        if let [RuleSetRule::Default(d)] = self.rules.as_slice()
+            && !d.invert
+        {
+            return d.groups(flow).is_some_and(|g| g.merge(outer).done());
+        }
+        outer.done() && self.matches_flow(flow)
     }
 
     pub fn matches_domain(&self, domain: &str) -> bool {
@@ -647,14 +709,16 @@ fn parse_srs_default_rule(
     let mut rule = DefaultRuleSet::default();
     let mut had_skipped_and = false;
     let mut had_skipped_or = false;
+    let mut item = cur.read_u8()?;
+    if item == 0xFF {
+        bail!("missing conditions");
+    }
     loop {
-        let item = cur.read_u8()?;
         match item {
             0xFF => {
                 // sing-box default rule always ends with 1-byte `invert` boolean after 0xFF.
                 rule.invert = cur.read_u8()? != 0;
-                let had_skipped_any = had_skipped_and || had_skipped_or;
-                if rule.invert && had_skipped_any {
+                if rule.invert && had_skipped_or {
                     bail!("SRS inverted rule contains unsupported match items");
                 }
                 // M6: A non-inverted default rule with omitted AND-constraints fails closed
@@ -662,7 +726,7 @@ fn parse_srs_default_rule(
                 if had_skipped_and {
                     rule.unsatisfiable = true;
                 }
-                return Ok((rule, had_skipped_any));
+                return Ok((rule, had_skipped_or));
             }
             0x00 => {
                 had_skipped_and = true;
@@ -690,11 +754,11 @@ fn parse_srs_default_rule(
                     }
                 }
             }
-            0x01 | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F | 0x11 | 0x17 => {
+            0x01 => rule.networks = cur.read_string_list()?,
+            0x0B | 0x0C | 0x0D | 0x0E | 0x0F | 0x11 | 0x17 => {
                 had_skipped_and = true;
                 let list = cur.read_string_list()?;
                 let field_name = match item {
-                    0x01 => "network",
                     0x0B => "process_name",
                     0x0C => "process_path",
                     0x0D => "package_name",
@@ -714,6 +778,7 @@ fn parse_srs_default_rule(
             }
             0x10 => {
                 had_skipped_and = true;
+                had_skipped_or = true;
                 parse_srs_adguard_matcher(&mut rule, cur)?;
             }
             0x03 => {
@@ -725,9 +790,6 @@ fn parse_srs_default_rule(
                 }
             }
             0x05 | 0x06 => {
-                if item == 0x05 {
-                    had_skipped_and = true;
-                }
                 let ip_ver = cur.read_u8()?;
                 if ip_ver != 1 {
                     bail!("unsupported SRS ipset version {ip_ver}");
@@ -739,20 +801,15 @@ fn parse_srs_default_rule(
                     .ok_or_else(|| {
                         anyhow::anyhow!("SRS ipset range count {ranges} out of bounds")
                     })?;
-                let mut src_cidrs = Vec::new();
+                let cidrs = if item == 0x06 {
+                    &mut rule.ip_cidrs
+                } else {
+                    &mut rule.source_ip_cidrs
+                };
                 for _ in 0..ranges_n {
                     let from = cur.read_ip_bytes()?;
                     let to = cur.read_ip_bytes()?;
-                    if item == 0x06 {
-                        push_ip_range_as_cidrs(from, to, &mut rule.ip_cidrs, total_cidrs)?;
-                    } else {
-                        push_ip_range_as_cidrs(from, to, &mut src_cidrs, total_cidrs)?;
-                    }
-                }
-                if item == 0x05 && !src_cidrs.is_empty() {
-                    let list: Vec<String> = src_cidrs.iter().map(ToString::to_string).collect();
-                    rule.extra_source_fields
-                        .insert("source_ip_cidr".into(), serde_json::json!(list));
+                    push_ip_range_as_cidrs(from, to, cidrs, total_cidrs)?;
                 }
             }
             0x07 | 0x09 => {
@@ -867,6 +924,7 @@ fn parse_srs_default_rule(
                 bail!("unsupported SRS rule item tag {other:#04x}");
             }
         }
+        item = cur.read_u8()?;
     }
 }
 
@@ -1458,6 +1516,13 @@ fn rule_to_source_json(rule: &RuleSetRule) -> Result<serde_json::Value> {
             let mut obj = serde_json::Map::new();
             for (k, v) in &d.extra_source_fields {
                 obj.insert(k.clone(), v.clone());
+            }
+            if !d.networks.is_empty() {
+                obj.insert("network".into(), serde_json::json!(d.networks));
+            }
+            if !d.source_ip_cidrs.is_empty() {
+                let v: Vec<String> = d.source_ip_cidrs.iter().map(ToString::to_string).collect();
+                obj.insert("source_ip_cidr".into(), serde_json::json!(v));
             }
             // Fold exact + strict-subdomain pairs (`example.com` + `.example.com`) back into
             // canonical `domain_suffix: ["example.com"]` so decompile matches sing-box output.
@@ -2086,14 +2151,12 @@ mod tests {
         assert!(rs2.matches_domain("sub.a.b"));
         assert!(!rs2.matches_domain("notab.b"));
 
-        // M6: Outer inverted logical rule containing a skipped item must be rejected
         let inv_skip = vec![
             1, // rule_count = 1
             1, // mode = logical
             1, // OR
             1, // sub_n = 1
-            0, 0x01, 1, 3, b'u', b'd', b'p', 0xFF, 0x00, // default with Network=udp, invert=0
-            0x01, // outer invert = 1
+            0, 0x0B, 1, 3, b'u', b'd', b'p', 0xFF, 0x00, 0x01, // outer invert = 1
         ];
         let mut enc3 = ZlibEncoder::new(Vec::new(), Compression::default());
         enc3.write_all(&inv_skip).unwrap();
@@ -2101,14 +2164,14 @@ mod tests {
         srs3.push(1);
         srs3.extend_from_slice(&enc3.finish().unwrap());
         let mut rs3 = RuleSetData::default();
-        assert!(rs3.parse_srs(&srs3).is_err());
+        rs3.parse_srs(&srs3).unwrap();
+        assert!(rs3.matches(None, None, 443));
 
         // M6: Non-inverted default rule with skipped AND-item (Network) + Port 443 fails closed
         let mut and_skip = vec![
             1, // rule_count = 1
             0, // default
-            0x01, 1, 3, b'u', b'd', b'p', // Network = udp (skipped AND-constraint)
-            0x09, 1, // Port 443
+            0x0B, 1, 3, b'u', b'd', b'p', 0x09, 1, // Port 443
         ];
         and_skip.extend_from_slice(&443u16.to_be_bytes());
         and_skip.push(0xFF);
@@ -2320,20 +2383,22 @@ mod tests {
             serde_json::json!(["^com\\.example"])
         );
 
-        // H3: Inverted logical JSON source rule with unsupported child AND-constraint or
-        // uncompilable domain_regex must fail closed instead of inverting false -> true.
         let inverted_logical_and = br#"{
             "version": 2,
             "rules": [{
                 "type": "logical",
                 "mode": "and",
                 "invert": true,
-                "rules": [{"network": ["udp"], "domain": ["example.com"]}]
+                "rules": [{"process_name": ["udp"], "domain": ["example.com"]}]
             }]
         }"#;
         let parsed_inv_and: SourceRuleSetFile =
             serde_json::from_slice(inverted_logical_and).unwrap();
-        assert!(parsed_inv_and.rules[0].to_rule(0).is_err());
+        let (inverted, _) = parsed_inv_and.rules[0].to_rule(0).unwrap();
+        assert!(inverted.matches(&Flow {
+            domain: Some("example.com"),
+            ..Flow::default()
+        }));
 
         let inverted_logical_regex = br#"{
             "version": 2,
@@ -2526,9 +2591,63 @@ mod tests {
             RuleSetData::from_bytes(
                 "remote-bad",
                 "source",
-                br#"{"version":2,"rules":[{"invert":true,"network":["tcp"],"domain":["a.com"]}]}"#,
+                br#"{"version":2,"rules":[{"invert":true,"process_name":["tcp"],"domain":["a.com"]}]}"#,
             )
-            .is_err()
+            .unwrap()
+            .matches(Some("a.com"), None, 80)
+        );
+        for item in [
+            r#""source_port": [1]"#,
+            r#""process_path": ["/x"]"#,
+            r#""package_name": ["x"]"#,
+        ] {
+            let load = |invert| {
+                let raw = format!(
+                    r#"{{"version": 2, "rules": [{{"invert": {invert}, "domain": ["a.com"], {item}}}]}}"#
+                );
+                RuleSetData::from_bytes("t", "source", raw.as_bytes()).unwrap()
+            };
+            assert!(load(true).matches(Some("a.com"), None, 80));
+            assert!(!load(false).matches(Some("a.com"), None, 80));
+        }
+    }
+
+    #[test]
+    fn binary_entries_test_network_and_source() {
+        let load = |payload: &[u8]| {
+            let mut srs = ZlibEncoder::new(b"SRS\x02".to_vec(), Compression::default());
+            srs.write_all(payload).unwrap();
+            RuleSetData::from_bytes("t", "binary", &srs.finish().unwrap())
+        };
+        let err = load(&[1, 0, 0xFF, 0]).unwrap_err();
+        assert!(
+            format!("{err:#}").ends_with("missing conditions"),
+            "{err:#}"
+        );
+        let no_names = load(&[1, 0, 0x02, 0, 0, 0, 0, 0xFF, 0]).unwrap();
+        assert!(!no_names.matches(Some("a.com"), Some([1, 1, 1, 1].into()), 80));
+
+        let src = br#"{"version": 2, "rules": [{"network": "udp", "source_ip_cidr": ["10.0.0.0/8", "fd00::1"], "port": [443], "invert": true}]}"#;
+        let srs = RuleSetData::compile_source_json_to_srs(src).unwrap();
+        let rs = RuleSetData::from_bytes("t", "binary", &srs).unwrap();
+        let hit = |network, source: &str, port| {
+            !rs.matches_flow(&Flow {
+                network,
+                source: source.parse().ok(),
+                port,
+                ..Flow::default()
+            })
+        };
+        assert!(hit(Some("udp"), "10.1.2.3", 443));
+        assert!(hit(Some("udp"), "fd00::1", 443));
+        assert!(!hit(Some("tcp"), "10.1.2.3", 443));
+        assert!(!hit(None, "10.1.2.3", 443));
+        assert!(!hit(Some("udp"), "11.1.2.3", 443));
+        assert!(!hit(Some("udp"), "", 443));
+        assert!(!hit(Some("udp"), "10.1.2.3", 80));
+        assert_eq!(
+            rs.to_source_json().unwrap()["rules"][0],
+            serde_json::json!({"network": ["udp"], "source_ip_cidr": ["10.0.0.0/8", "fd00::1/128"], "port": [443], "invert": true})
         );
     }
 

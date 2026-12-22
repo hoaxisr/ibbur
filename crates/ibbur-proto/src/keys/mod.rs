@@ -437,8 +437,6 @@ const UNMODELLED_EVERYWHERE: &[&str] = &[
     "wifi_ssid",
 ];
 
-const UNMODELLED_ROUTE: &[&str] = &["rule_set_ip_cidr_match_source"];
-
 const UNMODELLED_DNS: &[&str] = &[
     "auth_user",
     "inbound",
@@ -497,7 +495,7 @@ pub fn mark_unmodelled_rules(root: &mut Value) -> Vec<String> {
     mark_in(
         root.pointer_mut("/route/rules"),
         "route.rules",
-        UNMODELLED_ROUTE,
+        &[],
         false,
         &mut out,
     );

@@ -14,7 +14,8 @@ use ibbur_proto::{Network, TargetAddr};
 use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    RuleSetData, RuleSetMap, RuleSets, matches_suffix_set, normalize_host, parse_ip_or_cidr,
+    DESTINATION_ADDRESS, DESTINATION_PORT, Flow, Groups, RuleSetData, RuleSetMap, RuleSets,
+    SOURCE_ADDRESS, any_contains, matches_suffix_set, normalize_host, parse_ip_or_cidr,
     parse_port_range, suffix_key,
 };
 
@@ -143,6 +144,7 @@ struct SimplePredicate {
     ports: HashSet<u16>,
     port_ranges: Vec<(u16, u16)>,
     rule_sets: Vec<String>,
+    match_source: bool,
 }
 
 struct CompiledRule {
@@ -181,16 +183,11 @@ fn protocol_udp_timeout(ctx: &MatchContext) -> Option<Duration> {
 fn is_private_ip(addr: IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => {
-            let o = v4.octets();
-            o[0] == 0
-                || o[0] >= 240
-                || v4.is_private()
+            v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
                 || v4.is_unspecified()
-                || v4.is_broadcast()
                 || v4.is_multicast()
-                || (o[0] == 100 && (o[1] & 0xC0) == 64) // RFC 6598 CGNAT 100.64.0.0/10
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -389,6 +386,7 @@ impl CompiledRule {
                 ports,
                 port_ranges,
                 rule_sets: r.rule_set.0.clone(),
+                match_source: r.rule_set_ip_cidr_match_source,
             }))
         };
 
@@ -419,143 +417,86 @@ impl CompiledRule {
         }))
     }
 
-    fn matches(
-        &self,
-        ctx: &MatchContext,
-        domain: Option<&str>,
-        route_ip: Option<IpAddr>,
-        socket_ip: Option<IpAddr>,
-        rule_sets: &RuleSetMap,
-    ) -> bool {
+    fn matches(&self, ctx: &MatchContext, flow: &Flow<'_>, rule_sets: &RuleSetMap) -> bool {
         let matched = !self.unmodelled
             && match &self.predicate {
                 RulePredicate::Logical { mode, rules } => match mode {
-                    LogicalMode::And => rules
-                        .iter()
-                        .all(|sr| sr.matches(ctx, domain, route_ip, socket_ip, rule_sets)),
-                    LogicalMode::Or => rules
-                        .iter()
-                        .any(|sr| sr.matches(ctx, domain, route_ip, socket_ip, rule_sets)),
+                    LogicalMode::And => rules.iter().all(|sr| sr.matches(ctx, flow, rule_sets)),
+                    LogicalMode::Or => rules.iter().any(|sr| sr.matches(ctx, flow, rule_sets)),
                 },
-                RulePredicate::Simple(p) => {
-                    let mut ok = true;
-
-                    if !p.inbounds.is_empty() && !p.inbounds.contains(&ctx.inbound) {
-                        ok = false;
-                    }
-                    if ok && !p.networks.is_empty() && !p.networks.contains(ctx.network.as_str()) {
-                        ok = false;
-                    }
-                    if ok && !p.protocols.is_empty() {
-                        match ctx.protocol.as_deref() {
-                            Some(pr) if p.protocols.contains(pr) => {}
-                            _ => ok = false,
-                        }
-                    }
-                    if ok
-                        && !p.clients.is_empty()
-                        && !ctx.client.as_deref().is_some_and(|c| p.clients.contains(c))
-                    {
-                        ok = false;
-                    }
-
-                    // Domain criteria (OR across domain, domain_suffix, domain_keyword, domain_regex)
-                    let has_domain_cond = !p.domains.is_empty()
-                        || !p.domain_suffixes.is_empty()
-                        || !p.domain_keywords.is_empty()
-                        || !p.domain_regexes.is_empty();
-                    if ok && has_domain_cond {
-                        let d_ok = match domain {
-                            Some(d) => {
-                                p.domains.contains(d)
-                                    || (!p.domain_suffixes.is_empty()
-                                        && matches_suffix_set(&p.domain_suffixes, d))
-                                    || p.domain_keywords.iter().any(|kw| d.contains(kw.as_str()))
-                                    || p.domain_regexes.iter().any(|re| re.is_match(d))
-                            }
-                            None => false,
-                        };
-                        if !d_ok {
-                            ok = false;
-                        }
-                    }
-
-                    if ok
-                        && !p.auth_users.is_empty()
-                        && !ctx
-                            .auth_user
-                            .as_ref()
-                            .is_some_and(|u| p.auth_users.contains(u))
-                    {
-                        ok = false;
-                    }
-
-                    if ok && !p.ip_cidrs.is_empty() {
-                        let ip_ok = match route_ip {
-                            Some(addr) => p.ip_cidrs.iter().any(|net| net.contains(&addr)),
-                            None => false,
-                        };
-                        if !ip_ok {
-                            ok = false;
-                        }
-                    }
-
-                    if ok && p.ip_is_private {
-                        let priv_ok = route_ip.is_some_and(is_private_ip);
-                        if !priv_ok {
-                            ok = false;
-                        }
-                    }
-
-                    if ok && let Some(ver) = p.ip_version {
-                        let ver_ok = matches!(
-                            (ver, socket_ip),
-                            (4, Some(IpAddr::V4(_))) | (6, Some(IpAddr::V6(_)))
-                        );
-                        if !ver_ok {
-                            ok = false;
-                        }
-                    }
-
-                    if ok && !p.source_ip_cidrs.is_empty() {
-                        let src_ok = match ctx.source_ip.map(unwrap_v4_mapped) {
-                            Some(addr) => p.source_ip_cidrs.iter().any(|net| net.contains(&addr)),
-                            None => false,
-                        };
-                        if !src_ok {
-                            ok = false;
-                        }
-                    }
-
-                    let has_port_cond = !p.ports.is_empty() || !p.port_ranges.is_empty();
-                    if ok && has_port_cond {
-                        let port = ctx.target.port();
-                        let p_ok = p.ports.contains(&port)
-                            || p.port_ranges
-                                .iter()
-                                .any(|&(lo, hi)| port >= lo && port <= hi);
-                        if !p_ok {
-                            ok = false;
-                        }
-                    }
-
-                    if ok && !p.rule_sets.is_empty() {
-                        let rs_ok = p.rule_sets.iter().any(|tag| {
-                            rule_sets
-                                .get(tag)
-                                .map(|rs| rs.matches(domain, route_ip, ctx.target.port()))
-                                .unwrap_or(false)
-                        });
-                        if !rs_ok {
-                            ok = false;
-                        }
-                    }
-
-                    ok
-                }
+                RulePredicate::Simple(p) => p.matches(ctx, flow, rule_sets),
             };
 
         if self.invert { !matched } else { matched }
+    }
+}
+
+impl SimplePredicate {
+    fn matches(&self, ctx: &MatchContext, flow: &Flow<'_>, rule_sets: &RuleSetMap) -> bool {
+        let allows = |set: &HashSet<String>, value: Option<&str>| {
+            set.is_empty() || value.is_some_and(|v| set.contains(v))
+        };
+        if !(allows(&self.inbounds, Some(&ctx.inbound))
+            && allows(&self.networks, flow.network)
+            && allows(&self.protocols, ctx.protocol.as_deref())
+            && allows(&self.clients, ctx.client.as_deref())
+            && allows(&self.auth_users, ctx.auth_user.as_deref()))
+        {
+            return false;
+        }
+        if let Some(ver) = self.ip_version
+            && !flow.ips.iter().any(|ip| ip.is_ipv4() == (ver == 4))
+        {
+            return false;
+        }
+        let mut groups = Groups::default();
+        if !self.source_ip_cidrs.is_empty() {
+            let hit = any_contains(&self.source_ip_cidrs, flow.source.as_slice());
+            groups.require(SOURCE_ADDRESS, hit);
+        }
+        if !self.domains.is_empty()
+            || !self.domain_suffixes.is_empty()
+            || !self.domain_keywords.is_empty()
+            || !self.domain_regexes.is_empty()
+        {
+            let hit = flow.domain.is_some_and(|d| {
+                self.domains.contains(d)
+                    || matches_suffix_set(&self.domain_suffixes, d)
+                    || self
+                        .domain_keywords
+                        .iter()
+                        .any(|kw| d.contains(kw.as_str()))
+                    || self.domain_regexes.iter().any(|re| re.is_match(d))
+            });
+            groups.require(DESTINATION_ADDRESS, hit);
+        }
+        if !self.ip_cidrs.is_empty() {
+            groups.require(DESTINATION_ADDRESS, any_contains(&self.ip_cidrs, flow.ips));
+        }
+        if self.ip_is_private {
+            let hit = flow.ips.iter().any(|ip| is_private_ip(*ip));
+            groups.require(DESTINATION_ADDRESS, hit);
+        }
+        if !self.ports.is_empty() || !self.port_ranges.is_empty() {
+            let hit = self.ports.contains(&flow.port)
+                || self
+                    .port_ranges
+                    .iter()
+                    .any(|&(lo, hi)| (lo..=hi).contains(&flow.port));
+            groups.require(DESTINATION_PORT, hit);
+        }
+        if self.rule_sets.is_empty() {
+            return groups.done();
+        }
+        let flow = Flow {
+            match_source: self.match_source,
+            ..*flow
+        };
+        self.rule_sets.iter().any(|tag| {
+            rule_sets
+                .get(tag)
+                .is_some_and(|rs| rs.matches_within(&flow, groups))
+        })
     }
 }
 
@@ -777,6 +718,15 @@ impl Router {
         };
         let route_ip = if is_fakeip { None } else { socket_ip };
 
+        let flow = Flow {
+            domain: domain_owned.as_deref(),
+            ips: route_ip.as_slice(),
+            port: ctx.target.port(),
+            network: Some(ctx.network.as_str()),
+            source: ctx.source_ip.map(unwrap_v4_mapped),
+            match_source: false,
+        };
+
         let mut udp_timeout = start.udp_timeout;
         let mut trace = start.trace;
         if start.index == 0
@@ -789,10 +739,7 @@ impl Router {
         let sets = self.rule_sets.snapshot();
         for (at, IndexedRule { index, rule }) in self.rules.iter().enumerate().skip(start.index) {
             if let Some((sniffers, timeout)) = &rule.sniff {
-                if stop_at_sniff
-                    && ctx.protocol.is_none()
-                    && rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &sets)
-                {
+                if stop_at_sniff && ctx.protocol.is_none() && rule.matches(ctx, &flow, &sets) {
                     self.trace_match(*index, &mut trace);
                     return RouteStep::Sniff(SniffRequest {
                         resume: Resume {
@@ -806,7 +753,7 @@ impl Router {
                 }
                 continue;
             }
-            let matched = rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &sets);
+            let matched = rule.matches(ctx, &flow, &sets);
             if matched {
                 self.trace_match(*index, &mut trace);
             }
@@ -1086,6 +1033,231 @@ mod tests {
         assert_eq!(plain.route(&ctx).outbound, "alt");
     }
 
+    fn hits(rule: serde_json::Value, sets: serde_json::Value, probes: &[&str]) -> String {
+        let mut rule = rule;
+        rule["outbound"] = "hit".into();
+        let cfg = Config::from_json_str(
+            &serde_json::json!({
+                "outbounds": [{"type": "direct", "tag": "miss"}, {"type": "direct", "tag": "hit"}],
+                "route": {"rules": [rule], "rule_set": sets, "final": "miss"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        probes
+            .iter()
+            .map(|p| {
+                let (network, p) = match p.strip_prefix("udp ") {
+                    Some(rest) => (Network::Udp, rest),
+                    None => (Network::Tcp, *p),
+                };
+                let (host, port) = p.rsplit_once('|').unwrap();
+                let got = router.route(&MatchContext {
+                    inbound: "in".into(),
+                    network,
+                    source_ip: Some("192.168.1.7".parse().unwrap()),
+                    target: TargetAddr::from_host_port(host, port.parse().unwrap()),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                    auth_user: None,
+                });
+                if got.outbound == "hit" { 'H' } else { '-' }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn destination_fields_of_one_rule_are_alternatives() {
+        let probes = [
+            "a.test|80",
+            "b.org|80",
+            "10.1.1.1|80",
+            "8.8.8.8|80",
+            "9.9.9.9|443",
+        ];
+        let check = |rule, want: &str| {
+            assert_eq!(hits(rule, serde_json::json!([]), &probes), want);
+        };
+        check(
+            serde_json::json!({"domain_suffix": ["test"], "ip_cidr": ["8.8.8.8/32"]}),
+            "H--H-",
+        );
+        check(
+            serde_json::json!({"domain": ["b.org"], "ip_is_private": true}),
+            "-HH--",
+        );
+        check(
+            serde_json::json!({"ip_cidr": ["9.9.9.9"], "ip_is_private": true}),
+            "--H-H",
+        );
+        check(
+            serde_json::json!({"ip_cidr": ["9.9.9.9"], "ip_is_private": true, "port": [80]}),
+            "--H--",
+        );
+        check(
+            serde_json::json!({"domain": ["b.org"], "ip_is_private": true, "invert": true}),
+            "H--HH",
+        );
+    }
+
+    #[test]
+    fn a_single_rule_set_entry_shares_its_groups_with_the_rule() {
+        let probes = [
+            "a.test|80",
+            "b.org|80",
+            "8.8.8.8|80",
+            "9.9.9.9|443",
+            "c.net|443",
+        ];
+        let set = |rules: serde_json::Value| serde_json::json!([{"type": "inline", "tag": "s", "rules": rules}]);
+        let domains = set(serde_json::json!([{"domain_suffix": ["test"]}]));
+        assert_eq!(
+            hits(
+                serde_json::json!({"domain": ["b.org"], "rule_set": ["s"]}),
+                domains.clone(),
+                &probes
+            ),
+            "HH---"
+        );
+        assert_eq!(
+            hits(
+                serde_json::json!({"ip_cidr": ["8.8.8.8"], "port": [80], "rule_set": ["s"]}),
+                domains.clone(),
+                &probes
+            ),
+            "H-H--"
+        );
+        assert_eq!(
+            hits(
+                serde_json::json!({"port": [443], "rule_set": ["s"]}),
+                domains,
+                &probes
+            ),
+            "-----"
+        );
+        let ports = set(serde_json::json!([{"port": [443], "domain": ["a.test"]}]));
+        assert_eq!(
+            hits(
+                serde_json::json!({"domain": ["b.org"], "port": [80], "rule_set": ["s"]}),
+                ports.clone(),
+                &probes
+            ),
+            "HH---"
+        );
+        assert_eq!(
+            hits(
+                serde_json::json!({"ip_cidr": ["9.9.9.9"], "rule_set": ["s"]}),
+                ports,
+                &probes
+            ),
+            "---H-"
+        );
+        let two = set(serde_json::json!([{"domain": ["a.test"]}, {"domain": ["c.net"]}]));
+        assert_eq!(
+            hits(
+                serde_json::json!({"domain": ["a.test", "b.org"], "rule_set": ["s"]}),
+                two,
+                &probes
+            ),
+            "H----"
+        );
+        let inverted = set(serde_json::json!([{"domain": ["a.test"], "invert": true}]));
+        assert_eq!(
+            hits(
+                serde_json::json!({"domain": ["a.test", "b.org"], "rule_set": ["s"]}),
+                inverted,
+                &probes
+            ),
+            "-H---"
+        );
+    }
+
+    #[test]
+    fn rule_set_entries_test_network_and_source() {
+        let probes = ["udp 8.8.8.8|50001", "8.8.8.8|50001", "udp 8.8.8.8|53"];
+        let one = |entry: serde_json::Value, extra: serde_json::Value| {
+            let mut rule = extra;
+            rule["rule_set"] = serde_json::json!(["s"]);
+            let sets = serde_json::json!([{"type": "inline", "tag": "s", "rules": [entry]}]);
+            hits(rule, sets, &probes)
+        };
+        let udp = serde_json::json!({"network": "udp"});
+        assert_eq!(one(udp, serde_json::json!({})), "H-H");
+        let voice = serde_json::json!({"network": ["udp"], "port_range": ["50000:50100"]});
+        assert_eq!(one(voice.clone(), serde_json::json!({})), "H--");
+        let mut inverted = voice;
+        inverted["invert"] = true.into();
+        assert_eq!(one(inverted, serde_json::json!({})), "-HH");
+        let lan = serde_json::json!({"source_ip_cidr": ["192.168.1.0/24"]});
+        assert_eq!(one(lan.clone(), serde_json::json!({})), "HHH");
+        assert_eq!(
+            one(lan, serde_json::json!({"source_ip_cidr": ["10.0.0.0/8"]})),
+            "HHH"
+        );
+        let other = serde_json::json!({"source_ip_cidr": ["192.168.2.0/24"]});
+        assert_eq!(one(other, serde_json::json!({})), "---");
+        let addresses = serde_json::json!({"ip_cidr": ["192.168.1.7"]});
+        assert_eq!(one(addresses.clone(), serde_json::json!({})), "---");
+        let by_source = serde_json::json!({"rule_set_ip_cidr_match_source": true});
+        assert_eq!(one(addresses.clone(), by_source.clone()), "HHH");
+        let elsewhere =
+            serde_json::json!({"rule_set_ip_cidr_match_source": true, "domain": ["nope.test"]});
+        assert_eq!(one(addresses.clone(), elsewhere), "---");
+        let nested = serde_json::json!({"type": "logical", "mode": "or", "rules": [addresses]});
+        assert_eq!(one(nested, by_source.clone()), "---");
+        let nested = serde_json::json!({"type": "logical", "mode": "or", "rules": [{"ip_cidr": ["8.8.8.8"]}]});
+        assert_eq!(one(nested, by_source), "HHH");
+    }
+
+    #[test]
+    fn mapped_client_addresses_match_ipv4_source_rules() {
+        let cfg = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "alt"}], "route": {"rules": [{"source_ip_cidr": ["192.168.1.0/24"], "outbound": "alt"}], "final": "direct"}}"#).unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        let ctx = MatchContext {
+            inbound: "in".into(),
+            network: Network::Tcp,
+            source_ip: Some("::ffff:192.168.1.7".parse().unwrap()),
+            target: TargetAddr::from_host_port("192.0.2.1", 80),
+            protocol: None,
+            sniffed_domain: None,
+            client: None,
+            auth_user: None,
+        };
+        assert_eq!(router.route(&ctx).outbound, "alt");
+    }
+
+    #[test]
+    fn only_the_reference_private_ranges_are_private() {
+        let probes = [
+            "10.0.0.1|1",
+            "172.31.0.1|1",
+            "192.168.0.1|1",
+            "127.0.0.1|1",
+            "169.254.0.1|1",
+            "239.0.0.1|1",
+            "0.0.0.0|1",
+            "fd00::1|1",
+            "fe80::1|1",
+            "::1|1",
+            "ff02::1|1",
+            "100.64.0.1|1",
+            "0.0.0.1|1",
+            "240.0.0.1|1",
+            "255.255.255.255|1",
+            "2606:4700::1|1",
+        ];
+        assert_eq!(
+            hits(
+                serde_json::json!({"ip_is_private": true}),
+                serde_json::json!([]),
+                &probes
+            ),
+            "HHHHHHHHHHH-----"
+        );
+    }
+
     #[test]
     fn empty_domain_items_fail_like_sing_box() {
         let err = |rules: serde_json::Value| {
@@ -1179,6 +1351,38 @@ mod tests {
         });
         assert_eq!(sniff_dec.outbound, "block");
         assert!(sniff_dec.resolved_domain.is_none());
+    }
+
+    #[test]
+    fn fake_addresses_have_no_ip_version_and_are_not_private() {
+        let cfg = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "alt"}], "route": {"rules": [{"ip_version": 4, "outbound": "alt"}, {"ip_version": 6, "outbound": "alt"}, {"ip_is_private": true, "outbound": "alt"}], "final": "direct"}}"#).unwrap();
+        let pool = Arc::new(
+            FakeIpPool::from_config(&FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".to_string(),
+                inet6_range: "fc00::/18".to_string(),
+            })
+            .unwrap(),
+        );
+        let router = Router::from_config(&cfg, Some(Arc::clone(&pool))).unwrap();
+        let route = |ip: IpAddr| {
+            router
+                .route(&MatchContext {
+                    inbound: "in".into(),
+                    network: Network::Tcp,
+                    source_ip: None,
+                    target: TargetAddr::from_host_port(&ip.to_string(), 443),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                    auth_user: None,
+                })
+                .outbound
+        };
+        assert_eq!(route(pool.allocate_v4("a.test").into()), "direct");
+        assert_eq!(route(pool.allocate_v6("a.test").into()), "direct");
+        assert_eq!(route("8.8.8.8".parse().unwrap()), "alt");
+        assert_eq!(route("2606:4700::1".parse().unwrap()), "alt");
     }
 
     #[test]

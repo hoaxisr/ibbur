@@ -1749,6 +1749,8 @@ pub struct RouteRuleConfig {
     #[serde(default)]
     pub rule_set: StringOrVec,
     #[serde(default)]
+    pub rule_set_ip_cidr_match_source: bool,
+    #[serde(default)]
     pub invert: bool,
     #[serde(default)]
     pub action: Option<String>,

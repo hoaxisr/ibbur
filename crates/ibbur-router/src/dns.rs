@@ -27,7 +27,10 @@ use ibbur_proto::{
 
 use crate::autolist::unwrap_v4_mapped;
 use crate::fakeip::FakeIpPool;
-use crate::ruleset::{RuleSetMap, RuleSets, matches_suffix_set, normalize_host, suffix_key};
+use crate::ruleset::{
+    DESTINATION_ADDRESS, Flow, Groups, RuleSetMap, RuleSets, SOURCE_ADDRESS, any_contains,
+    matches_suffix_set, normalize_host, suffix_key,
+};
 
 const QTYPE_A: u16 = 1;
 const QTYPE_AAAA: u16 = 28;
@@ -439,6 +442,7 @@ struct WalkCtx<'a> {
     name: &'a str,
     qtype: u16,
     client: Option<IpAddr>,
+    network: &'a str,
     sets: &'a RuleSetMap,
 }
 
@@ -808,14 +812,7 @@ impl CompiledDnsRule {
         })
     }
 
-    fn matches(
-        &self,
-        qname: &str,
-        qtype: u16,
-        client: Option<IpAddr>,
-        rule_sets: &RuleSetMap,
-        response: Option<&[u8]>,
-    ) -> bool {
+    fn matches(&self, c: &WalkCtx<'_>, response: Option<&[u8]>) -> bool {
         if self.unmodelled || (self.match_response.is_some() && response.is_none()) {
             return self.invert;
         }
@@ -824,68 +821,58 @@ impl CompiledDnsRule {
         if self.has_outbound_cond {
             return false;
         }
-        let mut matched = true;
-        let has_domain_cond = !self.domains.is_empty()
+        let matched = (self.query_types.is_empty() || self.query_types.contains(&c.qtype))
+            && self
+                .response_rcode
+                .is_none_or(|rc| response.is_some_and(|r| r.len() >= 12 && r[3] & 0x0F == rc))
+            && self.groups_match(c, response);
+        if self.invert { !matched } else { matched }
+    }
+
+    fn groups_match(&self, c: &WalkCtx<'_>, response: Option<&[u8]>) -> bool {
+        let qname = c.name;
+        let answer = response
+            .filter(|_| !self.ip_cidrs.is_empty() || !self.rule_sets.is_empty())
+            .map(response_addresses)
+            .unwrap_or_default();
+        let mut groups = Groups::default();
+        if !self.source_ip_cidrs.is_empty() {
+            let hit = any_contains(&self.source_ip_cidrs, c.client.as_slice());
+            groups.require(SOURCE_ADDRESS, hit);
+        }
+        if !self.domains.is_empty()
             || !self.domain_suffixes.is_empty()
             || !self.domain_keywords.is_empty()
             || !self.domain_regexes.is_empty()
-            || !self.ip_cidrs.is_empty();
-        if has_domain_cond {
-            let d_ok = self.domains.contains(qname)
-                || (!self.domain_suffixes.is_empty()
-                    && matches_suffix_set(&self.domain_suffixes, qname))
+        {
+            let hit = self.domains.contains(qname)
+                || matches_suffix_set(&self.domain_suffixes, qname)
                 || self
                     .domain_keywords
                     .iter()
                     .any(|kw| qname.contains(kw.as_str()))
-                || self.domain_regexes.iter().any(|re| re.is_match(qname))
-                || (!self.ip_cidrs.is_empty()
-                    && response.is_some_and(|r| {
-                        response_addresses(r)
-                            .iter()
-                            .any(|ip| self.ip_cidrs.iter().any(|n| n.contains(ip)))
-                    }));
-            if !d_ok {
-                matched = false;
-            }
+                || self.domain_regexes.iter().any(|re| re.is_match(qname));
+            groups.require(DESTINATION_ADDRESS, hit);
         }
-        if matched
-            && !self.source_ip_cidrs.is_empty()
-            && !client.is_some_and(|ip| self.source_ip_cidrs.iter().any(|n| n.contains(&ip)))
-        {
-            matched = false;
+        if !self.ip_cidrs.is_empty() {
+            groups.require(DESTINATION_ADDRESS, any_contains(&self.ip_cidrs, &answer));
         }
-        if matched
-            && let Some(rc) = self.response_rcode
-            && !response.is_some_and(|r| r.len() >= 12 && r[3] & 0x0F == rc)
-        {
-            matched = false;
+        if self.rule_sets.is_empty() {
+            return groups.done();
         }
-        if matched && !self.query_types.is_empty() && !self.query_types.contains(&qtype) {
-            matched = false;
-        }
-        if matched && !self.rule_sets.is_empty() {
-            let answer = match response {
-                Some(r) if !self.match_source => response_addresses(r),
-                _ => Vec::new(),
-            };
-            let rs_ok = self.rule_sets.iter().any(|tag| {
-                rule_sets.get(tag).is_some_and(|rs| {
-                    if answer.is_empty() {
-                        let ip = if self.match_source { client } else { None };
-                        rs.matches(Some(qname), ip, 0)
-                    } else {
-                        answer
-                            .iter()
-                            .any(|ip| rs.matches(Some(qname), Some(*ip), 0))
-                    }
-                })
-            });
-            if !rs_ok {
-                matched = false;
-            }
-        }
-        if self.invert { !matched } else { matched }
+        let flow = Flow {
+            domain: Some(qname),
+            ips: &answer,
+            port: 0,
+            network: Some(c.network),
+            source: c.client,
+            match_source: self.match_source,
+        };
+        self.rule_sets.iter().any(|tag| {
+            c.sets
+                .get(tag)
+                .is_some_and(|rs| rs.matches_within(&flow, groups))
+        })
     }
 }
 
@@ -1266,11 +1253,20 @@ impl DnsServer {
     }
 
     pub async fn handle_udp_query(&self, query: &[u8], client: Option<IpAddr>) -> Option<Vec<u8>> {
-        let reply = self.handle_query(query, client).await?;
+        let reply = self.answer(query, client, "udp").await?;
         Some(truncate_for_udp(query, reply))
     }
 
-    pub async fn handle_query(&self, query: &[u8], client: Option<IpAddr>) -> Option<Vec<u8>> {
+    pub async fn handle_tcp_query(&self, query: &[u8], client: IpAddr) -> Option<Vec<u8>> {
+        self.answer(query, Some(client), "tcp").await
+    }
+
+    #[cfg(test)]
+    async fn handle_query(&self, query: &[u8], client: Option<IpAddr>) -> Option<Vec<u8>> {
+        self.answer(query, client, "udp").await
+    }
+
+    async fn answer(&self, query: &[u8], client: Option<IpAddr>, network: &str) -> Option<Vec<u8>> {
         let client = client.map(unwrap_v4_mapped);
         let (qend, _) = rr_spans(query)?;
         if query[4..6] != [0, 1] {
@@ -1321,6 +1317,7 @@ impl DnsServer {
                     name: &normalize_host(qname),
                     qtype: *qtype,
                     client,
+                    network,
                     sets: &self.rule_sets.snapshot(),
                 };
                 match self.walk(&c, &parsed).await {
@@ -1371,7 +1368,7 @@ impl DnsServer {
                 .slot
                 .and_then(|s| slots[s].as_ref())
                 .and_then(|r| r.as_deref());
-            if rule.matches(c.name, c.qtype, c.client, c.sets, resp)
+            if rule.matches(c, resp)
                 && let Some(o) = self.terminal(rule, c, resp)
             {
                 return Some(o);
@@ -1449,7 +1446,7 @@ impl DnsServer {
             let resp = bound
                 .and_then(|s| slots[s].as_ref())
                 .and_then(|r| r.as_deref());
-            if !rule.matches(c.name, c.qtype, c.client, c.sets, resp) {
+            if !rule.matches(c, resp) {
                 i += 1;
                 continue;
             }
@@ -6781,6 +6778,93 @@ mod tests {
         };
         assert_eq!(from("10.7.0.1").await, 5);
         assert_eq!(from("192.168.1.1").await, 0);
+    }
+
+    #[tokio::test]
+    async fn response_addresses_and_domains_of_one_rule_are_alternatives() {
+        let up = upstream(0, |n| match n {
+            "bad.test" => Some([1, 2, 3, 9]),
+            _ => Some([9, 9, 9, 9]),
+        })
+        .await;
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": up}],
+            "rules": [
+                {"action": "evaluate", "server": "u", "tag": "ev"},
+                {"match_response": "ev", "domain": ["named.test"], "ip_cidr": ["1.2.3.0/24"],
+                 "action": "predefined", "rcode": 5},
+                {"match_response": "ev", "action": "respond"}
+            ],
+            "final": "u"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config_with_deps(&cfg, None, None, Arc::default(), None).unwrap();
+        for (name, rcode) in [("bad.test", 5), ("named.test", 5), ("good.test", 0)] {
+            let q = make_query(8, name, QTYPE_A);
+            let reply = srv.handle_udp_query(&q, None).await.unwrap();
+            assert_eq!(reply[3] & 0x0F, rcode, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_set_entries_share_groups_with_dns_rules_and_see_the_transport() {
+        let set = |rules: &str| {
+            let raw = format!(r#"{{"version": 2, "rules": {rules}}}"#);
+            Arc::new(RuleSetData::from_bytes("t", "source", raw.as_bytes()).unwrap())
+        };
+        let sets = Arc::new(RuleSets::new(HashMap::from([
+            ("one".to_string(), set(r#"[{"domain": ["a.test"]}]"#)),
+            (
+                "two".to_string(),
+                set(r#"[{"domain": ["a.test"]}, {"domain": ["c.test"]}]"#),
+            ),
+            (
+                "stream".to_string(),
+                set(r#"[{"network": "tcp", "domain": ["d.test"]}]"#),
+            ),
+            (
+                "lan".to_string(),
+                set(r#"[{"source_ip_cidr": ["10.7.0.0/16"], "domain": ["e.test"]}]"#),
+            ),
+        ])));
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": 9}],
+            "rules": [
+                {"query_type": [1], "domain": ["b.test"], "rule_set": ["one"], "action": "predefined", "rcode": 1},
+                {"query_type": [28], "domain": ["b.test", "c.test"], "rule_set": ["two"], "action": "predefined", "rcode": 1},
+                {"query_type": [16], "rule_set": ["stream"], "action": "predefined", "rcode": 1},
+                {"query_type": [15], "rule_set": ["lan"], "source_ip_cidr": ["10.8.0.0/16"], "action": "predefined", "rcode": 1},
+                {"action": "predefined", "rcode": 3}
+            ],
+            "final": "u"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config_with_deps(&cfg, None, None, sets, None).unwrap();
+        let hits = |qtype: u16, client: &'static str| {
+            let srv = &srv;
+            async move {
+                let mut out = String::new();
+                for name in ["a.test", "b.test", "c.test", "d.test", "e.test"] {
+                    let q = make_query(8, name, qtype);
+                    let client: IpAddr = client.parse().unwrap();
+                    let udp = srv.handle_udp_query(&q, Some(client)).await.unwrap()[3] & 0x0F;
+                    let tcp = srv.handle_tcp_query(&q, client).await.unwrap()[3] & 0x0F;
+                    out.push(match (udp, tcp) {
+                        (1, 1) => 'H',
+                        (3, 1) => 'T',
+                        (3, 3) => '-',
+                        other => panic!("{other:?}"),
+                    });
+                }
+                out
+            }
+        };
+        assert_eq!(hits(1, "10.0.0.1").await, "HH---");
+        assert_eq!(hits(28, "10.0.0.1").await, "--H--");
+        assert_eq!(hits(16, "10.0.0.1").await, "---T-");
+        assert_eq!(hits(15, "10.7.0.1").await, "----H");
+        assert_eq!(hits(15, "10.8.0.1").await, "----H");
+        assert_eq!(hits(15, "10.9.0.1").await, "-----");
     }
 
     fn resilient_rules() -> serde_json::Value {

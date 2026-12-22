@@ -1052,7 +1052,7 @@ where
     });
     let mut replies = pin!(
         queries
-            .map(|query| async move { dns.handle_query(&query, Some(client_ip)).await })
+            .map(|query| async move { dns.handle_tcp_query(&query, client_ip).await })
             .buffer_unordered(DNS_STREAM_PIPELINE)
     );
     while let Some(Some(reply)) = replies.next().await {
