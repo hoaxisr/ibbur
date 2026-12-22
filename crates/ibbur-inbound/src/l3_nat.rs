@@ -10,12 +10,9 @@ use std::time::{Duration, Instant};
 
 use ibbur_proto::L3TunnelInfo;
 
-const MAX_L3_NAT_ENTRIES: usize = 4096;
+const MAX_L3_NAT_ENTRIES: usize = crate::tun::MAX_L3_PINNED_FLOWS + 1024;
 const EVICT_BATCH: usize = 64;
-const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-const TCP_CLOSING_TIMEOUT: Duration = Duration::from_secs(15);
-const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const ICMP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const ICMP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const IPPROTO_ICMP: u8 = 1;
 const IPPROTO_TCP: u8 = 6;
@@ -35,7 +32,12 @@ struct NatFlowKey {
 struct NatEntry {
     key: NatFlowKey,
     last_active: Instant,
-    tcp_closing: bool,
+}
+
+impl NatEntry {
+    fn is_icmp(&self) -> bool {
+        matches!(self.key.proto, IPPROTO_ICMP | IPPROTO_ICMPV6)
+    }
 }
 
 /// Outcome of attempting to NAT-translate an outbound IP packet from `/dev/net/tun` to an L3 tunnel.
@@ -82,23 +84,15 @@ impl L3NatTable {
         self.rev.is_empty()
     }
 
-    pub fn prune_expired(&mut self, now: Instant) {
-        let mut stale = Vec::new();
-        for (&rev_key, entry) in &self.rev {
-            let ttl = match entry.key.proto {
-                IPPROTO_TCP if entry.tcp_closing => TCP_CLOSING_TIMEOUT,
-                IPPROTO_TCP => TCP_IDLE_TIMEOUT,
-                IPPROTO_UDP => UDP_IDLE_TIMEOUT,
-                _ => ICMP_IDLE_TIMEOUT,
-            };
-            if now.saturating_duration_since(entry.last_active) >= ttl {
-                stale.push((rev_key, entry.key));
+    pub fn prune_icmp(&mut self, now: Instant) {
+        self.rev.retain(|_, e| {
+            let keep =
+                !e.is_icmp() || now.saturating_duration_since(e.last_active) < ICMP_IDLE_TIMEOUT;
+            if !keep {
+                self.fwd.remove(&e.key);
             }
-        }
-        for (rev_key, fwd_key) in stale {
-            self.rev.remove(&rev_key);
-            self.fwd.remove(&fwd_key);
-        }
+            keep
+        });
     }
 
     /// Removes a specific flow mapping from both forward and reverse NAT tables so delayed
@@ -130,7 +124,7 @@ impl L3NatTable {
         let mut order: Vec<_> = self
             .rev
             .iter()
-            .map(|(k, e)| ((!e.tcp_closing, e.last_active), *k))
+            .map(|(k, e)| ((!e.is_icmp(), e.last_active), *k))
             .collect();
         let n = EVICT_BATCH.min(order.len());
         if n == 0 {
@@ -144,21 +138,10 @@ impl L3NatTable {
         }
     }
 
-    fn get_or_alloc(
-        &mut self,
-        key: NatFlowKey,
-        now: Instant,
-        is_tcp_fin_rst: bool,
-        is_tcp_syn_only: bool,
-    ) -> Option<u16> {
+    fn get_or_alloc(&mut self, key: NatFlowKey, now: Instant) -> Option<u16> {
         if let Some(&nat_port) = self.fwd.get(&key) {
             if let Some(entry) = self.rev.get_mut(&(key.proto, nat_port)) {
                 entry.last_active = now;
-                if is_tcp_syn_only {
-                    entry.tcp_closing = false;
-                } else if is_tcp_fin_rst {
-                    entry.tcp_closing = true;
-                }
                 return Some(nat_port);
             }
             self.fwd.remove(&key);
@@ -190,7 +173,6 @@ impl L3NatTable {
                     NatEntry {
                         key,
                         last_active: now,
-                        tcp_closing: is_tcp_fin_rst && !is_tcp_syn_only,
                     },
                 );
                 return Some(candidate);
@@ -268,8 +250,6 @@ impl L3NatTable {
                 let src_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                 let dst_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                 let flags = pkt[ihl + 13];
-                let is_closing = (flags & 0x05) != 0; // FIN or RST
-                let is_syn_only = (flags & 0x17) == 0x02; // SYN=1, ACK/FIN/RST=0
                 let key = NatFlowKey {
                     proto: IPPROTO_TCP,
                     client_ip: IpAddr::V4(src_ip),
@@ -277,7 +257,7 @@ impl L3NatTable {
                     dst_ip: IpAddr::V4(dst_ip),
                     dst_port,
                 };
-                let Some(nat_port) = self.get_or_alloc(key, now, is_closing, is_syn_only) else {
+                let Some(nat_port) = self.get_or_alloc(key, now) else {
                     return OutboundNatAction::Drop;
                 };
 
@@ -324,7 +304,7 @@ impl L3NatTable {
                     dst_ip: IpAddr::V4(dst_ip),
                     dst_port,
                 };
-                let Some(nat_port) = self.get_or_alloc(key, now, false, false) else {
+                let Some(nat_port) = self.get_or_alloc(key, now) else {
                     return OutboundNatAction::Drop;
                 };
 
@@ -360,7 +340,7 @@ impl L3NatTable {
                     dst_ip: IpAddr::V4(dst_ip),
                     dst_port: 0,
                 };
-                let Some(nat_id) = self.get_or_alloc(key, now, false, false) else {
+                let Some(nat_id) = self.get_or_alloc(key, now) else {
                     return OutboundNatAction::Drop;
                 };
 
@@ -437,8 +417,6 @@ impl L3NatTable {
                 let src_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                 let dst_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                 let flags = pkt[53];
-                let is_closing = (flags & 0x05) != 0;
-                let is_syn_only = (flags & 0x17) == 0x02;
                 let key = NatFlowKey {
                     proto: IPPROTO_TCP,
                     client_ip: IpAddr::V6(src_ip),
@@ -446,7 +424,7 @@ impl L3NatTable {
                     dst_ip: IpAddr::V6(dst_ip),
                     dst_port,
                 };
-                let Some(nat_port) = self.get_or_alloc(key, now, is_closing, is_syn_only) else {
+                let Some(nat_port) = self.get_or_alloc(key, now) else {
                     return OutboundNatAction::Drop;
                 };
 
@@ -490,7 +468,7 @@ impl L3NatTable {
                     dst_ip: IpAddr::V6(dst_ip),
                     dst_port,
                 };
-                let Some(nat_port) = self.get_or_alloc(key, now, false, false) else {
+                let Some(nat_port) = self.get_or_alloc(key, now) else {
                     return OutboundNatAction::Drop;
                 };
 
@@ -518,7 +496,7 @@ impl L3NatTable {
                     dst_ip: IpAddr::V6(dst_ip),
                     dst_port: 0,
                 };
-                let Some(nat_id) = self.get_or_alloc(key, now, false, false) else {
+                let Some(nat_id) = self.get_or_alloc(key, now) else {
                     return OutboundNatAction::Drop;
                 };
 
@@ -585,9 +563,6 @@ impl L3NatTable {
                 };
                 let client_port = entry.key.client_port;
                 entry.last_active = now;
-                if (flags & 0x05) != 0 {
-                    entry.tcp_closing = true;
-                }
 
                 let new_dst = client_v4.octets();
                 pkt[16..20].copy_from_slice(&new_dst);
@@ -819,9 +794,6 @@ impl L3NatTable {
                 };
                 let client_port = entry.key.client_port;
                 entry.last_active = now;
-                if (flags & 0x05) != 0 {
-                    entry.tcp_closing = true;
-                }
 
                 let new_dst = client_v6.octets();
                 pkt[24..40].copy_from_slice(&new_dst);
@@ -1167,11 +1139,11 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_evicts_closing_flows_before_live_ones() {
+    fn a_full_table_evicts_pings_before_tcp_and_udp_flows() {
         let mut nat = L3NatTable::new(test_info());
         let now = Instant::now();
         let key = |i: u32| NatFlowKey {
-            proto: IPPROTO_TCP,
+            proto: [IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_ICMPV6, IPPROTO_UDP][i as usize % 4],
             client_ip: IpAddr::V4(Ipv4Addr::from(0x0a00_0000 | (i >> 16))),
             client_port: i as u16,
             dst_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
@@ -1179,22 +1151,38 @@ mod tests {
         };
         for i in 0..MAX_L3_NAT_ENTRIES as u32 {
             let at = now + Duration::from_millis(u64::from(i));
-            nat.get_or_alloc(key(i), at, i % 2 == 0, false).unwrap();
+            nat.get_or_alloc(key(i), at).unwrap();
         }
         let later = now + Duration::from_secs(10);
         for i in 0..200 {
-            nat.get_or_alloc(key(1_000_000 + i), later, false, true)
-                .unwrap();
+            nat.get_or_alloc(key(1_000_001 + 4 * i), later).unwrap();
         }
         assert!((MAX_L3_NAT_ENTRIES - EVICT_BATCH..=MAX_L3_NAT_ENTRIES).contains(&nat.len()));
-        let live_kept = (0..MAX_L3_NAT_ENTRIES as u32)
-            .filter(|i| i % 2 == 1 && nat.fwd.contains_key(&key(*i)))
-            .count();
-        assert_eq!(live_kept, MAX_L3_NAT_ENTRIES / 2);
-        let closing_gone: Vec<u32> = (0..MAX_L3_NAT_ENTRIES as u32)
-            .filter(|i| i % 2 == 0 && !nat.fwd.contains_key(&key(*i)))
+        let gone: Vec<u32> = (0..MAX_L3_NAT_ENTRIES as u32)
+            .filter(|i| !nat.fwd.contains_key(&key(*i)))
             .collect();
-        assert_eq!(closing_gone, (0..256).map(|i| i * 2).collect::<Vec<u32>>());
+        assert_eq!(gone, (0..256).map(|i| i * 2).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn only_pings_expire_inside_the_table() {
+        let mut nat = L3NatTable::new(test_info());
+        let now = Instant::now();
+        for proto in [IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP] {
+            let key = NatFlowKey {
+                proto,
+                client_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                client_port: 7,
+                dst_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                dst_port: 0,
+            };
+            nat.get_or_alloc(key, now).unwrap();
+        }
+        nat.prune_icmp(now + Duration::from_secs(9));
+        assert_eq!((nat.fwd.len(), nat.rev.len()), (4, 4));
+        nat.prune_icmp(now + Duration::from_secs(10));
+        assert_eq!((nat.fwd.len(), nat.rev.len()), (2, 2));
+        assert!(nat.rev.values().all(|e| !e.is_icmp()));
     }
 
     #[test]
@@ -1210,14 +1198,13 @@ mod tests {
             dst_port: 53,
         };
         for i in 0..MAX_L3_NAT_ENTRIES as u32 {
-            nat.get_or_alloc(key(i), now, false, false).unwrap();
+            nat.get_or_alloc(key(i), now).unwrap();
         }
         let n = 20_000u32;
         let t = Instant::now();
         for i in 0..n {
             let at = now + Duration::from_millis(u64::from(i));
-            nat.get_or_alloc(key(1_000_000 + i), at, false, false)
-                .unwrap();
+            nat.get_or_alloc(key(1_000_000 + i), at).unwrap();
         }
         let per = t.elapsed().as_nanos() / u128::from(n);
         assert!((MAX_L3_NAT_ENTRIES - EVICT_BATCH..=MAX_L3_NAT_ENTRIES).contains(&nat.len()));
@@ -1529,40 +1516,7 @@ mod tests {
             OutboundNatAction::Drop
         );
 
-        // 2. TCP FIN marks closing (15s TTL), then pure SYN reuse resets closing (300s TTL)
         let mut nat = L3NatTable::new(test_info());
-        let mut fin = make_ipv4_tcp_syn(
-            Ipv4Addr::new(192, 168, 90, 5),
-            55555,
-            Ipv4Addr::new(1, 1, 1, 1),
-            443,
-            1240,
-            false,
-        );
-        fin[33] = 0x11; // FIN|ACK
-        assert_eq!(
-            nat.translate_outbound(&mut fin, now),
-            OutboundNatAction::Forward
-        );
-        // Re-sending pure SYN on the same 4-tuple resets tcp_closing -> survives past 20s
-        let mut new_syn = make_ipv4_tcp_syn(
-            Ipv4Addr::new(192, 168, 90, 5),
-            55555,
-            Ipv4Addr::new(1, 1, 1, 1),
-            443,
-            1240,
-            false,
-        );
-        assert_eq!(
-            nat.translate_outbound(&mut new_syn, now),
-            OutboundNatAction::Forward
-        );
-        nat.prune_expired(now + Duration::from_secs(20));
-        assert_eq!(
-            nat.len(),
-            1,
-            "reused pure SYN must reset tcp_closing to 300s TTL"
-        );
 
         // 3. PMTUD ICMPv4 error uses dst_ip as sender (rp_filter=1 safe) and skips multicast src
         let mut big = vec![0u8; 1400];

@@ -29,7 +29,7 @@ fuzz_target!(|data: &[u8]| {
             1 => {
                 std::hint::black_box(nat.translate_inbound(&mut pkt, now));
             }
-            2 => nat.prune_expired(now),
+            2 => nat.prune_icmp(now),
             _ => {
                 let mut out = pkt.clone();
                 drop(nat.translate_outbound(&mut out, now));

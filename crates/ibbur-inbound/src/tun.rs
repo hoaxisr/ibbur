@@ -19,7 +19,15 @@ use crate::relay::{
 #[cfg(target_os = "linux")]
 use crate::tunloop::Engine;
 
-const MAX_L3_PINNED_FLOWS: usize = 4096;
+pub(crate) const MAX_L3_PINNED_FLOWS: usize = 4096;
+#[cfg(target_os = "linux")]
+const L3_EVICT_BATCH: usize = 64;
+#[cfg(target_os = "linux")]
+const L3_TCP_ESTABLISHED_IDLE: Duration = Duration::from_secs(2 * 3600 + 4 * 60);
+#[cfg(target_os = "linux")]
+const L3_TCP_TRANSITORY_IDLE: Duration = Duration::from_secs(4 * 60);
+#[cfg(target_os = "linux")]
+const L3_TCP_CLOSED_IDLE: Duration = Duration::from_secs(10);
 const MAX_L3_STAGED_PACKETS: usize = 32;
 #[cfg(target_os = "linux")]
 const TUN_TXQLEN: libc::c_int = 4096;
@@ -303,9 +311,55 @@ struct L3Attachment {
 struct L3PinnedFlow {
     leaf_tag: Arc<str>,
     last_active: Instant,
-    is_tcp: bool,
-    closing: bool,
+    udp_idle: Option<Duration>,
+    answered: bool,
+    fin_out: bool,
+    fin_in: bool,
     conn: Tracked,
+}
+
+#[cfg(target_os = "linux")]
+impl L3PinnedFlow {
+    fn new(leaf_tag: Arc<str>, now: Instant, udp_idle: Option<Duration>, conn: Tracked) -> Self {
+        Self {
+            leaf_tag,
+            last_active: now,
+            udp_idle,
+            answered: false,
+            fin_out: false,
+            fin_in: false,
+            conn,
+        }
+    }
+
+    fn tcp_sent(&mut self, flags: u8) {
+        self.fin_out |= flags & 0x05 != 0;
+        self.fin_in |= flags & 0x04 != 0;
+    }
+
+    fn tcp_received(&mut self, flags: u8) {
+        self.answered = true;
+        self.fin_in |= flags & 0x05 != 0;
+        self.fin_out |= flags & 0x04 != 0;
+    }
+
+    fn evict_rank(&self) -> (u8, Instant) {
+        let class = match (self.udp_idle, self.fin_out, self.fin_in) {
+            (None, true, true) => 0,
+            (None, false, false) if self.answered => 2,
+            _ => 1,
+        };
+        (class, self.last_active)
+    }
+
+    fn idle_limit(&self) -> Duration {
+        match (self.udp_idle, self.fin_out, self.fin_in) {
+            (Some(idle), ..) => idle,
+            (None, true, true) => L3_TCP_CLOSED_IDLE,
+            (None, false, false) if self.answered => L3_TCP_ESTABLISHED_IDLE,
+            _ => L3_TCP_TRANSITORY_IDLE,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -549,23 +603,20 @@ impl L3BypassManager {
     }
 
     /// Keeps `pinned_flows` synchronized with inbound translated TCP/UDP packets:
-    /// refreshes `last_active` (preventing UDP split-brain on >60s inbound-active streams)
-    /// and marks TCP `closing = true` on remote FIN/RST so stale pins expire in 15s.
+    /// refreshes `last_active` and records the TCP state that decides how long the flow may idle.
     fn sync_inbound_pin(&mut self, leaf_tag: &str, pkt: &[u8], now: Instant) {
         let Some(parsed) = parse_ip_packet(pkt) else {
             return;
         };
         let l4 = parsed.l4_offset;
-        let (client_port, remote_port, is_closing) = match parsed.proto {
+        let (client_port, remote_port) = match parsed.proto {
             6 if parsed.ip_pkt.len() >= l4 + 20 => (
                 u16::from_be_bytes([parsed.ip_pkt[l4 + 2], parsed.ip_pkt[l4 + 3]]),
                 u16::from_be_bytes([parsed.ip_pkt[l4], parsed.ip_pkt[l4 + 1]]),
-                (parsed.ip_pkt[l4 + 13] & 0x05) != 0,
             ),
             17 if parsed.ip_pkt.len() >= l4 + 8 => (
                 u16::from_be_bytes([parsed.ip_pkt[l4 + 2], parsed.ip_pkt[l4 + 3]]),
                 u16::from_be_bytes([parsed.ip_pkt[l4], parsed.ip_pkt[l4 + 1]]),
-                false,
             ),
             _ => return,
         };
@@ -578,8 +629,8 @@ impl L3BypassManager {
         {
             pinned.last_active = now;
             pinned.conn.add_download(parsed.ip_pkt.len());
-            if parsed.proto == 6 && is_closing {
-                pinned.closing = true;
+            if parsed.proto == 6 {
+                pinned.tcp_received(parsed.ip_pkt[l4 + 13]);
             }
         }
     }
@@ -605,6 +656,25 @@ impl L3BypassManager {
         }
     }
 
+    fn make_room(&mut self, now: Instant) {
+        if self.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
+            return;
+        }
+        self.prune_expired_if_due(now);
+        if self.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
+            return;
+        }
+        let mut order: Vec<_> = self
+            .pinned_flows
+            .iter()
+            .map(|(k, f)| (f.evict_rank(), *k))
+            .collect();
+        order.select_nth_unstable_by_key(L3_EVICT_BATCH - 1, |(rank, _)| *rank);
+        for (_, (proto, key)) in &order[..L3_EVICT_BATCH] {
+            self.unpin(*proto, *key);
+        }
+    }
+
     fn prune_expired_if_due(&mut self, now: Instant) {
         if self
             .last_prune
@@ -617,28 +687,20 @@ impl L3BypassManager {
 
     fn prune_expired(&mut self, now: Instant) {
         self.last_prune = Some(now);
-        let closed: Vec<(u8, FlowKey)> = self
+        let ended: Vec<(u8, FlowKey)> = self
             .pinned_flows
             .iter()
-            .filter(|(_, f)| f.conn.is_closed())
+            .filter(|(_, f)| {
+                f.conn.is_closed() || now.saturating_duration_since(f.last_active) >= f.idle_limit()
+            })
             .map(|(k, _)| *k)
             .collect();
-        for (proto, key) in closed {
+        for (proto, key) in ended {
             self.unpin(proto, key);
         }
         for att in self.attached.values_mut() {
-            att.nat.prune_expired(now);
+            att.nat.prune_icmp(now);
         }
-        self.pinned_flows.retain(|_, f| {
-            let ttl = if f.is_tcp && f.closing {
-                Duration::from_secs(15)
-            } else if f.is_tcp {
-                Duration::from_secs(300)
-            } else {
-                Duration::from_secs(60)
-            };
-            now.saturating_duration_since(f.last_active) < ttl
-        });
         // Detach idle/closed L3Attachments so their PumpAbortGuard drops `ch.rx` and frees L3Hub slots.
         let mut closed_tags: Vec<Arc<str>> = Vec::new();
         let pinned_flows = &self.pinned_flows;
@@ -913,7 +975,6 @@ fn handle_incoming_ip_packet(
             let flags = ip_pkt[l4 + 13];
             // Pure SYN only (SYN=1, ACK=0, FIN=0, RST=0) so SYN|FIN or SYN|RST cannot open flows.
             let is_syn = (flags & 0x17) == 0x02;
-            let is_closing = (flags & 0x05) != 0;
             let key = FlowKey {
                 src: SocketAddr::new(src_ip, src_port),
                 dst: SocketAddr::new(dst_ip, dst_port),
@@ -939,7 +1000,7 @@ fn handle_incoming_ip_packet(
                     && !pinned.conn.is_closed()
                 {
                     pinned.last_active = now;
-                    pinned.closing |= is_closing;
+                    pinned.tcp_sent(flags);
                     pinned.conn.add_upload(ip_pkt.len());
                     l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
@@ -953,34 +1014,26 @@ fn handle_incoming_ip_packet(
                     select_l3_bypass_leaf(rt, tag, Network::Tcp, src_ip, key.dst)
                     && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
                 {
-                    if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
-                        l3_mgr.prune_expired_if_due(now);
+                    l3_mgr.make_room(now);
+                    let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
+                    if let Some(p) = &prev
+                        && p.leaf_tag != leaf_tag
+                    {
+                        l3_mgr.remove_nat_flow(&p.leaf_tag, 6, key);
                     }
-                    if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
-                        let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
-                        if let Some(p) = &prev
-                            && p.leaf_tag != leaf_tag
-                        {
-                            l3_mgr.remove_nat_flow(&p.leaf_tag, 6, key);
-                        }
-                        let conn = prev
-                            .filter(|p| p.leaf_tag == leaf_tag && !p.closing && !p.conn.is_closed())
-                            .map(|p| p.conn)
-                            .unwrap_or_else(|| track_l3_flow(rt, tag, "tcp", key, &leaf_tag, &dec));
-                        conn.add_upload(ip_pkt.len());
-                        l3_mgr.pinned_flows.insert(
-                            (6, key),
-                            L3PinnedFlow {
-                                leaf_tag: Arc::clone(&leaf_tag),
-                                last_active: now,
-                                is_tcp: true,
-                                closing: false,
-                                conn,
-                            },
-                        );
-                        l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
-                        return;
-                    }
+                    let conn = prev
+                        .filter(|p| {
+                            p.leaf_tag == leaf_tag && !p.fin_out && !p.fin_in && !p.conn.is_closed()
+                        })
+                        .map(|p| p.conn)
+                        .unwrap_or_else(|| track_l3_flow(rt, tag, "tcp", key, &leaf_tag, &dec));
+                    conn.add_upload(ip_pkt.len());
+                    l3_mgr.pinned_flows.insert(
+                        (6, key),
+                        L3PinnedFlow::new(Arc::clone(&leaf_tag), now, None, conn),
+                    );
+                    l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
+                    return;
                 }
                 if let Some(p) = &prev {
                     l3_mgr.remove_nat_flow(&p.leaf_tag, 6, key);
@@ -1041,26 +1094,17 @@ fn handle_incoming_ip_packet(
                     select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
                 && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
             {
-                if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
-                    l3_mgr.prune_expired_if_due(now);
-                }
-                if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
-                    let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
-                    let conn = track_l3_flow(rt, tag, "udp", key, &leaf_tag, &dec);
-                    conn.add_upload(ip_pkt.len());
-                    l3_mgr.pinned_flows.insert(
-                        (17, key),
-                        L3PinnedFlow {
-                            leaf_tag: Arc::clone(&leaf_tag),
-                            last_active: now,
-                            is_tcp: false,
-                            closing: false,
-                            conn,
-                        },
-                    );
-                    l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
-                    return;
-                }
+                l3_mgr.make_room(now);
+                let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
+                let conn = track_l3_flow(rt, tag, "udp", key, &leaf_tag, &dec);
+                conn.add_upload(ip_pkt.len());
+                let idle = dec.udp_timeout.unwrap_or(udp_opts.udp_timeout);
+                l3_mgr.pinned_flows.insert(
+                    (17, key),
+                    L3PinnedFlow::new(Arc::clone(&leaf_tag), now, Some(idle), conn),
+                );
+                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
+                return;
             }
 
             // 4. L4 UDP relay (HijackDns, FakeIP, VLESS/Trojan/Hy2/TUIC/SS/Direct)
@@ -1905,13 +1949,12 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn pinned(leaf: &str, last_active: Instant, is_tcp: bool) -> L3PinnedFlow {
-        L3PinnedFlow {
-            leaf_tag: Arc::from(leaf),
+        L3PinnedFlow::new(
+            Arc::from(leaf),
             last_active,
-            is_tcp,
-            closing: false,
-            conn: crate::relay::tests::tracked(&ibbur_proto::StatsRegistry::new()),
-        }
+            (!is_tcp).then_some(Duration::from_secs(60)),
+            crate::relay::tests::tracked(&ibbur_proto::StatsRegistry::new()),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -1934,7 +1977,6 @@ mod tests {
         mgr.pinned_flows
             .insert((17, udp_key), pinned("wg0", t0, false));
 
-        // Inbound TCP RST from remote -> client marks pin closing=true (15s TTL instead of 300s)
         let mut rst = vec![0u8; 40];
         rst[0] = 0x45;
         rst[2..4].copy_from_slice(&40u16.to_be_bytes());
@@ -1945,7 +1987,8 @@ mod tests {
         rst[22..24].copy_from_slice(&50000u16.to_be_bytes());
         rst[33] = 0x04; // RST
         mgr.sync_inbound_pin("wg0", &rst, t0 + Duration::from_secs(5));
-        assert!(mgr.pinned_flows.get(&(6, tcp_key)).unwrap().closing);
+        let reset = mgr.pinned_flows.get(&(6, tcp_key)).unwrap();
+        assert!(reset.fin_in && reset.fin_out);
 
         // Inbound UDP reply at t0+40s refreshes UDP last_active so it stays alive at t0+70s
         let udp_reply = build_ipv4_udp_packet(
@@ -1964,17 +2007,284 @@ mod tests {
         assert_eq!(received((17, udp_key)), 32);
         assert_eq!(received((6, tcp_key)), 40);
 
-        // At t0+70s: closing TCP pin (last_active t0+5s + 15s = t0+20s) must be pruned,
+        // At t0+70s: closed TCP pin (last_active t0+5s + 10s = t0+15s) must be pruned,
         // while inbound-refreshed UDP pin (last_active t0+40s + 60s = t0+100s) must remain!
         mgr.prune_expired(t0 + Duration::from_secs(70));
         assert!(
             !mgr.pinned_flows.contains_key(&(6, tcp_key)),
-            "remote TCP RST must mark pin closing so it expires in 15s"
+            "remote TCP RST must close the pin so it expires in 10s"
         );
         assert!(
             mgr.pinned_flows.contains_key(&(17, udp_key)),
             "inbound UDP traffic must keep pinned flow synchronized with NAT table"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct L3Rig {
+        rt: Arc<InboundRuntime>,
+        mgr: L3BypassManager,
+        engine: Engine,
+        opts: crate::tunloop::Opts,
+        sent: mpsc::Receiver<Vec<u8>>,
+        _replies: mpsc::Sender<Vec<u8>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    const FIN: u8 = 0x01;
+    #[cfg(target_os = "linux")]
+    const SYN: u8 = 0x02;
+    #[cfg(target_os = "linux")]
+    const RST: u8 = 0x04;
+    #[cfg(target_os = "linux")]
+    const ACK: u8 = 0x10;
+
+    #[cfg(target_os = "linux")]
+    impl L3Rig {
+        fn new(rules: &str) -> Self {
+            let cfg = ibbur_proto::Config::from_json_str(&format!(
+                r#"{{"endpoints":[{{"type":"wireguard","tag":"wg0","address":["10.0.0.2/32"],
+                "private_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "peers":[{{"address":"127.0.0.1","port":9,"allowed_ips":["0.0.0.0/0"],
+                "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}]}}],
+                "route":{{"rules":{rules},"final":"wg0"}}}}"#
+            ))
+            .unwrap();
+            let rt = Arc::new(InboundRuntime {
+                router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+                outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+                dns: None,
+                stats: ibbur_proto::StatsRegistry::new(),
+            });
+            let opts = crate::tunloop::Opts {
+                tag: "tun-in".into(),
+                dns_hijack: Vec::new(),
+                udp_timeout: Duration::from_secs(200),
+                udp_nat_max: 1024,
+            };
+            let (tx, sent) = mpsc::channel(8192);
+            let (_replies, rx) = mpsc::channel(8);
+            let mut mgr = L3BypassManager::new();
+            let info = ibbur_proto::L3TunnelInfo {
+                local_v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
+                local_v6: None,
+                mtu: 1400,
+                nat_port_min: 40_000,
+                nat_port_max: 45_999,
+            };
+            mgr.handle_open_result(Arc::from("wg0"), Ok(L3Channel { info, tx, rx }), -1);
+            Self {
+                engine: Engine::new(-1, 1400, opts.clone(), Arc::clone(&rt)),
+                rt,
+                mgr,
+                opts,
+                sent,
+                _replies,
+            }
+        }
+
+        fn out(&mut self, pkt: &[u8]) -> Option<u16> {
+            let (udp_tx, _udp_rx) = mpsc::channel(1);
+            handle_incoming_ip_packet(
+                pkt,
+                -1,
+                1400,
+                "tun-in",
+                &self.opts,
+                &self.rt,
+                &mut HashMap::new(),
+                &mut self.mgr,
+                &udp_tx,
+                &mut self.engine,
+            );
+            let sent = self.sent.try_recv().ok()?;
+            Some(u16::from_be_bytes([sent[20], sent[21]]))
+        }
+
+        fn reply(&mut self, pkt: Vec<u8>) {
+            self.mgr.handle_inbound_packet("wg0", pkt, -1);
+        }
+
+        fn alive(&mut self, after: u64) -> (usize, usize, usize) {
+            self.mgr
+                .prune_expired(Instant::now() + Duration::from_secs(after));
+            (
+                self.mgr.pinned_flows.len(),
+                self.mgr.attached.get("wg0").map_or(0, |a| a.nat.len()),
+                self.rt.stats.snapshot().connections.len(),
+            )
+        }
+
+        fn lives(&mut self, secs: u64, what: &str) {
+            assert_eq!(self.alive(secs - 1), (1, 1, 1), "{what} at {secs} - 1");
+            assert_eq!(self.alive(secs + 1), (0, 0, 0), "{what} at {secs} + 1");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    const L3_CLIENT: Ipv4Addr = Ipv4Addr::new(192, 168, 90, 5);
+    #[cfg(target_os = "linux")]
+    const L3_SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 9);
+    #[cfg(target_os = "linux")]
+    const L3_LOCAL: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+
+    #[cfg(target_os = "linux")]
+    fn tcp_segment(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, flags: u8) -> Vec<u8> {
+        let mut p = vec![0u8; 40];
+        p[0] = 0x45;
+        p[3] = 40;
+        p[8] = 64;
+        p[9] = 6;
+        p[12..16].copy_from_slice(&src.octets());
+        p[16..20].copy_from_slice(&dst.octets());
+        p[20..22].copy_from_slice(&sport.to_be_bytes());
+        p[22..24].copy_from_slice(&dport.to_be_bytes());
+        p[32] = 0x50;
+        p[33] = flags;
+        p
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_l3_tcp_flow_lives_as_long_as_its_state_allows() {
+        type Step = (bool, u8);
+        const OUT: bool = true;
+        const IN: bool = false;
+        let open: [Step; 3] = [(OUT, SYN), (IN, SYN | ACK), (OUT, ACK)];
+        let cases: [(&str, &[Step], u64); 7] = [
+            ("established", &[], 2 * 3600 + 4 * 60),
+            ("client fin", &[(OUT, FIN | ACK)], 240),
+            ("server fin", &[(IN, FIN | ACK), (OUT, ACK)], 240),
+            (
+                "both fin",
+                &[(OUT, FIN | ACK), (IN, FIN | ACK), (OUT, ACK)],
+                10,
+            ),
+            ("client rst", &[(OUT, RST)], 10),
+            ("server rst", &[(IN, RST | ACK)], 10),
+            (
+                "data after a client fin",
+                &[(OUT, FIN | ACK), (IN, ACK)],
+                240,
+            ),
+        ];
+        for (name, tail, secs) in cases {
+            let mut rig = L3Rig::new("[]");
+            let mut nat = 0;
+            for &(out, flags) in open.iter().chain(tail) {
+                if out {
+                    let pkt = tcp_segment(L3_CLIENT, 5000, L3_SERVER, 22, flags);
+                    nat = rig.out(&pkt).expect(name);
+                } else {
+                    rig.reply(tcp_segment(L3_SERVER, 22, L3_LOCAL, nat, flags));
+                }
+            }
+            rig.lives(secs, name);
+        }
+        let mut rig = L3Rig::new("[]");
+        rig.out(&tcp_segment(L3_CLIENT, 5000, L3_SERVER, 22, SYN))
+            .unwrap();
+        rig.lives(240, "unanswered syn");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_l3_udp_flow_takes_its_timeout_from_the_rule_the_port_or_the_inbound() {
+        let rules = r#"[{"port":[5000],"outbound":"wg0","udp_timeout":"20m"}]"#;
+        for (port, secs) in [(5000, 1200), (53, 10), (443, 30), (4500, 200)] {
+            let mut rig = L3Rig::new(rules);
+            let ask = build_ipv4_udp_packet(L3_CLIENT, 6000, L3_SERVER, port, b"ask").unwrap();
+            rig.out(&ask).unwrap();
+            rig.lives(secs, &format!("port {port}"));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_l3_table_keeps_established_tcp_and_new_flows_and_drops_the_oldest_others() {
+        let ask = |i: usize| {
+            build_ipv4_udp_packet(L3_CLIENT, 1000 + i as u16, L3_SERVER, 4500, b"ask").unwrap()
+        };
+        let segment = |sport, flags| tcp_segment(L3_CLIENT, sport, L3_SERVER, 22, flags);
+        let (idle, reset, silent) = (11, 9, 12);
+        let full = MAX_L3_PINNED_FLOWS;
+        for newcomer in [ask(full), segment(10, SYN)] {
+            let mut rig = L3Rig::new("[]");
+            let nat = rig.out(&segment(idle, SYN)).unwrap();
+            rig.reply(tcp_segment(L3_SERVER, 22, L3_LOCAL, nat, SYN | ACK));
+            rig.out(&segment(idle, ACK)).unwrap();
+            rig.out(&segment(silent, SYN)).unwrap();
+            for i in 0..full - 3 {
+                rig.out(&ask(i)).unwrap();
+            }
+            rig.out(&segment(reset, SYN)).unwrap();
+            rig.out(&segment(reset, RST)).unwrap();
+            let kept = rig.out(&ask(0)).unwrap();
+            let mut ping = segment(0x0800, 0);
+            ping[9] = 1;
+            rig.out(&ping).unwrap();
+            assert_eq!(rig.alive(0), (full, full + 1, full));
+            rig.out(&newcomer).unwrap();
+            let left = full - 64 + 1;
+            assert_eq!(rig.alive(0), (left, left + 1, left));
+            let has = |pkt: &[u8]| {
+                let key = extract_l3_flow_tuple(pkt).unwrap();
+                rig.mgr.pinned_flows.contains_key(&key)
+            };
+            assert!(has(&segment(idle, ACK)));
+            assert!(has(&ask(full - 4)));
+            assert!(has(&newcomer));
+            assert!(!has(&segment(reset, SYN)));
+            assert!(!has(&segment(silent, SYN)));
+            assert!(!has(&ask(1)));
+            assert_eq!(rig.out(&ask(0)), Some(kept));
+            assert_eq!(rig.out(&segment(idle, ACK)), Some(nat));
+            let nat = &mut rig.mgr.attached.get_mut("wg0").unwrap().nat;
+            assert!(!nat.remove_flow(6, L3_CLIENT.into(), reset, L3_SERVER.into(), 22));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_full_l3_table_sheds_only_expired_flows_when_there_are_some() {
+        let mut rig = L3Rig::new(r#"[{"port":[5000],"outbound":"wg0","udp_timeout":"20m"}]"#);
+        for i in 0..MAX_L3_PINNED_FLOWS {
+            let port = [5000, 4500][usize::from(i == 9)];
+            let ask = build_ipv4_udp_packet(L3_CLIENT, 1000 + i as u16, L3_SERVER, port, b"ask");
+            rig.out(&ask.unwrap()).unwrap();
+        }
+        rig.mgr.make_room(Instant::now() + Duration::from_secs(300));
+        assert_eq!(rig.mgr.pinned_flows.len(), MAX_L3_PINNED_FLOWS - 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_syn_after_a_server_fin_is_a_new_connection_and_a_repeated_syn_is_not() {
+        let mut rig = L3Rig::new("[]");
+        let syn = tcp_segment(L3_CLIENT, 5000, L3_SERVER, 22, SYN);
+        let id = |rig: &L3Rig| {
+            let all = rig.rt.stats.snapshot().connections;
+            assert_eq!(all.len(), 1);
+            all[0].id.clone()
+        };
+        let nat = rig.out(&syn).unwrap();
+        let first = id(&rig);
+        rig.out(&syn).unwrap();
+        assert_eq!(id(&rig), first);
+        rig.reply(tcp_segment(L3_SERVER, 22, L3_LOCAL, nat, FIN | ACK));
+        rig.out(&syn).unwrap();
+        assert_ne!(id(&rig), first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_l3_ping_is_forgotten_after_ten_seconds() {
+        let mut rig = L3Rig::new("[]");
+        let mut ping = tcp_segment(L3_CLIENT, 0x0800, L3_SERVER, 0, 0);
+        ping[9] = 1;
+        rig.out(&ping).unwrap();
+        assert_eq!(rig.alive(9), (0, 1, 0));
+        assert_eq!(rig.alive(11), (0, 0, 0));
     }
 
     #[cfg(target_os = "linux")]
