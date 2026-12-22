@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
+use log::LevelFilter;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use socket2::{SockRef, TcpKeepalive};
@@ -12,12 +13,12 @@ use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::Semaphore;
 
 use ibbur_outbound::OutboundRegistry;
 use ibbur_proto::config::ClashApiConfig;
-use ibbur_proto::{EndpointSwapSpec, LogBroadcaster, StatsRegistry};
-use ibbur_router::Router;
+use ibbur_proto::{EndpointSwapSpec, LogBroadcaster, LogSubscription, StatsRegistry};
+use ibbur_router::{DnsServer, Router};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::autolist_api::{
@@ -28,6 +29,7 @@ const MAX_API_HEADER_BYTES: usize = 32_768;
 const MAX_API_BODY_BYTES: usize = 65_536;
 const MAX_WS_CLIENT_FRAME_BYTES: usize = 65_536;
 const MAX_CONCURRENT_API_CONNS: usize = 64;
+const MAX_STREAMING_API_CONNS: usize = 48;
 const API_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const API_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_LOGS_PING_INTERVAL: Duration = Duration::from_secs(30);
@@ -51,6 +53,9 @@ pub struct ClashApiState {
     pub router: Arc<Router>,
     pub stats: Arc<StatsRegistry>,
     pub logs: LogBroadcaster,
+    pub dns: Option<Arc<DnsServer>>,
+    pub mode: String,
+    streams: Arc<Semaphore>,
 }
 
 impl ClashApiState {
@@ -69,6 +74,9 @@ impl ClashApiState {
             router,
             stats,
             logs,
+            dns: None,
+            mode: "Rule".to_string(),
+            streams: Arc::new(Semaphore::new(MAX_STREAMING_API_CONNS)),
         }
     }
 }
@@ -104,46 +112,57 @@ impl ClashApiServer {
             .with_context(|| format!("bind Clash API on {}", self.listen_addr))?;
         log::info!("Clash API listening on http://{}", self.listen_addr);
 
-        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
-        const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
-            Content-Type: application/json; charset=utf-8\r\n\
-            Access-Control-Allow-Origin: *\r\n\
-            Content-Length: 49\r\n\
-            Connection: close\r\n\r\n\
-            {\"message\":\"too many concurrent API connections\"}";
-        let mut retry = Duration::ZERO;
-        loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => {
-                    retry = Duration::ZERO;
-                    stream
-                }
-                Err(e) => {
-                    retry = (retry * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
-                    log::error!("Clash API accept error: {e}; retrying in {retry:?}");
-                    tokio::time::sleep(retry).await;
-                    continue;
-                }
-            };
-            let _ = stream.set_nodelay(true);
-            enable_api_keepalive(&stream);
-            let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
-                // Non-blocking best-effort 503 so slow peers can never stall the accept loop.
-                let _ = stream.try_write(RESP_503);
+        accept_loop(listener, self.state).await
+    }
+}
+
+async fn accept_loop(listener: TcpListener, state: Arc<ClashApiState>) -> Result<()> {
+    let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_API_CONNS));
+    const RESP_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\n\
+        Content-Type: application/json\r\n\
+        Access-Control-Allow-Origin: *\r\n\
+        Content-Length: 49\r\n\
+        Connection: close\r\n\r\n\
+        {\"message\":\"too many concurrent API connections\"}";
+    let mut retry = Duration::ZERO;
+    loop {
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => {
+                retry = Duration::ZERO;
+                stream
+            }
+            Err(e) => {
+                retry = (retry * 2).clamp(Duration::from_millis(5), Duration::from_secs(1));
+                log::error!("Clash API accept error: {e}; retrying in {retry:?}");
+                tokio::time::sleep(retry).await;
                 continue;
-            };
-            let st = Arc::clone(&self.state);
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = handle_http_conn(stream, st).await;
-            });
-        }
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        enable_api_keepalive(&stream);
+        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+            // Non-blocking best-effort 503 so slow peers can never stall the accept loop.
+            let _ = stream.try_write(RESP_503);
+            continue;
+        };
+        let st = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = handle_http_conn(stream, st).await;
+        });
     }
 }
 
 #[derive(Deserialize)]
 struct SelectBody {
+    #[serde(default)]
     name: String,
+}
+
+#[derive(Deserialize)]
+struct PatchConfigs {
+    #[serde(default, rename = "mode")]
+    _mode: String,
 }
 
 #[derive(Serialize)]
@@ -190,17 +209,117 @@ fn compute_ws_accept(sec_websocket_key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
-fn log_level_rank(level: &str) -> u8 {
-    match level.trim().to_ascii_lowercase().as_str() {
-        "debug" | "trace" => 0,
-        "info" => 1,
-        "warning" | "warn" => 2,
-        "error" | "fatal" => 3,
-        "silent" | "off" => 4,
-        _ => 1,
+fn log_filter(query: &HashMap<String, String>) -> Option<LevelFilter> {
+    Some(
+        match query.get("level").map(String::as_str).unwrap_or_default() {
+            "" | "info" => LevelFilter::Info,
+            "trace" => LevelFilter::Trace,
+            "debug" => LevelFilter::Debug,
+            "warn" | "warning" => LevelFilter::Warn,
+            "error" => LevelFilter::Error,
+            "fatal" | "panic" => LevelFilter::Off,
+            _ => return None,
+        },
+    )
+}
+
+fn configs(state: &ClashApiState) -> serde_json::Value {
+    let log_level = match state.logs.base_level() {
+        LevelFilter::Trace | LevelFilter::Debug => "debug",
+        LevelFilter::Info => "info",
+        LevelFilter::Warn => "warn",
+        LevelFilter::Error | LevelFilter::Off => "error",
+    };
+    serde_json::json!({
+        "port": 0,
+        "socks-port": 0,
+        "redir-port": 0,
+        "tproxy-port": 0,
+        "mixed-port": 0,
+        "allow-lan": false,
+        "bind-address": "*",
+        "mode": state.mode,
+        "mode-list": [state.mode],
+        "log-level": log_level,
+        "ipv6": false,
+        "tun": null
+    })
+}
+
+fn select_proxy(state: &ClashApiState, name: &str, body: &[u8]) -> (u16, &'static str, String) {
+    let bad = |text: &str| {
+        let body = serde_json::json!({ "message": text }).to_string();
+        (400, "Bad Request", body)
+    };
+    if state.outbounds.get(name).is_none() {
+        return (404, "Not Found", DELAY_NOT_FOUND.into());
+    }
+    let Ok(sel) = serde_json::from_slice::<SelectBody>(body) else {
+        return (400, "Bad Request", DELAY_BAD_REQUEST.into());
+    };
+    if state.outbounds.type_of(name) != Some("selector") {
+        return bad("Must be a Selector");
+    }
+    match state.outbounds.select(name, &sel.name) {
+        Ok(()) => (204, "No Content", String::new()),
+        Err(_) => bad("Selector update error: not found"),
     }
 }
 
+struct Ticks {
+    state: Arc<ClashApiState>,
+    path: &'static str,
+    last: (u64, u64),
+    first: bool,
+}
+
+impl Ticks {
+    fn new(state: Arc<ClashApiState>, path: &'static str) -> Self {
+        let last = state.stats.totals();
+        Self {
+            state,
+            path,
+            last,
+            first: true,
+        }
+    }
+
+    fn ticker(&self, query: &HashMap<String, String>) -> tokio::time::Interval {
+        let second = Duration::from_secs(1);
+        let mut ticker = if self.path == "/connections" {
+            let ms = query.get("interval").and_then(|s| s.parse::<u64>().ok());
+            tokio::time::interval(Duration::from_millis(ms.unwrap_or(1000).clamp(100, 60_000)))
+        } else {
+            tokio::time::interval_at(tokio::time::Instant::now() + second, second)
+        };
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        ticker
+    }
+
+    fn next(&mut self) -> Result<String> {
+        let first = std::mem::take(&mut self.first);
+        Ok(match self.path {
+            "/traffic" => {
+                let now = self.state.stats.totals();
+                let last = std::mem::replace(&mut self.last, now);
+                serde_json::to_string(&TrafficSample {
+                    up: now.0.saturating_sub(last.0),
+                    down: now.1.saturating_sub(last.1),
+                })?
+            }
+            "/memory" => {
+                let mut mem = StatsRegistry::memory_info();
+                if first {
+                    mem.inuse = 0;
+                }
+                serde_json::to_string(&mem)?
+            }
+            _ => serde_json::to_string(&self.state.stats.snapshot())?,
+        })
+    }
+}
+
+const TOO_MANY_STREAMS: &str = r#"{"message":"too many concurrent API streams"}"#;
 const DELAY_NOT_FOUND: &str = r#"{"message":"Resource not found"}"#;
 const DELAY_BAD_REQUEST: &str = r#"{"message":"Body invalid"}"#;
 const DEFAULT_DELAY_URL: &str = "https://www.gstatic.com/generate_204";
@@ -707,7 +826,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             let resp = format!(
                 "HTTP/1.1 426 Upgrade Required\r\n\
                  Sec-WebSocket-Version: 13\r\n\
-                 Content-Type: application/json; charset=utf-8\r\n\
+                 Content-Type: application/json\r\n\
                  Access-Control-Allow-Origin: *\r\n\
                  Content-Length: {}\r\n\
                  Connection: close\r\n\r\n{}",
@@ -812,7 +931,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         body
     };
     let method = method_owned.as_str();
-    let path = path_owned.as_str();
+    let path = match path_owned.strip_suffix('/') {
+        None | Some("") => path_owned.as_str(),
+        Some(p) => p,
+    };
 
     if method == "GET"
         && let Some(name) = extract_proxy_delay_name(path)
@@ -1005,59 +1127,56 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             write_json(&mut stream, 200, "OK", &payload).await?;
         }
         ("GET", "/configs") => {
-            let payload = serde_json::json!({
-                "port": 0,
-                "socks-port": 0,
-                "redir-port": 0,
-                "tproxy-port": 0,
-                "mixed-port": 0,
-                "allow-lan": true,
-                "bind-address": "*",
-                "mode": "rule",
-                "log-level": "info",
-                "ipv6": true
-            })
-            .to_string();
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            write_json(&mut stream, 200, "OK", &configs(&state).to_string()).await?;
         }
+        ("PATCH", "/configs")
+            if serde_json::from_slice::<PatchConfigs>(body.as_slice()).is_err() =>
+        {
+            write_json(&mut stream, 400, "Bad Request", DELAY_BAD_REQUEST).await?;
+        }
+        ("PUT" | "PATCH", "/configs") => write_empty(&mut stream, 204, "No Content").await?,
         ("GET", "/proxies") => {
-            let proxies = state.outbounds.snapshot_all();
-            let payload = serde_json::to_string(&serde_json::json!({ "proxies": proxies }))?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
+            let payload = state.outbounds.proxies(state.router.final_outbound());
+            write_json(&mut stream, 200, "OK", &payload.to_string()).await?;
         }
-        ("GET", p) if p.starts_with("/proxies/") => {
-            let name = percent_decode_path(&p["/proxies/".len()..]);
-            if let Some(snap) = state.outbounds.snapshot_one(&name) {
-                let payload = serde_json::to_string(&snap)?;
-                write_json(&mut stream, 200, "OK", &payload).await?;
-            } else {
-                write_json(
-                    &mut stream,
-                    404,
-                    "Not Found",
-                    r#"{"message":"Proxy not found"}"#,
-                )
-                .await?;
+        ("GET", "/group") => {
+            let payload = serde_json::json!({ "proxies": state.outbounds.groups() });
+            write_json(&mut stream, 200, "OK", &payload.to_string()).await?;
+        }
+        ("GET", p) if p.starts_with("/proxies/") || p.starts_with("/group/") => {
+            let (kind, name) = p[1..].split_once('/').unwrap_or_default();
+            let snap = state
+                .outbounds
+                .snapshot_one(&percent_decode_path(name))
+                .filter(|s| kind == "proxies" || s.all.is_some());
+            match snap {
+                Some(snap) => {
+                    let payload = serde_json::to_string(&snap)?;
+                    write_json(&mut stream, 200, "OK", &payload).await?;
+                }
+                None => write_json(&mut stream, 404, "Not Found", DELAY_NOT_FOUND).await?,
             }
         }
         ("PUT", p) if p.starts_with("/proxies/") => {
             let name = percent_decode_path(&p["/proxies/".len()..]);
-            match serde_json::from_slice::<SelectBody>(body.as_slice()) {
-                Ok(sel) => match state.outbounds.select(&name, &sel.name) {
-                    Ok(()) => write_empty(&mut stream, 204, "No Content").await?,
-                    Err(e) => {
-                        let payload = serde_json::to_string(
-                            &serde_json::json!({ "message": e.to_string() }),
-                        )?;
-                        write_json(&mut stream, 400, "Bad Request", &payload).await?;
-                    }
-                },
-                Err(e) => {
-                    let payload =
-                        serde_json::to_string(&serde_json::json!({ "message": e.to_string() }))?;
-                    write_json(&mut stream, 400, "Bad Request", &payload).await?;
-                }
+            let (code, reason, payload) = select_proxy(&state, &name, body.as_slice());
+            if code == 204 {
+                write_empty(&mut stream, code, reason).await?;
+            } else {
+                write_json(&mut stream, code, reason, &payload).await?;
             }
+        }
+        ("GET", "/providers/proxies") => {
+            write_json(&mut stream, 200, "OK", r#"{"providers":{}}"#).await?;
+        }
+        ("GET", "/providers/rules") => {
+            write_json(&mut stream, 200, "OK", r#"{"providers":[]}"#).await?;
+        }
+        ("POST", "/cache/dns/flush") => {
+            if let Some(dns) = &state.dns {
+                dns.clear_cache();
+            }
+            write_empty(&mut stream, 204, "No Content").await?;
         }
         ("GET", "/connections") => {
             let snap = state.stats.snapshot();
@@ -1066,6 +1185,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
         }
         ("DELETE", "/connections") => {
             state.stats.close_all();
+            state.outbounds.notify_network_change();
+            if let Some(dns) = &state.dns {
+                dns.on_network_change();
+            }
             write_empty(&mut stream, 204, "No Content").await?;
         }
         ("DELETE", p) if p.starts_with("/connections/") => {
@@ -1078,22 +1201,29 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<ClashApiState>) -> R
             let payload = serde_json::to_string(&serde_json::json!({ "rules": rules }))?;
             write_json(&mut stream, 200, "OK", &payload).await?;
         }
-        ("GET", "/memory") => {
-            let mem = StatsRegistry::memory_info();
-            let payload = serde_json::to_string(&mem)?;
-            write_json(&mut stream, 200, "OK", &payload).await?;
-        }
-        ("GET", "/traffic") => {
+        ("GET", "/memory" | "/traffic" | "/logs") => {
+            let level = log_filter(&query);
+            if path == "/logs" && level.is_none() {
+                write_json(&mut stream, 400, "Bad Request", DELAY_BAD_REQUEST).await?;
+                return Ok(());
+            }
+            let Ok(_streaming) = Arc::clone(&state.streams).try_acquire_owned() else {
+                write_json(&mut stream, 503, "Service Unavailable", TOO_MANY_STREAMS).await?;
+                return Ok(());
+            };
             drop(body);
-            stream_http_traffic(stream, state).await?;
-        }
-        ("GET", "/logs") => {
-            let min_rank = log_level_rank(query.get("level").map(String::as_str).unwrap_or("info"));
-            drop(body);
-            stream_http_logs(stream, state, min_rank).await?;
+            let ticks = match path {
+                "/memory" => Ticks::new(state, "/memory"),
+                "/traffic" => Ticks::new(state, "/traffic"),
+                _ => {
+                    let logs = state.logs.subscribe(level.unwrap_or(LevelFilter::Info));
+                    return stream_http_logs(stream, logs).await;
+                }
+            };
+            stream_http_ticks(stream, ticks).await?;
         }
         _ => {
-            write_json(&mut stream, 404, "Not Found", r#"{"message":"Not Found"}"#).await?;
+            write_json(&mut stream, 404, "Not Found", DELAY_NOT_FOUND).await?;
         }
     }
     Ok(())
@@ -1229,10 +1359,25 @@ async fn handle_ws_route(
     query: &HashMap<String, String>,
     state: Arc<ClashApiState>,
 ) -> Result<()> {
-    if !matches!(path, "/traffic" | "/memory" | "/logs" | "/connections") {
-        write_json(&mut stream, 404, "Not Found", r#"{"message":"Not Found"}"#).await?;
+    let tick_path = match path.strip_suffix('/').unwrap_or(path) {
+        "/traffic" => Some("/traffic"),
+        "/memory" => Some("/memory"),
+        "/connections" => Some("/connections"),
+        "/logs" => None,
+        _ => {
+            write_json(&mut stream, 404, "Not Found", DELAY_NOT_FOUND).await?;
+            return Ok(());
+        }
+    };
+    let level = log_filter(query);
+    if tick_path.is_none() && level.is_none() {
+        write_json(&mut stream, 400, "Bad Request", DELAY_BAD_REQUEST).await?;
         return Ok(());
     }
+    let Ok(_streaming) = Arc::clone(&state.streams).try_acquire_owned() else {
+        write_json(&mut stream, 503, "Service Unavailable", TOO_MANY_STREAMS).await?;
+        return Ok(());
+    };
 
     let accept = compute_ws_accept(ws_key);
     let handshake = format!(
@@ -1251,169 +1396,68 @@ async fn handle_ws_route(
 
     let (mut rd, mut wr) = stream.into_split();
 
-    match path {
-        "/traffic" => {
-            let (mut prev_up, mut prev_down) = state.stats.totals();
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let (cur_up, cur_down) = state.stats.totals();
-                        let sample = TrafficSample {
-                            up: cur_up.saturating_sub(prev_up),
-                            down: cur_down.saturating_sub(prev_down),
-                        };
-                        prev_up = cur_up;
-                        prev_down = cur_down;
-                        let payload = serde_json::to_string(&sample)?;
-                        if ws_write_frame(&mut wr, 0x01, payload.as_bytes()).await.is_err() {
-                            break;
-                        }
+    let Some(tick_path) = tick_path else {
+        let mut logs = state.logs.subscribe(level.unwrap_or(LevelFilter::Info));
+        let mut ping_ticker = tokio::time::interval(WS_LOGS_PING_INTERVAL);
+        ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate t=0 tick so first heartbeat fires after WS_LOGS_PING_INTERVAL
+        ping_ticker.tick().await;
+        let mut awaiting_pong = false;
+        loop {
+            let sent = tokio::select! {
+                _ = ping_ticker.tick() => {
+                    if awaiting_pong {
+                        let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
+                        break;
                     }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
-                        match ev {
-                            Ok(WsClientEvent::Ping(p)) => {
-                                if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(WsClientEvent::Ignore | WsClientEvent::Pong) => {}
-                            Ok(WsClientEvent::Close) | Err(_) => {
-                                let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
-                                break;
-                            }
-                        }
-                    }
+                    awaiting_pong = true;
+                    ws_write_frame(&mut wr, 0x09, b"hb").await
                 }
+                entry = logs.recv() => {
+                    let Some(entry) = entry else { break };
+                    ws_write_frame(&mut wr, 0x01, serde_json::to_string(&entry)?.as_bytes()).await
+                }
+                ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
+                    if matches!(ev, Ok(WsClientEvent::Pong)) {
+                        awaiting_pong = false;
+                    }
+                    ws_answer_client(&mut wr, ev).await
+                }
+            };
+            if sent.is_err() {
+                break;
             }
         }
-        "/memory" => {
-            let mut ticker = tokio::time::interval(Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let mem = StatsRegistry::memory_info();
-                        let payload = serde_json::to_string(&mem)?;
-                        if ws_write_frame(&mut wr, 0x01, payload.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
-                        match ev {
-                            Ok(WsClientEvent::Ping(p)) => {
-                                if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(WsClientEvent::Ignore | WsClientEvent::Pong) => {}
-                            Ok(WsClientEvent::Close) | Err(_) => {
-                                let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+        return Ok(());
+    };
+    let mut ticks = Ticks::new(state, tick_path);
+    let mut ticker = ticks.ticker(query);
+    loop {
+        let sent = tokio::select! {
+            _ = ticker.tick() => ws_write_frame(&mut wr, 0x01, ticks.next()?.as_bytes()).await,
+            ev = ws_read_client_event(&mut rd, &mut rx_buf) => ws_answer_client(&mut wr, ev).await,
+        };
+        if sent.is_err() {
+            break;
         }
-        "/connections" => {
-            let interval_ms = query
-                .get("interval")
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(1000)
-                .clamp(100, 60_000);
-            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        let snap = state.stats.snapshot();
-                        let payload = serde_json::to_string(&snap)?;
-                        if ws_write_frame(&mut wr, 0x01, payload.as_bytes()).await.is_err() {
-                            break;
-                        }
-                    }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
-                        match ev {
-                            Ok(WsClientEvent::Ping(p)) => {
-                                if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(WsClientEvent::Ignore | WsClientEvent::Pong) => {}
-                            Ok(WsClientEvent::Close) | Err(_) => {
-                                let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        "/logs" => {
-            let min_rank = log_level_rank(query.get("level").map(String::as_str).unwrap_or("info"));
-            let mut rx = state.logs.subscribe();
-            let mut ping_ticker = tokio::time::interval(WS_LOGS_PING_INTERVAL);
-            ping_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Skip immediate t=0 tick so first heartbeat fires after WS_LOGS_PING_INTERVAL
-            ping_ticker.tick().await;
-            let mut awaiting_pong = false;
-            loop {
-                tokio::select! {
-                    _ = ping_ticker.tick() => {
-                        if awaiting_pong {
-                            let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
-                            break;
-                        }
-                        if ws_write_frame(&mut wr, 0x09, b"hb").await.is_err() {
-                            break;
-                        }
-                        awaiting_pong = true;
-                    }
-                    res = rx.recv() => {
-                        match res {
-                            Ok(entry) => {
-                                if log_level_rank(&entry.level) >= min_rank {
-                                    let payload = serde_json::to_string(&entry)?;
-                                    if ws_write_frame(&mut wr, 0x01, payload.as_bytes()).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
-                        }
-                    }
-                    ev = ws_read_client_event(&mut rd, &mut rx_buf) => {
-                        match ev {
-                            Ok(WsClientEvent::Ping(p)) => {
-                                if ws_write_frame(&mut wr, 0x0A, &p).await.is_err() {
-                                    break;
-                                }
-                            }
-                            Ok(WsClientEvent::Pong) => {
-                                awaiting_pong = false;
-                            }
-                            Ok(WsClientEvent::Ignore) => {}
-                            Ok(WsClientEvent::Close) | Err(_) => {
-                                let _ = ws_write_frame(&mut wr, 0x08, &[]).await;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
     }
-
     Ok(())
+}
+
+async fn ws_answer_client(wr: &mut OwnedWriteHalf, ev: Result<WsClientEvent>) -> Result<()> {
+    match ev {
+        Ok(WsClientEvent::Ping(p)) => ws_write_frame(wr, 0x0A, &p).await,
+        Ok(WsClientEvent::Ignore | WsClientEvent::Pong) => Ok(()),
+        Ok(WsClientEvent::Close) | Err(_) => {
+            let _ = ws_write_frame(wr, 0x08, &[]).await;
+            bail!("websocket closed by the client")
+        }
+    }
 }
 
 async fn write_http_stream_headers(wr: &mut OwnedWriteHalf) -> Result<()> {
     let head = "HTTP/1.1 200 OK\r\n\
-                Content-Type: application/json; charset=utf-8\r\n\
+                Content-Type: application/json\r\n\
                 Access-Control-Allow-Origin: *\r\n\
                 Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
                 Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
@@ -1439,73 +1483,40 @@ async fn write_http_chunk_line(wr: &mut OwnedWriteHalf, json: &str) -> Result<()
     Ok(())
 }
 
-async fn stream_http_traffic(stream: TcpStream, state: Arc<ClashApiState>) -> Result<()> {
+async fn stream_http_ticks(stream: TcpStream, mut ticks: Ticks) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     write_http_stream_headers(&mut wr).await?;
-    let (mut prev_up, mut prev_down) = state.stats.totals();
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ticker = ticks.ticker(&HashMap::new());
     let mut drain = [0u8; 64];
     loop {
         tokio::select! {
-            _ = ticker.tick() => {
-                let (cur_up, cur_down) = state.stats.totals();
-                let sample = TrafficSample {
-                    up: cur_up.saturating_sub(prev_up),
-                    down: cur_down.saturating_sub(prev_down),
-                };
-                prev_up = cur_up;
-                prev_down = cur_down;
-                let payload = serde_json::to_string(&sample)?;
-                if write_http_chunk_line(&mut wr, &payload).await.is_err() {
-                    break;
-                }
-            }
+            _ = ticker.tick() => write_http_chunk_line(&mut wr, &ticks.next()?).await?,
             res = rd.read(&mut drain) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                if !matches!(res, Ok(n) if n > 0) {
+                    return Ok(());
                 }
             }
         }
     }
-    Ok(())
 }
 
-async fn stream_http_logs(
-    stream: TcpStream,
-    state: Arc<ClashApiState>,
-    min_rank: u8,
-) -> Result<()> {
+async fn stream_http_logs(stream: TcpStream, mut logs: LogSubscription) -> Result<()> {
     let (mut rd, mut wr) = stream.into_split();
     write_http_stream_headers(&mut wr).await?;
-    let mut rx = state.logs.subscribe();
     let mut drain = [0u8; 64];
     loop {
         tokio::select! {
-            res = rx.recv() => {
-                match res {
-                    Ok(entry) => {
-                        if log_level_rank(&entry.level) >= min_rank {
-                            let payload = serde_json::to_string(&entry)?;
-                            if write_http_chunk_line(&mut wr, &payload).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
+            entry = logs.recv() => {
+                let Some(entry) = entry else { return Ok(()) };
+                write_http_chunk_line(&mut wr, &serde_json::to_string(&entry)?).await?;
             }
             res = rd.read(&mut drain) => {
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                if !matches!(res, Ok(n) if n > 0) {
+                    return Ok(());
                 }
             }
         }
     }
-    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -1557,7 +1568,7 @@ fn desync2_control(
 async fn write_json(stream: &mut TcpStream, code: u16, reason: &str, body: &str) -> Result<()> {
     let resp = format!(
         "HTTP/1.1 {code} {reason}\r\n\
-         Content-Type: application/json; charset=utf-8\r\n\
+         Content-Type: application/json\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
          Access-Control-Allow-Headers: Content-Type, Authorization, X-Awgm-Token, Last-Event-ID\r\n\
@@ -1871,11 +1882,11 @@ mod tests {
             assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 101"));
             // Wait briefly for server task to subscribe before publishing
             tokio::time::sleep(Duration::from_millis(20)).await;
-            logs.publish("info", "filtered out".to_string());
-            logs.publish("warning", "visible warn".to_string());
+            logs.publish(log::Level::Info, "filtered out".to_string());
+            logs.publish(log::Level::Warn, "visible warn".to_string());
             let frame = read_ws_text_frame(&mut cli).await;
             let v: serde_json::Value = serde_json::from_str(&frame).unwrap();
-            assert_eq!(v["type"], "warning");
+            assert_eq!(v["type"], "warn");
             assert_eq!(v["payload"], "visible warn");
         }
 
@@ -1888,6 +1899,233 @@ mod tests {
         let mut resp = Vec::new();
         cli.read_to_end(&mut resp).await.unwrap();
         String::from_utf8_lossy(&resp).into_owned()
+    }
+
+    async fn serve(cfg: serde_json::Value) -> SocketAddr {
+        let cfg: Config = serde_json::from_value(cfg).unwrap();
+        let state = Arc::new(ClashApiState::new(
+            "t".to_string(),
+            None,
+            OutboundRegistry::from_config(&cfg).unwrap(),
+            Arc::new(Router::from_config(&cfg, None).unwrap()),
+            StatsRegistry::new(),
+            LogBroadcaster::new(8),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(accept_loop(listener, state));
+        addr
+    }
+
+    async fn call(addr: SocketAddr, line: &str, body: &str) -> (u16, serde_json::Value) {
+        let r = tokio::time::timeout(
+            Duration::from_secs(5),
+            http_roundtrip(
+                addr,
+                &format!(
+                    "{line} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            ),
+        )
+        .await
+        .expect(line);
+        let (head, body) = r.split_once("\r\n\r\n").unwrap();
+        (
+            head[9..12].parse().unwrap(),
+            serde_json::from_str(body).unwrap_or_default(),
+        )
+    }
+
+    fn message(text: &str) -> serde_json::Value {
+        serde_json::json!({ "message": text })
+    }
+
+    fn mixed_outbounds() -> serde_json::Value {
+        serde_json::json!({
+            "endpoints": [{"type": "masque", "tag": "warp", "endpoint_v4": "162.159.198.1", "ipv4": "172.16.0.2", "transport": "h3"}],
+            "outbounds": [
+                {"type": "direct", "tag": "d"},
+                {"type": "block", "tag": "b"},
+                {"type": "socks", "tag": "s", "server": "127.0.0.1", "server_port": 9},
+                {"type": "selector", "tag": "sel", "outbounds": ["d", "auto"]},
+                {"type": "urltest", "tag": "auto", "outbounds": ["d", "s"]}
+            ],
+            "route": {"final": "sel"}
+        })
+    }
+
+    #[tokio::test]
+    async fn proxies_carry_a_global_group_that_starts_with_the_default() {
+        let addr = serve(mixed_outbounds()).await;
+        for path in ["/proxies", "/proxies/"] {
+            let (code, v) = call(addr, &format!("GET {path}"), "").await;
+            assert_eq!(code, 200);
+            assert_eq!(
+                v["proxies"]["GLOBAL"],
+                serde_json::json!({
+                    "type": "Fallback", "name": "GLOBAL", "udp": true, "history": [],
+                    "all": ["sel", "s", "auto", "warp"], "now": "sel"
+                })
+            );
+            assert_eq!(
+                v["proxies"]["b"],
+                serde_json::json!({"type": "Reject", "name": "b", "udp": true, "history": []})
+            );
+            assert_eq!(v["proxies"]["s"]["type"], "SOCKS");
+            assert_eq!(v["proxies"].as_object().unwrap().len(), 7);
+        }
+        assert_eq!(
+            call(addr, "GET /proxies/GLOBAL", "").await,
+            (404, message("Resource not found"))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_selector_can_be_switched() {
+        let addr = serve(mixed_outbounds()).await;
+        let bad = message("Body invalid");
+        let missing = message("Selector update error: not found");
+        let not_selector = message("Must be a Selector");
+        for (tag, body, want) in [
+            ("nope", "x", (404, message("Resource not found"))),
+            ("sel", "x", (400, bad.clone())),
+            ("sel", "", (400, bad.clone())),
+            ("sel", r#"{"name":5}"#, (400, bad.clone())),
+            ("sel", "{}", (400, missing.clone())),
+            ("sel", r#"{"name":"s"}"#, (400, missing)),
+            ("auto", "x", (400, bad)),
+            ("auto", r#"{"name":"d"}"#, (400, not_selector.clone())),
+            ("d", r#"{"name":"d"}"#, (400, not_selector)),
+            ("sel", r#"{"name":"auto"}"#, (204, serde_json::Value::Null)),
+        ] {
+            assert_eq!(
+                call(addr, &format!("PUT /proxies/{tag}"), body).await,
+                want,
+                "{tag} {body}"
+            );
+        }
+        let (_, v) = call(addr, "GET /proxies/sel", "").await;
+        assert_eq!(v["now"], "auto");
+    }
+
+    #[tokio::test]
+    async fn configs_match_the_reference_schema() {
+        let addr = serve(mixed_outbounds()).await;
+        let (code, v) = call(addr, "GET /configs", "").await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "port": 0, "socks-port": 0, "redir-port": 0, "tproxy-port": 0, "mixed-port": 0,
+                "allow-lan": false, "bind-address": "*", "mode": "Rule", "mode-list": ["Rule"],
+                "log-level": "error", "ipv6": false, "tun": null
+            })
+        );
+        for (line, body, code) in [
+            ("PUT /configs", "{}", 204),
+            ("PATCH /configs", r#"{"mode":"Rule"}"#, 204),
+            ("PATCH /configs", r#"{"mode":"Global"}"#, 204),
+            ("PATCH /configs", r#"{"mode":5}"#, 400),
+            ("PATCH /configs", "x", 400),
+        ] {
+            assert_eq!(call(addr, line, body).await.0, code, "{line} {body}");
+        }
+        assert_eq!(call(addr, "GET /configs", "").await.1["mode"], "Rule");
+    }
+
+    #[tokio::test]
+    async fn groups_and_providers_answer_dashboards() {
+        let addr = serve(mixed_outbounds()).await;
+        let (code, v) = call(addr, "GET /group", "").await;
+        assert_eq!(code, 200);
+        let names: Vec<&str> = v["proxies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["sel", "auto"]);
+        assert_eq!(call(addr, "GET /group/sel", "").await.1["now"], "d");
+        for (line, want) in [
+            ("GET /group/d", (404, message("Resource not found"))),
+            ("GET /group/nope", (404, message("Resource not found"))),
+            (
+                "GET /providers/proxies",
+                (200, serde_json::json!({"providers": {}})),
+            ),
+            (
+                "GET /providers/rules",
+                (200, serde_json::json!({"providers": []})),
+            ),
+        ] {
+            assert_eq!(call(addr, line, "").await, want, "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connections_report_the_memory_in_use() {
+        let addr = serve(mixed_outbounds()).await;
+        let (_, v) = call(addr, "GET /connections", "").await;
+        assert!(v["memory"].as_u64().unwrap() > 100_000, "{v}");
+    }
+
+    async fn stream_lines(addr: SocketAddr, path: &str, count: usize) -> Vec<String> {
+        let mut cli = TcpStream::connect(addr).await.unwrap();
+        cli.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(cli));
+        let mut out = Vec::new();
+        while out.len() < count {
+            let l = lines.next_line().await.unwrap().unwrap();
+            if l.starts_with('{') {
+                out.push(l);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn memory_streams_and_starts_at_zero() {
+        let addr = serve(mixed_outbounds()).await;
+        let got = tokio::time::timeout(Duration::from_secs(4), stream_lines(addr, "/memory", 2))
+            .await
+            .unwrap();
+        assert_eq!(got[0], r#"{"inuse":0,"oslimit":0}"#);
+        let v: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
+        assert!(v["inuse"].as_u64().unwrap() > 100_000, "{v}");
+    }
+
+    #[tokio::test]
+    async fn logs_refuse_an_unknown_level() {
+        let addr = serve(mixed_outbounds()).await;
+        for level in ["bogus", "INFO", "silent"] {
+            assert_eq!(
+                call(addr, &format!("GET /logs?level={level}"), "").await,
+                (400, message("Body invalid")),
+                "{level}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_clients_leave_room_for_plain_requests() {
+        let addr = serve(mixed_outbounds()).await;
+        let mut streams = Vec::new();
+        for _ in 0..MAX_CONCURRENT_API_CONNS {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(b"GET /logs HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            streams.push(c);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(call(addr, "GET /version", "").await.0, 200);
+        let mut head = [0u8; 12];
+        streams[0].read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
     }
 
     #[tokio::test]
@@ -2219,8 +2457,7 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(dec.outbound, "vpn-main");
-        assert_eq!(dec.rule_name, "Autolist");
-        assert_eq!(dec.rule_payload, "video.example.com");
+        assert_eq!(dec.rule, "autolist=video.example.com => route(vpn-main)");
 
         // Record a DPI failure suspect to verify GET /v1/autolist surfaces suspects & counters
         router.autolist().record_failure(

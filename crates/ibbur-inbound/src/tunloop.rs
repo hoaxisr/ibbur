@@ -9,12 +9,11 @@ use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
-use ibbur_proto::stats::ActiveConnection;
-use ibbur_proto::{BoxFuture, ProxyStream, TargetAddr};
+use ibbur_proto::{BoxFuture, LogId, ProxyStream, TargetAddr};
 
 use crate::relay::{
-    BROKEN_UPLOAD_LINGER, ConnGuard, ConnLog, InboundRuntime, Planned, TcpPlan, dial_upstream,
-    handle_hijacked_tcp_dns, plan_tcp, track,
+    BROKEN_UPLOAD_LINGER, InboundRuntime, Planned, TcpPlan, Tracked, dial_upstream,
+    handle_hijacked_tcp_dns, log_inbound, plan_tcp, track,
 };
 
 const RING_CAP: usize = 64 * 1024;
@@ -76,7 +75,7 @@ enum Conn {
 }
 
 struct Flow {
-    log: ConnLog,
+    log: LogId,
     key: Key,
     conn: Conn,
     waker: Waker,
@@ -106,7 +105,7 @@ struct Flow {
     ack_due: bool,
     last_win: u16,
     dead: bool,
-    stat: Option<(Arc<ActiveConnection>, ConnGuard)>,
+    stat: Option<Tracked>,
     born: Instant,
     sniff_until: Option<Instant>,
 }
@@ -506,16 +505,19 @@ impl Engine {
                 id,
                 ready: Arc::clone(&self.ready),
             }));
+            let log = LogId::new();
+            let (peer, dst, tag) = (s.key.0, s.key.1, &self.opts.tag);
+            log.sync_scope(|| {
+                if self.opts.dns_hijack.contains(&dst.ip()) {
+                    log::info!("inbound/tun[{tag}]: inbound DNS connection from {peer}");
+                } else {
+                    log_inbound("tun", tag, peer, &TargetAddr::Ip(dst), None);
+                }
+            });
             self.flows.insert(
                 id,
                 Flow {
-                    log: ConnLog::open(
-                        "tun",
-                        &self.opts.tag,
-                        s.key.0,
-                        &TargetAddr::Ip(s.key.1),
-                        None,
-                    ),
+                    log,
                     key: s.key,
                     conn: Conn::Waiting(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT))),
                     born: Instant::now(),
@@ -585,7 +587,7 @@ impl Engine {
         let mtu = self.mtu;
         let mut gone = Vec::new();
         for (id, f) in self.flows.iter_mut() {
-            if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed())
+            if f.stat.as_ref().is_some_and(|c| c.is_closed())
                 || f.broken
                     .is_some_and(|t| now.duration_since(t) >= BROKEN_UPLOAD_LINGER)
             {
@@ -727,7 +729,9 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
     let dns = o.dns_hijack.contains(&f.key.1.ip()).then_some("dns");
-    match plan_tcp(rt, &f.log, &o.tag, None, peer, target, &f.up, expired, dns) {
+    let log = f.log;
+    let plan = log.sync_scope(|| plan_tcp(rt, &o.tag, None, peer, target, &f.up, expired, dns));
+    match plan {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
             Dial::Drop
@@ -736,16 +740,16 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
         Ok(Planned::Ready(TcpPlan::Reject)) => Dial::Drop,
         Ok(Planned::Ready(TcpPlan::Dns(dns))) => {
             let (ours, theirs) = tokio::io::duplex(UP_CAP);
-            tokio::spawn(async move {
+            tokio::spawn(log.scope(async move {
                 let _ = handle_hijacked_tcp_dns(theirs, Vec::new(), &dns, peer.ip()).await;
-            });
+            }));
             Dial::Go(Conn::Dialing(Box::pin(async move {
                 Ok(Box::new(ours) as ProxyStream)
             })))
         }
         Ok(Planned::Ready(TcpPlan::Dial(d))) => {
-            f.stat = Some(track(rt, &o.tag, "tun", peer, &d));
-            Dial::Go(Conn::Dialing(Box::pin(dial_upstream(rt, &d))))
+            f.stat = Some(track(rt, "tcp", "tun", &o.tag, peer, &d.target, &d.dec));
+            Dial::Go(Conn::Dialing(Box::pin(log.scope(dial_upstream(rt, &d)))))
         }
     }
 }
@@ -835,7 +839,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
             }
             Poll::Ready(Ok(n)) => {
                 f.up.drain(..n);
-                if let Some((c, _)) = &f.stat {
+                if let Some(c) = &f.stat {
                     rt.stats.add_upload(c, n as u64);
                 }
             }
@@ -869,7 +873,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
                     f.out_eof = true;
                 } else {
                     f.end += n;
-                    if let Some((c, _)) = &f.stat {
+                    if let Some(c) = &f.stat {
                         rt.stats.add_download(c, n as u64);
                     }
                 }
@@ -1703,6 +1707,19 @@ mod tests {
         })
     }
 
+    fn hijack_lines(first: &str) -> Vec<String> {
+        use crate::relay::tests::{logged, split_prefix};
+        let opened = logged(log::Level::Info, first);
+        let (id, _) = split_prefix(&opened[0]).unwrap();
+        [log::Level::Info, log::Level::Debug]
+            .iter()
+            .flat_map(|l| logged(*l, ""))
+            .filter_map(|m| split_prefix(&m).map(|(i, r)| (i, r.to_string())))
+            .filter(|(i, r)| *i == id && (r.contains("inbound") || r.contains("dns: exchange ")))
+            .map(|(_, r)| r)
+            .collect()
+    }
+
     fn ads_query() -> Vec<u8> {
         let mut q = vec![0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0];
         q.extend_from_slice(b"\x03ads\x07blocked\x00\x00\x01\x00\x01");
@@ -1726,6 +1743,7 @@ mod tests {
             )),
             stats: ibbur_proto::StatsRegistry::new(),
         });
+        crate::relay::tests::captured_logs();
         let dns_ip: IpAddr = "192.0.2.202".parse().unwrap();
         let peer = spawn_with(rt, SocketAddr::new(dns_ip, 5353), vec![dns_ip]);
         let client = peer.key.0;
@@ -1751,10 +1769,20 @@ mod tests {
         assert_eq!((&ip[12..16], ip[9]), (&[192, 0, 2, 202][..], 17));
         let dns = &ip[28..];
         assert_eq!((&dns[..2], dns[3] & 0x0f), (&[0x12, 0x34][..], 5));
+        assert_eq!(
+            hijack_lines("inbound DNS packet"),
+            [
+                format!("inbound/tun[tun-in]: inbound DNS packet from {client}"),
+                "dns: exchange ads.blocked. IN A".to_string(),
+            ]
+        );
+        let plain = format!("inbound packet connection to {dns_ip}:5353");
+        assert!(crate::relay::tests::logged(log::Level::Info, &plain).is_empty());
     }
 
     #[tokio::test]
     async fn tcp_to_the_tun_dns_address_is_dns_for_the_route_rules() {
+        crate::relay::tests::captured_logs();
         let dns_ip: IpAddr = "192.0.2.202".parse().unwrap();
         let peer = spawn_with(dns_rt(), SocketAddr::new(dns_ip, 5353), vec![dns_ip]);
         let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
@@ -1764,6 +1792,16 @@ mod tests {
         peer.send(cseq, sseq, ACK | PSH, 65535, &[], &msg).await;
         let d = peer.until(|g| !g.data.is_empty()).await;
         assert_eq!((&d.data[2..4], d.data[5] & 0x0f), (&[0x12, 0x34][..], 5));
+        assert_eq!(
+            hijack_lines("inbound DNS connection"),
+            [
+                format!(
+                    "inbound/tun[tun-in]: inbound DNS connection from {}",
+                    peer.key.0
+                ),
+                "dns: exchange ads.blocked. IN A".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1959,6 +1997,143 @@ mod tests {
         .await;
         assert_eq!(&joined[28..], &data[..]);
         assert_eq!(&joined[12..16], &[127, 0, 0, 1]);
+    }
+
+    async fn listed(rt: &InboundRuntime, n: usize) -> Vec<serde_json::Value> {
+        within(async {
+            loop {
+                let all = rt.stats.snapshot().connections;
+                if all.len() == n {
+                    return all
+                        .into_iter()
+                        .map(|c| serde_json::to_value(c).unwrap())
+                        .collect();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_udp_flow_is_listed_counted_and_closed_on_request() {
+        crate::relay::tests::captured_logs();
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = echo.local_addr().unwrap();
+        let rt = udp_rt("[]");
+        let peer = spawn_opts(Arc::clone(&rt), addr, udp_opts(300_000, 1024));
+        let client = peer.key.0;
+        send_udp(&peer, client, addr, b"one");
+        let first = sender(&echo).await;
+        echo.send_to(b"reply", first).await.unwrap();
+        within(async {
+            while rt.stats.totals() != (3, 5) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let c = listed(&rt, 1).await.remove(0);
+        assert_eq!((&c["upload"], &c["download"]), (&3.into(), &5.into()));
+        assert_eq!(c["metadata"]["network"], "udp");
+        assert_eq!(c["metadata"]["type"], "tun/tun-in");
+        assert_eq!(c["metadata"]["sourceIP"], client.ip().to_string());
+        assert_eq!(c["metadata"]["destinationPort"], addr.port().to_string());
+        let opened = crate::relay::tests::logged(
+            log::Level::Info,
+            &format!("inbound/tun[tun-in]: inbound packet connection to {addr}"),
+        );
+        assert_eq!(opened.len(), 1);
+        rt.stats.close_all();
+        listed(&rt, 0).await;
+        send_udp(&peer, client, addr, b"two");
+        assert_ne!(sender(&echo).await, first);
+    }
+
+    #[tokio::test]
+    async fn an_l3_forwarded_flow_is_listed_counted_logged_and_closed_on_request() {
+        crate::relay::tests::captured_logs();
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"endpoints":[{"type":"wireguard","tag":"l3-leaf","address":["10.0.0.2/32"],
+            "private_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "peers":[{"address":"127.0.0.1","port":9,"allowed_ips":["0.0.0.0/0"],
+            "public_key":"CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}]}],
+            "outbounds":[{"type":"selector","tag":"l3-sel","outbounds":["l3-leaf"]}],
+            "route":{"final":"l3-sel"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let dst: SocketAddr = "192.0.2.9:4500".parse().unwrap();
+        let peer = spawn_opts(Arc::clone(&rt), dst, udp_opts(300_000, 1024));
+        let client = peer.key.0;
+        send_udp(&peer, client, dst, b"0123456789");
+        listed(&rt, 1).await;
+        send_udp(&peer, client, dst, b"0123456789");
+        within(async {
+            while rt.stats.totals() != (76, 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        peer.send(7, 0, SYN, 65535, &[2, 4, 0x05, 0xb4], &[]).await;
+        let all = listed(&rt, 2).await;
+        let by = |n: &str| {
+            all.iter()
+                .find(|c| c["metadata"]["network"] == n)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(by("udp")["upload"], 76);
+        assert_eq!(by("tcp")["upload"], 44);
+        assert_eq!(by("tcp")["rule"], "final");
+        assert_eq!(
+            by("tcp")["chains"],
+            serde_json::json!(["l3-leaf", "l3-sel"])
+        );
+        peer.send(7, 0, SYN, 65535, &[2, 4, 0x05, 0xb4], &[]).await;
+        within(async {
+            while rt.stats.totals() != (164, 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let again = listed(&rt, 2).await;
+        assert!(again.iter().any(|c| c["id"] == by("tcp")["id"]));
+        peer.send(8, 1, FIN | ACK, 65535, &[], &[]).await;
+        peer.send(9, 0, SYN, 65535, &[2, 4, 0x05, 0xb4], &[]).await;
+        within(async {
+            while rt.stats.totals() != (248, 0) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let reused = listed(&rt, 2).await;
+        assert!(reused.iter().all(|c| c["id"] != by("tcp")["id"]));
+        let lines: Vec<String> = crate::relay::tests::logged(log::Level::Info, "[l3-leaf]")
+            .iter()
+            .filter_map(|m| crate::relay::tests::split_prefix(m).map(|(_, r)| r.to_string()))
+            .collect();
+        let line = |n: &str| {
+            format!(
+                "router: pre-match: forward {n} connection from {client} to {dst} via outbound/wireguard[l3-leaf]"
+            )
+        };
+        assert_eq!(lines, [line("udp"), line("tcp"), line("tcp")]);
+
+        rt.stats.close_all();
+        peer.send(10, 1, ACK, 65535, &[], &[]).await;
+        peer.until(|g| g.flags & RST != 0).await;
+        send_udp(&peer, client, dst, b"x");
+        within(async {
+            while listed(&rt, 1).await[0]["upload"] != 29 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

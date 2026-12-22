@@ -610,10 +610,6 @@ impl Outbound for MieruOutbound {
         true
     }
 
-    fn detour_tag(&self) -> Option<&str> {
-        self.dial_opts.detour_tag()
-    }
-
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
     }

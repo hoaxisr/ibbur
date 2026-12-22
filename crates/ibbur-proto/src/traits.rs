@@ -210,11 +210,6 @@ pub trait Outbound: Send + Sync {
         })
     }
 
-    /// Configured upstream detour outbound tag, if any.
-    fn detour_tag(&self) -> Option<&str> {
-        None
-    }
-
     /// Notifies the outbound that host network interfaces or IP addresses changed (e.g. WAN/PPPoE/LTE
     /// reconnect) so persistent tunnels and connection pools rebind/refresh immediately instead of
     /// waiting for transport idle timeouts.

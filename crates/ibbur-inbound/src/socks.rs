@@ -11,10 +11,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use ibbur_proto::config::{InboundConfig, InboundUser};
-use ibbur_proto::{Network, TargetAddr};
+use ibbur_proto::{LogId, Network, TargetAddr};
 use ibbur_router::{MatchContext, Resume, RouteAction, RouteStep};
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp, route_udp};
+use crate::relay::{
+    InboundRuntime, dial_target, log_decision, log_inbound, normalize_sockaddr, open_udp,
+    parse_listen_addr, relay_tcp, route_udp, user_label,
+};
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_UDP_ASSOC_UPSTREAMS: usize = 64;
@@ -113,14 +116,14 @@ pub async fn handle_socks5_stream(
                 },
                 Resume::default(),
             );
-            if matches!(step, RouteStep::Done(d) if d.action == RouteAction::Reject) {
-                crate::relay::ConnLog::open(
-                    &cfg.inbound_type,
-                    &cfg.tag,
-                    peer,
-                    &target,
-                    user.as_deref(),
-                );
+            if let RouteStep::Done(d) = &step
+                && d.action == RouteAction::Reject
+            {
+                LogId::new().sync_scope(|| {
+                    let user = user.as_deref();
+                    log_inbound(&cfg.inbound_type, &cfg.tag, peer, &target, user);
+                    log_decision(d);
+                });
                 let _ = stream
                     .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await;
@@ -141,7 +144,13 @@ pub async fn handle_socks5_stream(
             )
             .await
         }
-        0x03 => handle_socks5_udp_associate(stream, peer, cfg, rt, user).await,
+        0x03 => {
+            let log = LogId::new();
+            log.scope(handle_socks5_udp_associate(
+                stream, peer, cfg, rt, user, log,
+            ))
+            .await
+        }
         other => {
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -191,8 +200,12 @@ async fn handle_socks5_udp_associate(
     cfg: &InboundConfig,
     rt: Arc<InboundRuntime>,
     user: Option<String>,
+    log: LogId,
 ) -> Result<()> {
     let peer = normalize_sockaddr(peer);
+    let label = format!("inbound/{}[{}]", cfg.inbound_type, cfg.tag);
+    log::info!("{label}: inbound connection from {peer}");
+    let mut announced = false;
     let udp_bind = udp_relay_bind(tcp_ctrl.local_addr()?);
     let udp_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
     let bound = udp_sock.local_addr()?;
@@ -276,6 +289,12 @@ async fn handle_socks5_udp_associate(
                 else {
                     continue;
                 };
+                if !announced {
+                    announced = true;
+                    let u = user_label(user.as_deref());
+                    log::info!("{label}: {u}inbound packet connection to {target}");
+                    log_decision(&decision);
+                }
                 if decision.action == RouteAction::Reject {
                     continue;
                 }
@@ -284,7 +303,7 @@ async fn handle_socks5_udp_associate(
                         let query = payload.to_vec();
                         let reply_target = target.clone();
                         let sock_tx = Arc::clone(&udp_sock);
-                        tokio::spawn(async move {
+                        tokio::spawn(log.scope(async move {
                             if let Some(reply) = dns.handle_udp_query(&query, Some(peer.ip())).await {
                                 let mut frame = Vec::with_capacity(32 + reply.len());
                                 frame.extend_from_slice(&[0x00, 0x00, 0x00]);
@@ -293,16 +312,12 @@ async fn handle_socks5_udp_associate(
                                     let _ = sock_tx.send_to(&frame, src).await;
                                 }
                             }
-                        });
+                        }));
                     }
                     continue;
                 }
                 let reply_as = decision.resolved_domain.is_some().then(|| target.clone());
-                let dial_target = if let Some(d) = decision.resolved_domain {
-                    TargetAddr::Domain(d, target.port())
-                } else {
-                    target
-                };
+                let dial_target = dial_target(&decision, target);
                 let Some(ob) = rt.outbounds.get(&decision.outbound) else {
                     continue;
                 };
@@ -322,14 +337,13 @@ async fn handle_socks5_udp_associate(
                 // multiplexes targets (false for VLESS; DirectPacketStream is dual-stack).
                 // When the selected leaf is TCP-only (UDP routed to a dynamic backup), key per
                 // target so health-check failover is never pinned to a stale shared backup entry.
-                let chain = rt.outbounds.resolve_chain(&decision.outbound);
-                let leaf_tag = chain
-                    .last()
-                    .map(|s| s.as_str())
-                    .unwrap_or(decision.outbound.as_str());
+                let leaf_tag = rt
+                    .outbounds
+                    .real_tag(&decision.outbound)
+                    .unwrap_or_else(|| decision.outbound.clone());
                 let leaf_supports_udp = rt
                     .outbounds
-                    .get(leaf_tag)
+                    .get(&leaf_tag)
                     .is_some_and(|leaf| leaf.supports_udp());
                 let can_mux =
                     leaf_supports_udp && ob.udp_multiplexes_targets() && reply_as.is_none();
@@ -354,13 +368,20 @@ async fn handle_socks5_udp_associate(
                         evicted.recv_task.abort();
                     }
                     let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, TargetAddr)>(64);
-                    let first = dial_target.clone();
+                    let opening = open_udp(
+                        &rt,
+                        &cfg.inbound_type,
+                        &cfg.tag,
+                        peer,
+                        dial_target.clone(),
+                        &decision,
+                    );
                     let sock_tx = Arc::clone(&udp_sock);
                     let c_addr = src;
                     let last_ms = Arc::new(AtomicU64::new(now_ms));
                     let down_ms = Arc::clone(&last_ms);
-                    let recv_task = tokio::spawn(async move {
-                        let Ok(stream) = ob.dial_udp(&first).await else {
+                    let recv_task = tokio::spawn(log.scope(async move {
+                        let Some(stream) = opening.await else {
                             return;
                         };
                         if can_mux && !ob.udp_multiplexes_targets() {
@@ -389,8 +410,9 @@ async fn handle_socks5_udp_associate(
                         tokio::select! {
                             _ = up => {}
                             _ = down => {}
+                            _ = stream.closed() => {}
                         }
-                    });
+                    }));
                     upstreams.insert(
                         cache_key.clone(),
                         UdpUpstreamEntry {
@@ -457,8 +479,23 @@ mod tests {
         config: &str,
         fakeip: Option<Arc<ibbur_router::FakeIpPool>>,
     ) -> (TcpStream, UdpSocket, SocketAddr) {
+        let (ctrl, client, relay, _) = associate_tagged("s", udp_timeout, config, fakeip).await;
+        (ctrl, client, relay)
+    }
+
+    async fn associate_tagged(
+        tag: &str,
+        udp_timeout: &str,
+        config: &str,
+        fakeip: Option<Arc<ibbur_router::FakeIpPool>>,
+    ) -> (
+        TcpStream,
+        UdpSocket,
+        SocketAddr,
+        Arc<ibbur_proto::StatsRegistry>,
+    ) {
         let cfg: InboundConfig = serde_json::from_str(&format!(
-            r#"{{"type":"socks","tag":"s","listen_port":1,"udp_timeout":{udp_timeout}}}"#
+            r#"{{"type":"socks","tag":"{tag}","listen_port":1,"udp_timeout":{udp_timeout}}}"#
         ))
         .unwrap();
         let ac = ibbur_proto::Config::from_json_str(config).unwrap();
@@ -468,6 +505,7 @@ mod tests {
             dns: None,
             stats: ibbur_proto::StatsRegistry::new(),
         });
+        let stats = Arc::clone(&rt.stats);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -485,7 +523,7 @@ mod tests {
         ctrl.read_exact(&mut r).await.unwrap();
         let relay = SocketAddr::from(([r[4], r[5], r[6], r[7]], u16::from_be_bytes([r[8], r[9]])));
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        (ctrl, client, relay)
+        (ctrl, client, relay, stats)
     }
 
     async fn send(client: &UdpSocket, relay: SocketAddr, to: SocketAddr, data: &[u8]) {
@@ -502,6 +540,62 @@ mod tests {
             .unwrap()
             .unwrap()
             .1
+    }
+
+    #[tokio::test]
+    async fn an_association_is_listed_counted_logged_and_closed() {
+        crate::relay::tests::captured_logs();
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"udp-leaf"},{"type":"selector","tag":"udp-sel","outbounds":["udp-leaf"]}],"route":{"final":"udp-sel"}}"#;
+        let (ctrl, client, relay, stats) = associate_tagged("assoc-log", "300", cfg, None).await;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = echo.local_addr().unwrap();
+        send(&client, relay, to, b"one").await;
+        let first = sender(&echo).await;
+        send(&client, relay, to, b"three").await;
+        assert_eq!(sender(&echo).await, first);
+        echo.send_to(b"answer", first).await.unwrap();
+        let mut b = [0u8; 64];
+        client.recv_from(&mut b).await.unwrap();
+
+        let mut listed = stats.snapshot().connections;
+        assert_eq!(listed.len(), 1);
+        let c = serde_json::to_value(listed.remove(0)).unwrap();
+        assert_eq!((&c["upload"], &c["download"]), (&8.into(), &6.into()));
+        assert_eq!(c["metadata"]["network"], "udp");
+        assert_eq!(c["metadata"]["type"], "socks/assoc-log");
+        assert_eq!(c["metadata"]["destinationPort"], to.port().to_string());
+        assert_eq!(c["chains"], serde_json::json!(["udp-leaf", "udp-sel"]));
+        assert_eq!(c["rule"], "final");
+        assert_eq!(stats.totals(), (8, 6));
+
+        stats.close_all();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !stats.snapshot().connections.is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        send(&client, relay, to, b"again").await;
+        assert_ne!(sender(&echo).await, first);
+
+        let me = ctrl.local_addr().unwrap();
+        let lines: Vec<_> = crate::relay::tests::logged(log::Level::Info, "")
+            .iter()
+            .filter(|m| m.contains("[assoc-log]") || m.contains("[udp-leaf]"))
+            .map(|m| crate::relay::tests::split_prefix(m).unwrap())
+            .map(|(id, m)| (id, m.to_string()))
+            .collect();
+        assert!(lines.iter().all(|(id, _)| *id == lines[0].0), "{lines:?}");
+        assert_eq!(
+            lines.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
+            [
+                format!("inbound/socks[assoc-log]: inbound connection from {me}"),
+                format!("inbound/socks[assoc-log]: inbound packet connection to {to}"),
+                "outbound/direct[udp-leaf]: outbound packet connection".to_string(),
+                "outbound/direct[udp-leaf]: outbound packet connection".to_string(),
+            ]
+        );
     }
 
     #[tokio::test]

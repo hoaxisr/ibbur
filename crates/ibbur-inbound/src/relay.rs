@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 
 use ibbur_outbound::OutboundRegistry;
 use ibbur_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
-use ibbur_proto::{Network, OutboundRef, ProxyStream, TargetAddr};
+use ibbur_proto::{LogId, Network, PacketStream, ProxyStream, TargetAddr};
 use ibbur_router::{DnsServer, MatchContext, RouteAction, RouteDecision, RouteStep, Router};
 
 use crate::sniff::{self, Peek};
@@ -61,14 +61,32 @@ pub fn normalize_sockaddr(sa: SocketAddr) -> SocketAddr {
     }
 }
 
-pub(crate) struct ConnGuard {
+pub(crate) struct Tracked {
     stats: Arc<StatsRegistry>,
-    id: u64,
+    conn: Arc<ActiveConnection>,
 }
 
-impl Drop for ConnGuard {
+impl Tracked {
+    pub(crate) fn add_upload(&self, bytes: usize) {
+        self.stats.add_upload(&self.conn, bytes as u64);
+    }
+
+    pub(crate) fn add_download(&self, bytes: usize) {
+        self.stats.add_download(&self.conn, bytes as u64);
+    }
+}
+
+impl std::ops::Deref for Tracked {
+    type Target = ActiveConnection;
+
+    fn deref(&self) -> &ActiveConnection {
+        &self.conn
+    }
+}
+
+impl Drop for Tracked {
     fn drop(&mut self) {
-        self.stats.unregister(self.id);
+        self.stats.unregister(self.conn.id);
     }
 }
 
@@ -78,58 +96,58 @@ pub(crate) enum TcpPlan {
     Dial(Box<TcpDial>),
 }
 
-#[derive(Clone)]
-pub(crate) struct ConnLog {
-    id: u32,
-    start: std::time::Instant,
+pub(crate) fn log_inbound(
+    kind: &str,
+    tag: &str,
+    peer: SocketAddr,
+    target: &TargetAddr,
+    user: Option<&str>,
+) {
+    log::info!("inbound/{kind}[{tag}]: inbound connection from {peer}");
+    let u = user_label(user);
+    log::info!("inbound/{kind}[{tag}]: {u}inbound connection to {target}");
 }
 
-impl ConnLog {
-    pub(crate) fn open(
-        kind: &str,
-        tag: &str,
-        peer: SocketAddr,
-        target: &TargetAddr,
-        user: Option<&str>,
-    ) -> Self {
-        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let me = Self {
-            id: std::hash::BuildHasher::hash_one(KEY.get_or_init(Default::default), n) as u32,
-            start: std::time::Instant::now(),
-        };
-        let p = me.prefix();
-        log::info!("{p}inbound/{kind}[{tag}]: inbound connection from {peer}");
-        let u = user.map(|u| format!("[{u}] ")).unwrap_or_default();
-        log::info!("{p}inbound/{kind}[{tag}]: {u}inbound connection to {target}");
-        me
-    }
+pub(crate) fn log_inbound_packets(kind: &str, tag: &str, peer: SocketAddr, target: &TargetAddr) {
+    log::info!("inbound/{kind}[{tag}]: inbound packet connection from {peer}");
+    log::info!("inbound/{kind}[{tag}]: inbound packet connection to {target}");
+}
 
-    pub(crate) fn prefix(&self) -> String {
-        format!("[{} {}] ", self.id, format_elapsed(self.start.elapsed()))
+pub(crate) fn user_label(user: Option<&str>) -> String {
+    user.map(|u| format!("[{u}] ")).unwrap_or_default()
+}
+
+pub(crate) fn log_decision(dec: &RouteDecision) {
+    for line in &dec.trace {
+        log::debug!("router: {line}");
+    }
+    if dec.action == RouteAction::Reject {
+        log::debug!("router: connection closed: rejected");
     }
 }
 
-pub(crate) fn format_elapsed(d: Duration) -> String {
-    if d < Duration::from_secs(1) {
-        format!("{}ms", d.as_millis())
-    } else if d < Duration::from_secs(60) {
-        format!("{}.{}s", d.as_secs(), d.as_millis() / 10 % 100)
-    } else {
-        format!("{}m{}s", d.as_secs() / 60, d.as_secs() % 60)
+fn trace_sniffed(
+    start: &mut ibbur_router::Resume,
+    what: &str,
+    protocol: &str,
+    domain: Option<&str>,
+    client: Option<&str>,
+) {
+    if log::log_enabled!(log::Level::Debug) {
+        let mut line = format!("{what}: {protocol}");
+        for (name, value) in [("domain", domain), ("client", client)] {
+            if let Some(v) = value.filter(|v| !v.is_empty()) {
+                line.push_str(&format!(", {name}: {v}"));
+            }
+        }
+        start.trace.push(line);
     }
 }
 
 pub(crate) struct TcpDial {
-    pub log: ConnLog,
-    pub ob: OutboundRef,
     pub target: TargetAddr,
-    pub dial_target: TargetAddr,
     pub identity: Option<String>,
-    pub outbound_tag: String,
-    pub rule_name: String,
-    pub rule_payload: String,
+    pub dec: RouteDecision,
 }
 
 pub(crate) enum Planned {
@@ -173,7 +191,10 @@ impl UdpInbox {
         loop {
             let pkts: Vec<&[u8]> = self.held.iter().map(Vec::as_slice).collect();
             match route_udp(router, inbound_tag, None, source, target, &pkts, may_wait) {
-                Ok(d) => return d,
+                Ok(d) => {
+                    log_decision(&d);
+                    return d;
+                }
                 Err(limit) => match tokio::time::timeout(limit, self.rx.recv()).await {
                     Ok(Some(p)) => self.held.push_back(p),
                     _ => may_wait = false,
@@ -204,7 +225,7 @@ pub(crate) fn route_udp(
     };
     let mut start = ibbur_router::Resume::default();
     loop {
-        match router.route_from(&ctx, start) {
+        match router.route_from(&ctx, std::mem::take(&mut start)) {
             RouteStep::Done(d) => return Ok(d),
             RouteStep::Sniff(req) => {
                 start = req.resume;
@@ -214,6 +235,13 @@ pub(crate) fn route_udp(
                 let (peek, client) = sniff::packet_sniff(pkts, &req.sniffers);
                 match peek {
                     Peek::Found(protocol, domain) => {
+                        trace_sniffed(
+                            &mut start,
+                            "sniffed packet protocol",
+                            protocol,
+                            domain.as_deref(),
+                            client.as_deref(),
+                        );
                         ctx.client = client;
                         ctx.protocol = Some(protocol.to_string());
                         ctx.sniffed_domain = domain;
@@ -230,7 +258,6 @@ pub(crate) fn route_udp(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_tcp(
     rt: &InboundRuntime,
-    log: &ConnLog,
     inbound_tag: &str,
     auth_user: Option<&str>,
     peer_addr: SocketAddr,
@@ -251,7 +278,7 @@ pub(crate) fn plan_tcp(
     };
     let mut start = ibbur_router::Resume::default();
     let decision = loop {
-        match rt.router.route_from(&ctx, start) {
+        match rt.router.route_from(&ctx, std::mem::take(&mut start)) {
             RouteStep::Done(d) => break d,
             RouteStep::Sniff(req) => {
                 start = req.resume;
@@ -261,6 +288,13 @@ pub(crate) fn plan_tcp(
                 match sniff::stream(data, &req.sniffers) {
                     Peek::Found(protocol, domain) => {
                         ctx.client = sniff::stream_client(protocol, data);
+                        trace_sniffed(
+                            &mut start,
+                            "sniffed protocol",
+                            protocol,
+                            domain.as_deref(),
+                            ctx.client.as_deref().filter(|_| domain.is_some()),
+                        );
                         ctx.protocol = Some(protocol.to_string());
                         ctx.sniffed_domain = domain;
                     }
@@ -273,16 +307,9 @@ pub(crate) fn plan_tcp(
         }
     };
 
+    log_decision(&decision);
     match decision.action {
-        RouteAction::Reject => {
-            log::debug!(
-                "rejected tcp {} -> {} ({})",
-                peer_addr,
-                target,
-                decision.rule_name
-            );
-            Ok(Planned::Ready(TcpPlan::Reject))
-        }
+        RouteAction::Reject => Ok(Planned::Ready(TcpPlan::Reject)),
         RouteAction::HijackDns => match &rt.dns {
             Some(dns) => Ok(Planned::Ready(TcpPlan::Dns(Arc::clone(dns)))),
             None => {
@@ -295,24 +322,40 @@ pub(crate) fn plan_tcp(
             }
         },
         RouteAction::Route => {
-            let dial_target = match decision.resolved_domain {
-                Some(real_domain) => TargetAddr::Domain(real_domain, target.port()),
-                None => target.clone(),
-            };
-            let identity = match dial_target {
+            let target = dial_target(&decision, target);
+            let identity = match target {
                 TargetAddr::Ip(_) => ctx.sniffed_domain.take(),
                 TargetAddr::Domain(..) => None,
             };
             Ok(Planned::Ready(TcpPlan::Dial(Box::new(TcpDial {
-                log: log.clone(),
-                ob: outbound(rt, &decision.outbound)?,
                 target,
-                dial_target,
                 identity,
-                outbound_tag: decision.outbound,
-                rule_name: decision.rule_name,
-                rule_payload: decision.rule_payload,
+                dec: decision,
             }))))
+        }
+    }
+}
+
+pub(crate) fn dial_target(dec: &RouteDecision, target: TargetAddr) -> TargetAddr {
+    match &dec.resolved_domain {
+        Some(real) => TargetAddr::Domain(real.clone(), target.port()),
+        None => target,
+    }
+}
+
+struct Leaf {
+    kind: String,
+    label: String,
+}
+
+impl Leaf {
+    fn of(rt: &InboundRuntime, tag: &str) -> Self {
+        let leaf = rt.outbounds.real_tag(tag);
+        let leaf = leaf.as_deref().unwrap_or(tag);
+        let kind = rt.outbounds.type_of(leaf).unwrap_or_default().to_string();
+        Self {
+            label: format!("outbound/{kind}[{leaf}]"),
+            kind,
         }
     }
 }
@@ -321,30 +364,76 @@ pub(crate) fn dial_upstream(
     rt: &InboundRuntime,
     d: &TcpDial,
 ) -> impl std::future::Future<Output = Result<ProxyStream>> + Send + 'static {
-    let (ob, identity, target) = (Arc::clone(&d.ob), d.identity.clone(), d.dial_target.clone());
-    let label = |tag: &str| {
-        format!(
-            "outbound/{}[{tag}]",
-            rt.outbounds.type_of(tag).unwrap_or_default()
-        )
-    };
-    let using = label(&d.outbound_tag);
-    let leaf = label(
-        &rt.outbounds
-            .real_tag(&d.outbound_tag)
-            .unwrap_or_else(|| d.outbound_tag.clone()),
-    );
-    let log = d.log.clone();
+    let (identity, target) = (d.identity.clone(), d.target.clone());
+    let Leaf { kind, label } = Leaf::of(rt, &d.dec.outbound);
+    let ob = outbound(rt, &d.dec.outbound);
     async move {
-        log::info!("{}{leaf}: outbound connection to {target}", log.prefix());
+        let ob = ob?;
+        let verb = if kind == "block" {
+            "blocked"
+        } else {
+            "outbound"
+        };
+        log::info!("{label}: {verb} connection to {target}");
         ibbur_proto::with_learning_identity(identity, ob.dial_tcp(&target))
             .await
             .inspect_err(|e| {
-                log::error!(
-                    "{}connection: open connection to {target} using {using}: {e:#}",
-                    log.prefix()
-                )
+                log::error!("connection: open connection to {target} using {label}: {e:#}")
             })
+    }
+}
+
+pub(crate) struct UdpLink {
+    stream: Box<dyn PacketStream>,
+    conn: Tracked,
+}
+
+impl UdpLink {
+    pub(crate) async fn send_to(&self, data: &[u8], target: &TargetAddr) -> io::Result<()> {
+        self.stream.send_to(data, target).await?;
+        self.conn.add_upload(data.len());
+        Ok(())
+    }
+
+    pub(crate) async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, TargetAddr)> {
+        let (n, from) = self.stream.recv_from(buf).await?;
+        self.conn.add_download(n);
+        Ok((n, from))
+    }
+
+    pub(crate) async fn closed(&self) {
+        self.conn.wait_closed().await;
+    }
+}
+
+pub(crate) fn open_udp(
+    rt: &InboundRuntime,
+    inbound_type: &str,
+    inbound_tag: &str,
+    peer: SocketAddr,
+    target: TargetAddr,
+    dec: &RouteDecision,
+) -> impl std::future::Future<Output = Option<UdpLink>> + Send + 'static {
+    let conn = track(rt, "udp", inbound_type, inbound_tag, peer, &target, dec);
+    let Leaf { kind, label } = Leaf::of(rt, &dec.outbound);
+    let ob = rt.outbounds.get(&dec.outbound);
+    async move {
+        let ob = ob?;
+        match kind.as_str() {
+            "block" => log::info!("{label}: blocked packet connection to {target}"),
+            "direct" => log::info!("{label}: outbound packet connection"),
+            _ => log::info!("{label}: outbound packet connection to {target}"),
+        }
+        let dialed = tokio::select! {
+            _ = conn.wait_closed() => return None,
+            res = ob.dial_udp(&target) => res,
+        };
+        let stream = dialed
+            .inspect_err(|e| {
+                log::error!("connection: listen packet connection using {label}: {e:#}")
+            })
+            .ok()?;
+        Some(UdpLink { stream, conn })
     }
 }
 
@@ -355,55 +444,73 @@ pub(crate) fn udp_nat_max(cfg: &ibbur_proto::config::InboundConfig) -> usize {
     }
 }
 
-fn outbound(rt: &InboundRuntime, tag: &str) -> Result<OutboundRef> {
+fn outbound(rt: &InboundRuntime, tag: &str) -> Result<ibbur_proto::OutboundRef> {
     rt.outbounds
         .get(tag)
-        .ok_or_else(|| anyhow::anyhow!("outbound '{tag}' not found"))
+        .ok_or_else(|| anyhow::anyhow!("outbound not found: {tag}"))
 }
 
 pub(crate) fn track(
     rt: &InboundRuntime,
-    inbound_tag: &str,
+    network: &str,
     inbound_type: &str,
-    peer_addr: SocketAddr,
-    dial: &TcpDial,
-) -> (Arc<ActiveConnection>, ConnGuard) {
-    let chains = rt.outbounds.resolve_chain(&dial.outbound_tag);
-    let (dst_ip, host) = match &dial.dial_target {
-        TargetAddr::Ip(sa) => (sa.ip().to_string(), String::new()),
-        TargetAddr::Domain(d, _) => (
-            dial.target
-                .ip()
-                .map(|ip| ip.to_string())
-                .unwrap_or_default(),
-            d.clone(),
-        ),
-    };
-    let meta = ConnectionMeta {
-        network: "tcp".to_string(),
-        conn_type: format!("{inbound_type}/{inbound_tag}"),
-        source_ip: peer_addr.ip().to_string(),
-        source_port: peer_addr.port().to_string(),
-        destination_ip: dst_ip,
-        destination_port: dial.dial_target.port().to_string(),
-        host,
+    inbound_tag: &str,
+    peer: SocketAddr,
+    target: &TargetAddr,
+    dec: &RouteDecision,
+) -> Tracked {
+    let host = match target {
+        TargetAddr::Domain(d, _) => Some(d),
+        TargetAddr::Ip(_) => dec.domain.as_ref(),
     };
     let conn = rt.stats.register(
-        meta,
-        chains,
-        dial.rule_name.clone(),
-        dial.rule_payload.clone(),
+        ConnectionMeta::new(
+            network,
+            format!("{inbound_type}/{inbound_tag}"),
+            peer,
+            target,
+            host.cloned().unwrap_or_default(),
+        ),
+        rt.outbounds.resolve_chain(&dec.outbound),
+        dec.rule.clone(),
     );
-    let guard = ConnGuard {
+    Tracked {
         stats: Arc::clone(&rt.stats),
-        id: conn.id,
-    };
-    (conn, guard)
+        conn,
+    }
 }
 
 /// Routes, dials, tracks, and relays a TCP connection with 64 KiB buffers.
 #[allow(clippy::too_many_arguments)]
 pub async fn relay_tcp<S>(
+    rt: Arc<InboundRuntime>,
+    inbound_tag: &str,
+    inbound_type: &str,
+    peer_addr: SocketAddr,
+    client: S,
+    target: TargetAddr,
+    initial_data: Option<Vec<u8>>,
+    auth_user: Option<&str>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    LogId::new()
+        .scope(route_and_relay_tcp(
+            rt,
+            inbound_tag,
+            inbound_type,
+            peer_addr,
+            client,
+            target,
+            initial_data,
+            auth_user,
+        ))
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_and_relay_tcp<S>(
     rt: Arc<InboundRuntime>,
     inbound_tag: &str,
     inbound_type: &str,
@@ -417,13 +524,12 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut pre_buf = initial_data.unwrap_or_default();
-    let log = ConnLog::open(inbound_type, inbound_tag, peer_addr, &target, auth_user);
+    log_inbound(inbound_type, inbound_tag, peer_addr, &target, auth_user);
     let started = tokio::time::Instant::now();
     let mut expired = false;
     let plan = loop {
         match plan_tcp(
             &rt,
-            &log,
             inbound_tag,
             auth_user,
             peer_addr,
@@ -475,8 +581,19 @@ async fn relay_tcp_inner<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut upstream: ProxyStream = dial_upstream(&rt, &dial).await?;
-    let (conn, _guard) = track(&rt, inbound_tag, inbound_type, peer_addr, &dial);
+    let conn = track(
+        &rt,
+        "tcp",
+        inbound_type,
+        inbound_tag,
+        peer_addr,
+        &dial.target,
+        &dial.dec,
+    );
+    let mut upstream: ProxyStream = tokio::select! {
+        _ = conn.wait_closed() => return Ok(()),
+        res = dial_upstream(&rt, &dial) => res?,
+    };
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),
     // skip the 50ms proxy-header bundling wait when `pre_buf` is empty and use in-kernel
@@ -893,10 +1010,10 @@ pub(crate) mod tests {
             true
         }
         fn log(&self, r: &log::Record) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((r.level(), r.args().to_string()));
+            self.0.lock().unwrap().push((
+                r.level(),
+                format!("{}{}", ibbur_proto::log_prefix(), r.args()),
+            ));
         }
         fn flush(&self) {}
     }
@@ -939,17 +1056,22 @@ pub(crate) mod tests {
             stats: StatsRegistry::new(),
         };
         let target = TargetAddr::Domain("probe.example".into(), 443);
-        let d = TcpDial {
-            log: ConnLog::open("t", "in", "10.0.0.2:5000".parse().unwrap(), &target, None),
-            ob: rt.outbounds.get("dial-log-probe").unwrap(),
+        let dec = rt.router.route(&MatchContext {
+            inbound: "in".into(),
+            network: Network::Tcp,
+            source_ip: None,
             target: target.clone(),
-            dial_target: target,
+            protocol: None,
+            sniffed_domain: None,
+            client: None,
+            auth_user: None,
+        });
+        let d = TcpDial {
+            target,
             identity: None,
-            outbound_tag: "dial-log-probe".into(),
-            rule_name: String::new(),
-            rule_payload: String::new(),
+            dec,
         };
-        assert!(dial_upstream(&rt, &d).await.is_err());
+        assert!(LogId::new().scope(dial_upstream(&rt, &d)).await.is_err());
         let errs = logged(log::Level::Error, "dial-log-probe");
         assert_eq!(errs.len(), 1, "{errs:?}");
         let (id, rest) = split_prefix(&errs[0]).unwrap();
@@ -980,23 +1102,6 @@ pub(crate) mod tests {
             .is_some_and(|n| n.parse::<u64>().is_ok())
             || took.ends_with('s');
         took_ok.then_some((id.parse().ok()?, rest))
-    }
-
-    #[test]
-    fn elapsed_is_formatted_like_the_reference() {
-        for (ms, want) in [
-            (0, "0ms"),
-            (7, "7ms"),
-            (999, "999ms"),
-            (1_000, "1.0s"),
-            (1_050, "1.5s"),
-            (12_340, "12.34s"),
-            (59_999, "59.99s"),
-            (60_000, "1m0s"),
-            (3_725_000, "62m5s"),
-        ] {
-            assert_eq!(format_elapsed(Duration::from_millis(ms)), want, "{ms}");
-        }
     }
 
     #[tokio::test]
@@ -1057,6 +1162,204 @@ pub(crate) mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn a_connection_is_listed_while_it_dials_and_can_be_closed_there() {
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[
+                {"type":"socks","tag":"stuck","server":"127.0.0.1","server_port":PORT},
+                {"type":"selector","tag":"inner","outbounds":["stuck"]},
+                {"type":"selector","tag":"outer","outbounds":["inner"]}],
+                "route":{"rules":[{"action":"sniff"},{"domain":["a.example.com"],"outbound":"outer"}]}}"#
+                .replace("PORT", {
+                    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    let port = l.local_addr().unwrap().port().to_string();
+                    tokio::spawn(async move {
+                        let _held = l.accept().await;
+                        std::future::pending::<()>().await
+                    });
+                    port
+                }
+                .as_str())
+                .as_str(),
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: StatsRegistry::new(),
+        });
+        let (_ours, theirs) = tokio::io::duplex(1024);
+        let relay = tokio::spawn(relay_tcp(
+            Arc::clone(&rt),
+            "in",
+            "mixed",
+            "10.0.0.9:5000".parse().unwrap(),
+            theirs,
+            TargetAddr::Ip("192.0.2.9:443".parse().unwrap()),
+            Some(crate::sniff::client_hello(Some("a.example.com"))),
+            None,
+        ));
+        let listed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(c) = rt.stats.snapshot().connections.pop() {
+                    return serde_json::to_value(c).unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            listed["chains"],
+            serde_json::json!(["stuck", "inner", "outer"])
+        );
+        assert_eq!(listed["rule"], "domain=a.example.com => route(outer)");
+        assert_eq!(listed["rulePayload"], "");
+        assert_eq!(
+            listed["metadata"],
+            serde_json::json!({
+                "network": "tcp", "type": "mixed/in",
+                "sourceIP": "10.0.0.9", "sourcePort": "5000",
+                "destinationIP": "192.0.2.9", "destinationPort": "443",
+                "host": "a.example.com", "dnsMode": "normal", "processPath": ""
+            })
+        );
+        rt.stats.close_all();
+        tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(rt.stats.snapshot().connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_blocked_connection_is_logged_like_the_reference() {
+        captured_logs();
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"block","tag":"blk-leaf"},{"type":"selector","tag":"blk-sel","outbounds":["blk-leaf"]}],"route":{"final":"blk-sel"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: StatsRegistry::new(),
+        });
+        let to = TargetAddr::Ip("192.0.2.9:443".parse().unwrap());
+        let peer = "10.0.0.9:5000".parse().unwrap();
+        let (_ours, theirs) = tokio::io::duplex(1024);
+        let _ = relay_tcp(
+            Arc::clone(&rt),
+            "in",
+            "mixed",
+            peer,
+            theirs,
+            to.clone(),
+            None,
+            None,
+        )
+        .await;
+        let dec = route_udp(&rt.router, "in", None, peer.ip(), &to, &[], false).unwrap();
+        assert!(open_udp(&rt, "mixed", "in", peer, to, &dec).await.is_none());
+        let lines = |level| {
+            logged(level, "blk-leaf")
+                .iter()
+                .map(|m| split_prefix(m).map_or(m.as_str(), |(_, r)| r).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(log::Level::Info),
+            [
+                "outbound/block[blk-leaf]: blocked connection to 192.0.2.9:443",
+                "outbound/block[blk-leaf]: blocked packet connection to 192.0.2.9:443",
+            ]
+        );
+        assert_eq!(
+            lines(log::Level::Error),
+            [
+                "connection: open connection to 192.0.2.9:443 using outbound/block[blk-leaf]: operation not permitted",
+                "connection: listen packet connection using outbound/block[blk-leaf]: operation not permitted",
+            ]
+        );
+        assert!(rt.stats.snapshot().connections.is_empty());
+    }
+
+    #[tokio::test]
+    async fn debug_lines_name_every_matched_rule_and_the_sniffed_host() {
+        captured_logs();
+        let rt = sniff_rt(
+            r#"[{"action":"resolve"},{"domain":["never.example"],"outbound":"direct"},{"action":"sniff"},{"domain":["trace.example"],"action":"reject"}]"#,
+        );
+        let (_ours, theirs) = tokio::io::duplex(1024);
+        let to = TargetAddr::Ip("192.0.2.77:443".parse().unwrap());
+        relay_tcp(
+            rt,
+            "trace-in",
+            "mixed",
+            "10.0.0.9:5000".parse().unwrap(),
+            theirs,
+            to,
+            Some(crate::sniff::client_hello(Some("trace.example"))),
+            None,
+        )
+        .await
+        .unwrap();
+        let (id, _) = split_prefix(&logged(log::Level::Info, "[trace-in]")[0]).unwrap();
+        let own: Vec<String> = logged(log::Level::Debug, "router: ")
+            .iter()
+            .filter_map(|m| split_prefix(m))
+            .filter(|(i, _)| *i == id)
+            .map(|(_, r)| r.to_string())
+            .collect();
+        assert_eq!(own[0], "router: match[2] => sniff");
+        assert!(
+            own[1].starts_with("router: sniffed protocol: tls, domain: trace.example"),
+            "{own:?}"
+        );
+        assert_eq!(
+            own[2..],
+            [
+                "router: match[3] domain=trace.example => reject",
+                "router: connection closed: rejected",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fakeip_flow_traces_its_domain_before_the_rules() {
+        captured_logs();
+        let pool = Arc::new(
+            ibbur_router::FakeIpPool::from_config(&ibbur_proto::config::FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".into(),
+                inet6_range: "fc00::/18".into(),
+            })
+            .unwrap(),
+        );
+        let to = SocketAddr::new(IpAddr::V4(pool.allocate_v4("fake.example")), 53);
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"action":"sniff"},{"domain":["fake.example"],"outbound":"direct"}]}}"#,
+        )
+        .unwrap();
+        let router = Router::from_config(&cfg, Some(pool)).unwrap();
+        let from = "10.0.0.2".parse().unwrap();
+        let dec = route_udp(&router, "in", None, from, &TargetAddr::Ip(to), &[], false).unwrap();
+        assert_eq!(
+            dec.trace,
+            [
+                "found fakeip domain: fake.example",
+                "match[0] => sniff",
+                "match[1] domain=fake.example => route(direct)",
+            ]
+        );
+        assert_eq!(
+            dial_target(&dec, TargetAddr::Ip(to)),
+            TargetAddr::Domain("fake.example".into(), 53)
+        );
+    }
+
     #[test]
     fn a_quic_client_rule_sees_the_sniffed_client() {
         let rt = sniff_rt(r#"[{"action":"sniff"},{"client":"firefox","action":"reject"}]"#);
@@ -1096,16 +1399,8 @@ pub(crate) mod tests {
     fn a_sniffed_name_rides_along_with_an_ip_dial() {
         let rt = sniff_rt(r#"[{"action":"sniff"}]"#);
         let hello = crate::sniff::client_hello(Some("Video.Example.com"));
-        let log = ConnLog::open(
-            "t",
-            "in",
-            "10.0.0.2:5000".parse().unwrap(),
-            &TargetAddr::Domain("x".into(), 1),
-            None,
-        );
         let plan = |target: TargetAddr| match plan_tcp(
             &rt,
-            &log,
             "in",
             None,
             "10.0.0.2:5000".parse().unwrap(),
@@ -1130,17 +1425,9 @@ pub(crate) mod tests {
     fn the_ssh_banner_names_the_client_for_client_rules() {
         let rt =
             sniff_rt(r#"[{"action":"sniff"},{"client":["OpenSSH_9.6 Ubuntu"],"action":"reject"}]"#);
-        let log = ConnLog::open(
-            "t",
-            "in",
-            "10.0.0.2:5000".parse().unwrap(),
-            &TargetAddr::Domain("x".into(), 1),
-            None,
-        );
         let plan = |data: &[u8]| {
             plan_tcp(
                 &rt,
-                &log,
                 "in",
                 None,
                 "10.0.0.2:5000".parse().unwrap(),
@@ -1233,18 +1520,15 @@ pub(crate) mod tests {
             let u_tcp = boxed.as_ref().as_any().downcast_ref::<TcpStream>().unwrap();
             let (up_pipe, down_pipe) = PipePair::new_pair().unwrap();
             let conn = stats_c.register(
-                ConnectionMeta {
-                    network: "tcp".into(),
-                    conn_type: "test".into(),
-                    source_ip: "127.0.0.1".into(),
-                    source_port: "1".into(),
-                    destination_ip: "127.0.0.1".into(),
-                    destination_port: echo_addr.port().to_string(),
-                    host: String::new(),
-                },
+                ConnectionMeta::new(
+                    "tcp",
+                    "test".into(),
+                    "127.0.0.1:1".parse().unwrap(),
+                    &TargetAddr::Ip("127.0.0.1:2".parse().unwrap()),
+                    String::new(),
+                ),
                 vec!["direct".into()],
-                "Match".into(),
-                String::new(),
+                "final".into(),
             );
             splice_bidirectional_tracked(&cli, u_tcp, up_pipe, down_pipe, &stats_c, &conn)
                 .await
@@ -1315,20 +1599,24 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn tracked(stats: &Arc<StatsRegistry>) -> Tracked {
+        Tracked {
+            stats: Arc::clone(stats),
+            conn: test_conn(stats),
+        }
+    }
+
     fn test_conn(stats: &StatsRegistry) -> Arc<ActiveConnection> {
         stats.register(
-            ConnectionMeta {
-                network: "tcp".into(),
-                conn_type: "test".into(),
-                source_ip: "127.0.0.1".into(),
-                source_port: "1".into(),
-                destination_ip: "127.0.0.1".into(),
-                destination_port: "2".into(),
-                host: String::new(),
-            },
+            ConnectionMeta::new(
+                "tcp",
+                "test".into(),
+                "127.0.0.1:1".parse().unwrap(),
+                &TargetAddr::Ip("127.0.0.1:2".parse().unwrap()),
+                String::new(),
+            ),
             vec!["direct".into()],
-            "Match".into(),
-            String::new(),
+            "final".into(),
         )
     }
 

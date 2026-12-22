@@ -125,10 +125,6 @@ impl Outbound for TrojanOutbound {
         true
     }
 
-    fn detour_tag(&self) -> Option<&str> {
-        self.dial_opts.detour_tag()
-    }
-
     fn on_network_change(&self) {
         if let Some(mux) = &self.mux {
             mux.on_network_change();

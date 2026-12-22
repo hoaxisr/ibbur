@@ -852,10 +852,6 @@ impl Outbound for TrustTunnelOutbound {
         "TrustTunnel"
     }
 
-    fn detour_tag(&self) -> Option<&str> {
-        self.dial_opts.detour_tag()
-    }
-
     fn supports_udp(&self) -> bool {
         true
     }

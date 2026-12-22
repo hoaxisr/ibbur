@@ -7,6 +7,7 @@ pub mod finalmask;
 pub mod gohttp;
 pub mod keys;
 pub mod link;
+pub mod logid;
 pub mod stats;
 pub mod traits;
 pub mod xhttp;
@@ -14,8 +15,10 @@ pub mod xhttp;
 pub use addr::{Network, TargetAddr};
 pub use config::Config;
 pub use link::{ParsedLink, is_supported_link_scheme, parse_proxy_link};
+pub use logid::{LogId, log_prefix};
 pub use stats::{
-    ActiveConnection, ConnectionMeta, LogBroadcaster, LogEntry, MemoryInfo, StatsRegistry,
+    ActiveConnection, ConnectionMeta, LogBroadcaster, LogEntry, LogSubscription, MemoryInfo,
+    StatsRegistry,
 };
 pub use traits::{
     AsyncReadWrite, BoxFuture, DomainResolver, EndpointSwapResult, EndpointSwapSpec, L3Channel,

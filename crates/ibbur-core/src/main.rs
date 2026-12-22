@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Context, Result, bail};
-use log::{Level, LevelFilter, Metadata, Record};
+use log::{LevelFilter, Metadata, Record};
 use serde_json::{Map, Value};
 
 use ibbur_api::{ClashApiServer, ClashApiState};
@@ -38,26 +38,17 @@ static LOGGER: SimpleLogger = SimpleLogger {
 
 impl log::Log for SimpleLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() as usize <= self.max_level.load(Ordering::Relaxed)
+        self.max_level.load(Ordering::Relaxed) != 0 && metadata.target().starts_with("ibbur")
     }
 
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
-            let (lvl, clash_lvl) = match record.level() {
-                Level::Error => ("ERROR", "error"),
-                Level::Warn => ("WARN", "warning"),
-                Level::Info => ("INFO", "info"),
-                Level::Debug => ("DEBUG", "debug"),
-                Level::Trace => ("TRACE", "debug"),
-            };
-            let msg = format!("{}", record.args());
-            {
+            let msg = format!("{}{}", ibbur_proto::log_prefix(), record.args());
+            if record.level() as usize <= self.max_level.load(Ordering::Relaxed) {
                 let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "[{lvl}] {msg}");
+                let _ = writeln!(stderr, "[{}] {msg}", record.level());
             }
-            if let Some(bc) = LOG_BROADCASTER.get() {
-                bc.publish(clash_lvl, msg);
-            }
+            log_broadcaster().publish(record.level(), msg);
         }
     }
 
@@ -78,7 +69,7 @@ fn init_logger(level_str: &str, disabled: bool) {
     };
     LOGGER.max_level.store(filter as usize, Ordering::Relaxed);
     let _ = log::set_logger(&LOGGER);
-    log::set_max_level(filter);
+    log_broadcaster().set_base_level(filter);
 }
 
 fn print_usage() {
@@ -1120,15 +1111,19 @@ async fn start_instance(
     if let Some(exp) = &cfg.experimental
         && let Some(clash_cfg) = &exp.clash_api
     {
-        let state = Arc::new(ClashApiState::new(
+        let mut state = ClashApiState::new(
             format!("ibbur {VERSION}"),
             clash_cfg.secret.clone(),
             Arc::clone(&outbounds),
             Arc::clone(&router),
             Arc::clone(&stats),
             log_broadcaster().clone(),
-        ));
-        if let Some(api_srv) = ClashApiServer::from_config(clash_cfg, state)? {
+        );
+        state.dns = dns.clone();
+        if let Some(mode) = clash_cfg.default_mode.clone().filter(|m| !m.is_empty()) {
+            state.mode = mode;
+        }
+        if let Some(api_srv) = ClashApiServer::from_config(clash_cfg, Arc::new(state))? {
             bg_tasks.push(tokio::spawn(async move {
                 if let Err(e) = api_srv.run().await {
                     log::error!("Clash API stopped: {e:#}");

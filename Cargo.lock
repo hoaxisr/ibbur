@@ -1289,6 +1289,7 @@ dependencies = [
  "anyhow",
  "base64",
  "bytes",
+ "log",
  "portable-atomic",
  "serde",
  "serde_json",

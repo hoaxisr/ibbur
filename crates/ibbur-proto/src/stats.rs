@@ -1,49 +1,114 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use portable_atomic::AtomicU64;
 
-use serde::Serialize;
+use log::{Level, LevelFilter};
+use serde::{Serialize, Serializer};
 use tokio::sync::{Notify, broadcast};
+
+use crate::TargetAddr;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LogEntry {
-    #[serde(rename = "type")]
-    pub level: String,
+    #[serde(rename = "type", serialize_with = "lowercase_level")]
+    pub level: Level,
     pub payload: String,
 }
 
-/// Non-blocking ring broadcaster powering Clash API `GET /logs` (HTTP & WebSocket).
+fn lowercase_level<S: Serializer>(level: &Level, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&level.as_str().to_ascii_lowercase())
+}
+
 #[derive(Debug, Clone)]
 pub struct LogBroadcaster {
     tx: broadcast::Sender<LogEntry>,
+    levels: Arc<Mutex<LogLevels>>,
 }
 
-impl Default for LogBroadcaster {
-    fn default() -> Self {
-        Self::new(256)
+#[derive(Debug)]
+struct LogLevels {
+    base: LevelFilter,
+    wanted: [usize; 6],
+}
+
+impl LogLevels {
+    fn apply(&self) {
+        let wanted = LevelFilter::iter().filter(|l| self.wanted[*l as usize] > 0);
+        log::set_max_level(wanted.fold(self.base, Ord::max));
     }
 }
 
 impl LogBroadcaster {
     pub fn new(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(16));
-        Self { tx }
-    }
-
-    pub fn publish(&self, level: &str, payload: String) {
-        if self.tx.receiver_count() > 0 {
-            let _ = self.tx.send(LogEntry {
-                level: level.to_string(),
-                payload,
-            });
+        Self {
+            tx,
+            levels: Arc::new(Mutex::new(LogLevels {
+                base: LevelFilter::Off,
+                wanted: [0; 6],
+            })),
         }
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<LogEntry> {
-        self.tx.subscribe()
+    fn levels(&self) -> MutexGuard<'_, LogLevels> {
+        self.levels.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_base_level(&self, base: LevelFilter) {
+        let mut levels = self.levels();
+        levels.base = base;
+        levels.apply();
+    }
+
+    pub fn base_level(&self) -> LevelFilter {
+        self.levels().base
+    }
+
+    pub fn publish(&self, level: Level, payload: String) {
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(LogEntry { level, payload });
+        }
+    }
+
+    pub fn subscribe(&self, level: LevelFilter) -> LogSubscription {
+        let mut levels = self.levels();
+        levels.wanted[level as usize] += 1;
+        levels.apply();
+        LogSubscription {
+            rx: self.tx.subscribe(),
+            level,
+            owner: self.clone(),
+        }
+    }
+}
+
+pub struct LogSubscription {
+    rx: broadcast::Receiver<LogEntry>,
+    level: LevelFilter,
+    owner: LogBroadcaster,
+}
+
+impl LogSubscription {
+    pub async fn recv(&mut self) -> Option<LogEntry> {
+        loop {
+            match self.rx.recv().await {
+                Ok(e) if e.level <= self.level => return Some(e),
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for LogSubscription {
+    fn drop(&mut self) {
+        let mut levels = self.owner.levels();
+        levels.wanted[self.level as usize] -= 1;
+        levels.apply();
     }
 }
 
@@ -61,6 +126,35 @@ pub struct ConnectionMeta {
     #[serde(rename = "destinationPort")]
     pub destination_port: String,
     pub host: String,
+    #[serde(rename = "dnsMode")]
+    pub dns_mode: &'static str,
+    #[serde(rename = "processPath")]
+    pub process_path: &'static str,
+}
+
+impl ConnectionMeta {
+    pub fn new(
+        network: &str,
+        conn_type: String,
+        source: SocketAddr,
+        destination: &TargetAddr,
+        host: String,
+    ) -> Self {
+        Self {
+            network: network.to_string(),
+            conn_type,
+            source_ip: source.ip().to_string(),
+            source_port: source.port().to_string(),
+            destination_ip: destination
+                .ip()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+            destination_port: destination.port().to_string(),
+            host,
+            dns_mode: "normal",
+            process_path: "",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -69,7 +163,6 @@ pub struct ActiveConnection {
     pub metadata: ConnectionMeta,
     pub chains: Vec<String>,
     pub rule: String,
-    pub rule_payload: String,
     pub start: String,
     pub upload: AtomicU64,
     pub download: AtomicU64,
@@ -106,7 +199,7 @@ impl ActiveConnection {
             start: self.start.clone(),
             chains: self.chains.clone(),
             rule: self.rule.clone(),
-            rule_payload: self.rule_payload.clone(),
+            rule_payload: "",
         }
     }
 }
@@ -121,7 +214,7 @@ pub struct ConnectionSnapshot {
     pub chains: Vec<String>,
     pub rule: String,
     #[serde(rename = "rulePayload")]
-    pub rule_payload: String,
+    pub rule_payload: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -131,6 +224,7 @@ pub struct ConnectionsReport {
     #[serde(rename = "uploadTotal")]
     pub upload_total: u64,
     pub connections: Vec<ConnectionSnapshot>,
+    pub memory: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,7 +256,6 @@ impl StatsRegistry {
         metadata: ConnectionMeta,
         chains: Vec<String>,
         rule: String,
-        rule_payload: String,
     ) -> Arc<ActiveConnection> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let conn = Arc::new(ActiveConnection {
@@ -170,7 +263,6 @@ impl StatsRegistry {
             metadata,
             chains,
             rule,
-            rule_payload,
             start: now_rfc3339(),
             upload: AtomicU64::new(0),
             download: AtomicU64::new(0),
@@ -236,6 +328,7 @@ impl StatsRegistry {
             download_total: self.download_total.load(Ordering::Relaxed),
             upload_total: self.upload_total.load(Ordering::Relaxed),
             connections: conns,
+            memory: read_process_rss_bytes(),
         }
     }
 
@@ -310,4 +403,39 @@ fn now_rfc3339() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_log_subscriber_raises_the_level_while_it_listens_and_survives_lag() {
+        let logs = LogBroadcaster::new(16);
+        logs.set_base_level(LevelFilter::Warn);
+        assert_eq!(log::max_level(), LevelFilter::Warn);
+        let mut info = logs.subscribe(LevelFilter::Info);
+        let debug = logs.subscribe(LevelFilter::Debug);
+        assert_eq!(log::max_level(), LevelFilter::Debug);
+        assert_eq!(logs.base_level(), LevelFilter::Warn);
+        logs.publish(Level::Debug, "hidden".into());
+        logs.publish(Level::Info, "shown".into());
+        let got = info.recv().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(got).unwrap(),
+            serde_json::json!({"type": "info", "payload": "shown"})
+        );
+        drop(debug);
+        assert_eq!(log::max_level(), LevelFilter::Info);
+        logs.set_base_level(LevelFilter::Error);
+        assert_eq!(log::max_level(), LevelFilter::Info);
+        drop(info);
+        assert_eq!(log::max_level(), LevelFilter::Error);
+
+        let mut sub = logs.subscribe(LevelFilter::Trace);
+        for i in 0..40 {
+            logs.publish(Level::Info, i.to_string());
+        }
+        assert_eq!(sub.recv().await.unwrap().payload, "24");
+    }
 }

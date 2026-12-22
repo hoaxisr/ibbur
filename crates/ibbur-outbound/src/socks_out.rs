@@ -180,10 +180,6 @@ impl Outbound for SocksOutbound {
         true
     }
 
-    fn detour_tag(&self) -> Option<&str> {
-        self.dial_opts.detour_tag()
-    }
-
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
             let mut stream = dial_tcp_stream(&self.server, &self.dial_opts)
@@ -543,10 +539,6 @@ impl Outbound for HttpOutbound {
 
     fn supports_udp(&self) -> bool {
         false
-    }
-
-    fn detour_tag(&self) -> Option<&str> {
-        self.dial_opts.detour_tag()
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {

@@ -352,7 +352,6 @@ impl Priorities {
 
 struct AutoGroupState {
     selected: String,
-    manual_override: Option<String>,
     delays: HashMap<String, u32>,
     consecutive_failures: HashMap<String, u32>,
 }
@@ -404,7 +403,6 @@ impl AutoGroupOutbound {
             history,
             state: RwLock::new(AutoGroupState {
                 selected: initial,
-                manual_override: None,
                 delays: HashMap::new(),
                 consecutive_failures: HashMap::new(),
             }),
@@ -450,14 +448,6 @@ impl AutoGroupOutbound {
     }
 
     fn recompute_selected(&self, st: &mut AutoGroupState, prio: &Priorities) {
-        if let Some(pinned) = st.manual_override.as_deref()
-            && st.consecutive_failures.get(pinned).copied().unwrap_or(0) < FAILOVER_THRESHOLD
-        {
-            st.selected = pinned.to_string();
-            return;
-        }
-        st.manual_override = None;
-
         match self.mode {
             AutoGroupMode::Fallback => {
                 let mut pick: Option<&String> = None;
@@ -608,9 +598,6 @@ impl AutoGroupOutbound {
             };
             if fail_count >= FAILOVER_THRESHOLD {
                 st.delays.remove(member);
-                if st.manual_override.as_deref() == Some(member) {
-                    st.manual_override = None;
-                }
                 let prev = st.selected.clone();
                 self.recompute_selected(&mut st, &prio);
                 if st.selected != prev {
@@ -821,7 +808,6 @@ impl AutoGroupOutbound {
                     }
                 })
             }));
-            tokio::time::sleep(Duration::from_millis(200)).await;
             let mut first = true;
             loop {
                 this.probe_once().await;
@@ -1053,24 +1039,6 @@ impl Outbound for AutoGroupOutbound {
     fn all_members(&self) -> Option<Vec<String>> {
         Some(self.members.clone())
     }
-
-    fn select(&self, member: &str) -> Result<()> {
-        if !self.members.iter().any(|m| m == member) {
-            bail!("'{}' is not a member of group '{}'", member, self.tag);
-        }
-        if check_would_create_cycle(&self.tag, member, &self.resolver) {
-            bail!(
-                "selecting '{}' in group '{}' would create a cycle",
-                member,
-                self.tag
-            );
-        }
-        let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
-        st.selected = member.to_string();
-        st.manual_override = Some(member.to_string());
-        st.consecutive_failures.insert(member.to_string(), 0);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1233,7 +1201,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nested_selector_to_urltest_preserves_reactive_failover_and_manual_override() {
+    async fn nested_selector_to_urltest_fails_over_when_the_selected_member_dies() {
         let (addr, srv) = spawn_http_204_server().await;
         let a_alive = Arc::new(AtomicBool::new(true));
         let b_alive = Arc::new(AtomicBool::new(true));
@@ -1290,17 +1258,11 @@ mod tests {
         auto.probe_once().await;
         assert_eq!(auto.selected().as_deref(), Some("node-a"));
 
-        // Manual override pins node-b even while node-a is faster
-        auto.select("node-b").unwrap();
-        auto.probe_once().await;
-        assert_eq!(auto.selected().as_deref(), Some("node-b"));
-
-        // Dial through outer Selector when pinned node-b fails -> must trigger inner auto failover!
-        b_alive.store(false, Ordering::Relaxed);
+        a_alive.store(false, Ordering::Relaxed);
         let target = TargetAddr::Ip(addr);
         let _s1 = selector.dial_tcp(&target).await.unwrap();
         let _u1 = selector.dial_udp(&target).await.unwrap();
-        assert_eq!(auto.selected().as_deref(), Some("node-a"));
+        assert_eq!(auto.selected().as_deref(), Some("node-b"));
 
         srv.abort();
     }
@@ -1796,6 +1758,46 @@ mod tests {
         g.state.write().unwrap().delays.insert("m1".into(), 1);
         g.bandwidth_round().await;
         assert_eq!(sampled(&g), vec![("m1".into(), Priority::Failed)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_group_probes_as_soon_as_its_task_starts() {
+        struct Dialed(AtomicBool);
+        impl Outbound for Dialed {
+            fn tag(&self) -> &str {
+                "m"
+            }
+            fn kind(&self) -> &'static str {
+                "Mock"
+            }
+            fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+                self.0.store(true, Ordering::Relaxed);
+                Box::pin(async { bail!("down") })
+            }
+        }
+        let member = Arc::new(Dialed(AtomicBool::new(false)));
+        let map = HashMap::from([("m".to_string(), Arc::clone(&member) as OutboundRef)]);
+        let group = Arc::new(
+            AutoGroupOutbound::new(
+                "auto".to_string(),
+                AutoGroupMode::UrlTest { tolerance_ms: 10 },
+                vec!["m".to_string()],
+                Some("http://192.0.2.1/generate_204".to_string()),
+                Duration::from_secs(60),
+                2000,
+                Arc::new(RwLock::new(map)),
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+            .unwrap(),
+        );
+        let started = tokio::time::Instant::now();
+        let task = group.spawn_background();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        assert!(member.0.load(Ordering::Relaxed));
+        task.abort();
     }
 
     #[tokio::test]

@@ -126,10 +126,6 @@ impl Default for DialOptions {
 }
 
 impl DialOptions {
-    pub fn detour_tag(&self) -> Option<&str> {
-        self.detour.as_ref().map(|d| d.tag.as_str())
-    }
-
     pub fn attached_resolver(&self) -> Option<Arc<dyn DomainResolver>> {
         self.domain_resolver
             .as_ref()
@@ -871,10 +867,6 @@ impl Outbound for DirectOutbound {
             return detour.udp_multiplexes_targets();
         }
         true
-    }
-
-    fn detour_tag(&self) -> Option<&str> {
-        self.opts.detour_tag()
     }
 
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {

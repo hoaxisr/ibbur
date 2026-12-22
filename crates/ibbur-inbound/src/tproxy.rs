@@ -10,11 +10,14 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
-use ibbur_proto::TargetAddr;
 use ibbur_proto::config::InboundConfig;
+use ibbur_proto::{LogId, TargetAddr};
 use ibbur_router::RouteAction;
 
-use crate::relay::{InboundRuntime, UdpInbox, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{
+    InboundRuntime, UdpInbox, dial_target, log_inbound_packets, normalize_sockaddr, open_udp,
+    parse_listen_addr, relay_tcp,
+};
 
 pub async fn run_tproxy_inbound(
     cfg: InboundConfig,
@@ -261,12 +264,14 @@ async fn run_tproxy_udp(
         );
 
         let rt_c = Arc::clone(&rt);
-        let tag_s = cfg.tag.clone();
+        let cfg_c = Arc::clone(&cfg);
         let iface = cfg.bind_interface.clone();
-        tokio::spawn(async move {
+        tokio::spawn(LogId::new().scope(async move {
             let target = TargetAddr::Ip(orig_dst);
+            let (kind, tag) = (&cfg_c.inbound_type, &cfg_c.tag);
+            log_inbound_packets(kind, tag, peer, &target);
             let mut rx = UdpInbox::new(rx);
-            let dec = rx.route(&rt_c.router, &tag_s, peer.ip(), &target).await;
+            let dec = rx.route(&rt_c.router, tag, peer.ip(), &target).await;
             if dec.action == RouteAction::Reject {
                 return;
             }
@@ -306,18 +311,12 @@ async fn run_tproxy_udp(
                 }
             };
 
-            let dial_target = dec
-                .resolved_domain
-                .map(|d| TargetAddr::Domain(d, orig_dst.port()))
-                .unwrap_or(target);
-
-            let Some(ob) = rt_c.outbounds.get(&dec.outbound) else {
+            let dial_target = dial_target(&dec, target);
+            let Some(link) = open_udp(&rt_c, kind, tag, peer, dial_target.clone(), &dec).await
+            else {
                 return;
             };
-            let Ok(pkt_stream) = ob.dial_udp(&dial_target).await else {
-                return;
-            };
-            let pkt_arc = Arc::new(pkt_stream);
+            let pkt_arc = Arc::new(link);
             let pkt_rx = Arc::clone(&pkt_arc);
             let reply_rx = Arc::clone(&reply_sock);
             let expected_target = dial_target.clone();
@@ -338,10 +337,12 @@ async fn run_tproxy_udp(
 
             let idle = dec.udp_timeout.unwrap_or(inbound_idle);
             let deadline = tokio::time::sleep(idle);
-            tokio::pin!(deadline);
+            let closed = pkt_arc.closed();
+            tokio::pin!(deadline, closed);
 
             loop {
                 tokio::select! {
+                    _ = &mut closed => break,
                     _ = &mut rx_task => break,
                     _ = &mut deadline => break,
                     act = down_act_rx.recv() => {
@@ -364,7 +365,7 @@ async fn run_tproxy_udp(
                 }
             }
             rx_task.abort();
-        });
+        }));
     }
 }
 

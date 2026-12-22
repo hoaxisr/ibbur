@@ -21,17 +21,21 @@ impl Outbound for BlockOutbound {
         "Reject"
     }
 
+    fn supports_udp(&self) -> bool {
+        true
+    }
+
     fn dial_tcp<'a>(
         &'a self,
-        target: &'a TargetAddr,
+        _target: &'a TargetAddr,
     ) -> BoxFuture<'a, anyhow::Result<ProxyStream>> {
-        Box::pin(async move { bail!("connection to {target} blocked by '{}'", self.tag) })
+        Box::pin(async move { bail!("operation not permitted") })
     }
 
     fn dial_udp<'a>(
         &'a self,
-        target: &'a TargetAddr,
+        _target: &'a TargetAddr,
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn PacketStream>>> {
-        Box::pin(async move { bail!("UDP to {target} blocked by '{}'", self.tag) })
+        Box::pin(async move { bail!("operation not permitted") })
     }
 }

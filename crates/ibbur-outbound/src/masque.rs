@@ -387,10 +387,6 @@ impl Outbound for MasqueOutbound {
         })
     }
 
-    fn detour_tag(&self) -> Option<&str> {
-        self.cfg.dial_opts.detour_tag()
-    }
-
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
             let rt = self.get_or_start_runtime().await?;

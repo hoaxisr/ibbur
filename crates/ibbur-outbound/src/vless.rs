@@ -214,10 +214,6 @@ impl Outbound for VlessOutbound {
         self.mux.is_some() || self.use_xudp
     }
 
-    fn detour_tag(&self) -> Option<&str> {
-        self.dial_opts.detour_tag()
-    }
-
     fn on_network_change(&self) {
         if let Some(mux) = &self.mux {
             mux.on_network_change();

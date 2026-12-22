@@ -1222,6 +1222,10 @@ impl DnsServer {
     /// (preserving FakeIP mappings) after a host network/WAN change.
     pub fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, AtomicOrdering::AcqRel);
+        self.clear_cache();
+    }
+
+    pub fn clear_cache(&self) {
         if let Some(cache) = &self.cache {
             cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
@@ -1271,6 +1275,11 @@ impl DnsServer {
             return None;
         }
         let parsed = parse_dns_question(query);
+        if log::log_enabled!(log::Level::Debug)
+            && let Some((name, qtype)) = question_text(query)
+        {
+            log::debug!("dns: exchange {name} IN {qtype}");
+        }
 
         // Legacy mode: fakeip enabled with no dns.rules and no explicit fakeip server.
         if self.legacy_fakeip_all
@@ -3999,7 +4008,31 @@ fn rr_rdata(pkt: &[u8], ty: u16, start: usize, end: usize) -> Option<String> {
     })
 }
 
+fn question_text(pkt: &[u8]) -> Option<(String, String)> {
+    let (name, at) = rr_name(pkt, 12)?;
+    let qtype = pkt.get(at..at + 2)?;
+    Some((name, rr_type_name(u16::from_be_bytes([qtype[0], qtype[1]]))))
+}
+
+fn answer_summary(verb: &str, reply: &[u8]) -> Option<String> {
+    let (name, _) = question_text(reply)?;
+    let name = name.strip_suffix('.').unwrap_or(&name);
+    let rcode = RCODE_NAMES.get(usize::from(reply[3] & 0x0F))?;
+    Some(match verb {
+        "optimistic" => format!("{verb} {name} {rcode}"),
+        _ => {
+            let ttl = extract_dns_min_ttl(reply).unwrap_or(0);
+            format!("{verb} {name} {rcode} {ttl}")
+        }
+    })
+}
+
 fn log_answer(verb: &str, reply: &[u8]) {
+    if log::log_enabled!(log::Level::Debug)
+        && let Some(line) = answer_summary(verb, reply)
+    {
+        log::debug!("dns: {line}");
+    }
     if log::log_enabled!(log::Level::Info) {
         for line in rr_log_lines(reply) {
             log::info!("dns: {verb} {line}");
@@ -7083,6 +7116,10 @@ mod tests {
     }
 
     fn dns_logs(needle: &str) -> Vec<String> {
+        dns_logs_at(log::Level::Info, needle)
+    }
+
+    fn dns_logs_at(level: log::Level, needle: &str) -> Vec<String> {
         static CAP: std::sync::OnceLock<&'static DnsCapture> = std::sync::OnceLock::new();
         let cap = CAP.get_or_init(|| {
             let cap: &'static DnsCapture = Box::leak(Box::new(DnsCapture(Default::default())));
@@ -7094,7 +7131,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(l, m)| *l == log::Level::Info && m.contains(needle))
+            .filter(|(l, m)| *l == level && m.contains(needle))
             .map(|(_, m)| m.clone())
             .collect()
     }
@@ -7117,6 +7154,18 @@ mod tests {
                 "dns: cached A logged.test. 5 IN A 1.2.3.4",
                 "dns: optimistic A logged.test. 1 IN A 1.2.3.4",
                 "dns: refreshed A logged.test. 5 IN A 1.2.3.4",
+            ]
+        );
+        assert_eq!(
+            dns_logs_at(log::Level::Debug, " logged.test"),
+            vec![
+                "dns: exchange logged.test. IN A",
+                "dns: exchanged logged.test NOERROR 5",
+                "dns: exchange logged.test. IN A",
+                "dns: cached logged.test NOERROR 5",
+                "dns: exchange logged.test. IN A",
+                "dns: optimistic logged.test NOERROR",
+                "dns: refreshed logged.test NOERROR 5",
             ]
         );
     }

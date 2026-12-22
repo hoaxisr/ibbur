@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -134,7 +134,6 @@ impl OutboundRegistry {
 
         // Pass 1a: instantiate top-level sing-box 1.11+ endpoints (`wireguard`, `awg`, `masque`)
         for (i, ep) in cfg.endpoints.iter().enumerate() {
-            order.push(ep.tag.clone());
             let detour = ep
                 .detour
                 .as_deref()
@@ -313,6 +312,7 @@ impl OutboundRegistry {
                 }
             }
         }
+        order.extend(cfg.endpoints.iter().map(|e| e.tag.clone()));
         let types = cfg
             .endpoints
             .iter()
@@ -376,24 +376,11 @@ impl OutboundRegistry {
     }
 
     pub fn resolve_chain(&self, tag: &str) -> Vec<String> {
-        let mut chain = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cur = tag.to_string();
-        for _ in 0..8 {
-            if !seen.insert(cur.clone()) {
-                break;
-            }
-            chain.push(cur.clone());
-            let Some(ob) = self.get(&cur) else {
-                break;
-            };
-            if let Some(next) = ob.selected() {
-                cur = next;
-            } else if let Some(detour) = ob.detour_tag() {
-                cur = detour.to_string();
-            } else {
-                break;
-            }
+        let mut chain = vec![tag.to_string()];
+        while chain.len() <= self.order.len()
+            && let Some(next) = self.get(&chain[0]).and_then(|ob| ob.selected())
+        {
+            chain.insert(0, next);
         }
         chain
     }
@@ -440,7 +427,15 @@ impl OutboundRegistry {
             .unwrap_or_default();
         Some(ProxySnapshot {
             name: ob.tag().to_string(),
-            proxy_type: ob.kind().to_string(),
+            proxy_type: match self.type_of(tag) {
+                Some("socks") => "SOCKS",
+                Some("mieru") => "Mieru",
+                Some("naive") => "Naive",
+                Some("wireguard") => "WireGuard",
+                Some("awg") => "Awg",
+                _ => ob.kind(),
+            }
+            .to_string(),
             udp: ob.supports_udp(),
             now: ob.selected(),
             all: ob.all_members(),
@@ -463,14 +458,39 @@ impl OutboundRegistry {
         None
     }
 
-    pub fn snapshot_all(&self) -> HashMap<String, ProxySnapshot> {
-        let mut out = HashMap::with_capacity(self.order.len());
+    pub fn proxies(&self, default: &str) -> serde_json::Value {
+        let mut all: Vec<&String> = self
+            .order
+            .iter()
+            .filter(|t| !matches!(self.type_of(t), Some("direct" | "block" | "dns")))
+            .collect();
+        all.sort_by_key(|t| t.as_str() != default);
+        let mut out = serde_json::Map::new();
+        out.insert(
+            "GLOBAL".into(),
+            serde_json::json!({
+                "type": "Fallback",
+                "name": "GLOBAL",
+                "udp": true,
+                "history": [],
+                "all": all,
+                "now": default,
+            }),
+        );
         for tag in &self.order {
             if let Some(snap) = self.snapshot_one(tag) {
-                out.insert(tag.clone(), snap);
+                out.insert(tag.clone(), serde_json::json!(snap));
             }
         }
-        out
+        serde_json::json!({ "proxies": out })
+    }
+
+    pub fn groups(&self) -> Vec<ProxySnapshot> {
+        self.order
+            .iter()
+            .filter_map(|tag| self.snapshot_one(tag))
+            .filter(|s| s.all.is_some())
+            .collect()
     }
 
     pub fn desync2_stats(&self, tag: Option<&str>, clear: bool) -> Option<String> {
@@ -1513,7 +1533,7 @@ mod tests {
         let reg = OutboundRegistry::from_config(&cfg).unwrap();
         assert_eq!(
             reg.resolve_chain("exit-http"),
-            vec!["exit-http".to_string(), "entry-socks".to_string()]
+            vec!["exit-http".to_string()]
         );
 
         let ob = reg.get("exit-http").unwrap();
@@ -1530,6 +1550,18 @@ mod tests {
         drop(stream);
         http_task.await.unwrap();
         socks_task.await.unwrap();
+    }
+
+    #[test]
+    fn a_chain_goes_from_the_leaf_to_the_group_and_survives_a_missing_tag() {
+        let cfg = Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"d"},{"type":"selector","tag":"in","outbounds":["d"]},{"type":"selector","tag":"out","outbounds":["in"]}]}"#,
+        )
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        assert_eq!(reg.resolve_chain("out"), ["d", "in", "out"]);
+        assert_eq!(reg.resolve_chain("d"), ["d"]);
+        assert_eq!(reg.resolve_chain("gone"), ["gone"]);
     }
 
     #[test]

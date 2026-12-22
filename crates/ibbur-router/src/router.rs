@@ -42,10 +42,11 @@ pub enum RouteAction {
 pub struct RouteDecision {
     pub outbound: String,
     pub action: RouteAction,
-    pub rule_name: String,
-    pub rule_payload: String,
+    pub rule: String,
     /// Resolved domain if destination IP was a FakeIP.
     pub resolved_domain: Option<String>,
+    pub domain: Option<String>,
+    pub trace: Vec<String>,
     pub udp_timeout: Option<Duration>,
 }
 
@@ -81,10 +82,11 @@ impl Sniffer {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Resume {
     pub index: usize,
     pub udp_timeout: Option<Duration>,
+    pub trace: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,8 +154,6 @@ struct CompiledRule {
     udp_timeout: Option<Duration>,
     action: RouteAction,
     outbound: String,
-    summary_type: String,
-    summary_payload: String,
 }
 
 fn is_non_terminating_action(action: Option<&str>) -> bool {
@@ -407,8 +407,6 @@ impl CompiledRule {
             .clone()
             .unwrap_or_else(|| default_outbound.to_string());
 
-        let (summary_type, summary_payload) = build_rule_summary(r);
-
         Ok(Some(Self {
             predicate,
             unmodelled: r.unmodelled.is_some(),
@@ -418,8 +416,6 @@ impl CompiledRule {
             udp_timeout,
             action,
             outbound,
-            summary_type,
-            summary_payload,
         }))
     }
 
@@ -563,49 +559,6 @@ impl CompiledRule {
     }
 }
 
-fn build_rule_summary(r: &RouteRuleConfig) -> (String, String) {
-    if r.rule_type
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
-    {
-        (
-            "Logical".to_string(),
-            r.mode.clone().unwrap_or_else(|| "or".to_string()),
-        )
-    } else if !r.domain.0.is_empty() {
-        ("Domain".to_string(), r.domain.0.join(","))
-    } else if !r.domain_suffix.0.is_empty() {
-        ("DomainSuffix".to_string(), r.domain_suffix.0.join(","))
-    } else if !r.domain_keyword.0.is_empty() {
-        ("DomainKeyword".to_string(), r.domain_keyword.0.join(","))
-    } else if !r.domain_regex.0.is_empty() {
-        ("DomainRegex".to_string(), r.domain_regex.0.join(","))
-    } else if !r.ip_cidr.0.is_empty() {
-        ("IPCIDR".to_string(), r.ip_cidr.0.join(","))
-    } else if r.ip_is_private {
-        ("IPIsPrivate".to_string(), "true".to_string())
-    } else if let Some(v) = r.ip_version {
-        ("IPVersion".to_string(), v.to_string())
-    } else if !r.rule_set.0.is_empty() {
-        ("RuleSet".to_string(), r.rule_set.0.join(","))
-    } else if !r.port.0.is_empty() {
-        (
-            "DstPort".to_string(),
-            r.port
-                .0
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-    } else if !r.inbound.0.is_empty() {
-        ("Inbound".to_string(), r.inbound.0.join(","))
-    } else {
-        ("Match".to_string(), String::new())
-    }
-}
-
 fn infer_autolist_outbound(cfg: &Config, fallback_outbound: &str) -> String {
     if let Some(ob) = cfg.outbounds.iter().find(|o| {
         matches!(
@@ -629,8 +582,13 @@ fn infer_autolist_outbound(cfg: &Config, fallback_outbound: &str) -> String {
     fallback_outbound.to_string()
 }
 
+struct IndexedRule {
+    index: usize,
+    rule: CompiledRule,
+}
+
 pub struct Router {
-    rules: Vec<CompiledRule>,
+    rules: Vec<IndexedRule>,
     rule_sets: Arc<RuleSets>,
     block_outbounds: HashSet<String>,
     final_outbound: String,
@@ -673,7 +631,10 @@ impl Router {
             if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)
                 .with_context(|| format!("initialize router: parse rule[{i}]"))?
             {
-                rules.push(compiled);
+                rules.push(IndexedRule {
+                    index: i,
+                    rule: compiled,
+                });
             }
         }
 
@@ -772,6 +733,22 @@ impl Router {
         step
     }
 
+    fn trace_match(&self, index: usize, trace: &mut Vec<String>) {
+        if log::log_enabled!(log::Level::Debug) {
+            let info = &self.rules_info[index];
+            let gap = if info.payload.is_empty() { "" } else { " " };
+            trace.push(format!(
+                "match[{index}] {}{gap}=> {}",
+                info.payload, info.proxy
+            ));
+        }
+    }
+
+    fn rule_text(&self, index: usize) -> String {
+        let info = &self.rules_info[index];
+        format!("{} => {}", info.payload, info.proxy)
+    }
+
     fn decide(&self, ctx: &MatchContext, start: Resume, stop_at_sniff: bool) -> RouteStep {
         let socket_ip = ctx.target.ip().map(unwrap_v4_mapped);
         let mut resolved_domain: Option<String> = None;
@@ -801,18 +778,27 @@ impl Router {
         let route_ip = if is_fakeip { None } else { socket_ip };
 
         let mut udp_timeout = start.udp_timeout;
+        let mut trace = start.trace;
+        if start.index == 0
+            && let Some(d) = &resolved_domain
+            && log::log_enabled!(log::Level::Debug)
+        {
+            trace.push(format!("found fakeip domain: {d}"));
+        }
         let mut static_decision: Option<RouteDecision> = None;
         let sets = self.rule_sets.snapshot();
-        for (index, rule) in self.rules.iter().enumerate().skip(start.index) {
+        for (at, IndexedRule { index, rule }) in self.rules.iter().enumerate().skip(start.index) {
             if let Some((sniffers, timeout)) = &rule.sniff {
                 if stop_at_sniff
                     && ctx.protocol.is_none()
                     && rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &sets)
                 {
+                    self.trace_match(*index, &mut trace);
                     return RouteStep::Sniff(SniffRequest {
                         resume: Resume {
-                            index: index + 1,
+                            index: at + 1,
                             udp_timeout,
+                            trace,
                         },
                         sniffers: sniffers.clone(),
                         timeout: *timeout,
@@ -821,6 +807,9 @@ impl Router {
                 continue;
             }
             let matched = rule.matches(ctx, domain_owned.as_deref(), route_ip, socket_ip, &sets);
+            if matched {
+                self.trace_match(*index, &mut trace);
+            }
             if rule.options {
                 if matched && rule.udp_timeout.is_some() {
                     udp_timeout = rule.udp_timeout;
@@ -834,18 +823,20 @@ impl Router {
                     return RouteStep::Done(RouteDecision {
                         outbound: rule.outbound.clone(),
                         action: rule.action,
-                        rule_name: rule.summary_type.clone(),
-                        rule_payload: rule.summary_payload.clone(),
+                        rule: self.rule_text(*index),
                         resolved_domain,
+                        domain: domain_owned,
+                        trace,
                         udp_timeout: rule.udp_timeout.or(udp_timeout),
                     });
                 }
                 static_decision = Some(RouteDecision {
                     outbound: rule.outbound.clone(),
                     action: rule.action,
-                    rule_name: rule.summary_type.clone(),
-                    rule_payload: rule.summary_payload.clone(),
+                    rule: self.rule_text(*index),
                     resolved_domain: resolved_domain.clone(),
+                    domain: domain_owned.clone(),
+                    trace: Vec::new(),
                     udp_timeout: rule.udp_timeout.or(udp_timeout),
                 });
                 break;
@@ -857,25 +848,30 @@ impl Router {
             .autolist()
             .check_route(domain_owned.as_deref(), route_ip);
         RouteStep::Done(match (hit, static_decision) {
-            (Some(hit), _) => RouteDecision {
-                outbound: if hit.outbound.is_empty() {
+            (Some(hit), _) => {
+                let outbound = if hit.outbound.is_empty() {
                     self.final_outbound.clone()
                 } else {
                     hit.outbound
-                },
-                action: RouteAction::Route,
-                rule_name: "Autolist".to_string(),
-                rule_payload: hit.matched_key,
-                resolved_domain,
-                udp_timeout,
-            },
-            (None, Some(dec)) => dec,
+                };
+                RouteDecision {
+                    rule: format!("autolist={} => route({outbound})", hit.matched_key),
+                    outbound,
+                    action: RouteAction::Route,
+                    resolved_domain,
+                    domain: domain_owned,
+                    trace,
+                    udp_timeout,
+                }
+            }
+            (None, Some(dec)) => RouteDecision { trace, ..dec },
             (None, None) => RouteDecision {
                 outbound: self.final_outbound.clone(),
                 action: RouteAction::Route,
-                rule_name: "Match".to_string(),
-                rule_payload: String::new(),
+                rule: "final".to_string(),
                 resolved_domain,
+                domain: domain_owned,
+                trace,
                 udp_timeout,
             },
         })
@@ -1514,7 +1510,7 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(d3.outbound, "proxy");
-        assert_eq!(d3.rule_name, "RuleSet");
+        assert_eq!(d3.rule, "rule_set=not-ru => route(proxy)");
         let d3_ru = r3.route(&MatchContext {
             inbound: "tun-in".to_string(),
             network: Network::Tcp,
@@ -1576,7 +1572,8 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(before.outbound, "direct");
-        assert_eq!(before.rule_name, "Match");
+        assert_eq!(before.rule, "final");
+        assert_eq!(before.domain.as_deref(), Some("blocked.example.com"));
 
         // Promote via DPI failures -> IMMEDIATELY routes through vpn-main without restart
         let autolist = router.autolist();
@@ -1598,8 +1595,10 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(after.outbound, "vpn-main");
-        assert_eq!(after.rule_name, "Autolist");
-        assert_eq!(after.rule_payload, "blocked.example.com");
+        assert_eq!(
+            after.rule,
+            "autolist=blocked.example.com => route(vpn-main)"
+        );
 
         // FakeIP reverse-resolved domain also hits autolist and preserves resolved_domain
         let fip = pool.allocate_v4("cdn.blocked.example.com");
@@ -1614,7 +1613,7 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(fip_dec.outbound, "vpn-main");
-        assert_eq!(fip_dec.rule_name, "Autolist");
+        assert!(fip_dec.rule.starts_with("autolist="), "{}", fip_dec.rule);
         assert_eq!(
             fip_dec.resolved_domain.as_deref(),
             Some("cdn.blocked.example.com")
@@ -1657,7 +1656,10 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(block_sub.outbound, "block");
-        assert_eq!(block_sub.rule_name, "DomainSuffix");
+        assert_eq!(
+            block_sub.rule,
+            "domain_suffix=.ads.blocked.example.com => route(block)"
+        );
 
         // Manual add of a `.ru` domain overrides static direct rule immediately
         autolist.add_domain("special.ru", Some(600), None).unwrap();
@@ -1672,7 +1674,7 @@ mod tests {
             auth_user: None,
         });
         assert_eq!(ru_dec.outbound, "vpn-main");
-        assert_eq!(ru_dec.rule_name, "Autolist");
+        assert!(ru_dec.rule.starts_with("autolist="), "{}", ru_dec.rule);
 
         // Legacy `"type": "dns"` outbound (DirectOutbound) must NOT be chosen over real proxy/endpoint
         let dns_cfg = Config::from_json_str(
@@ -1855,7 +1857,10 @@ mod tests {
         assert!(req.sniffers.is_empty());
         assert_eq!(req.timeout, None);
         let sniffed = tcp_ctx("y", Some("tls"), Some("www.example.com"));
-        assert_eq!(done(router.route_from(&sniffed, req.resume)).outbound, "b");
+        assert_eq!(
+            done(router.route_from(&sniffed, req.resume.clone())).outbound,
+            "b"
+        );
         let nothing = tcp_ctx("y", None, None);
         assert_eq!(
             done(router.route_from(&nothing, req.resume)).outbound,

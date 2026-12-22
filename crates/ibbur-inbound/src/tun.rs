@@ -9,11 +9,13 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
 use ibbur_proto::config::InboundConfig;
-use ibbur_proto::{L3Channel, Network, OutboundRef, TargetAddr};
-use ibbur_router::{MatchContext, RouteAction, RouteStep};
+use ibbur_proto::{L3Channel, LogId, Network, OutboundRef, TargetAddr};
+use ibbur_router::{MatchContext, RouteAction, RouteDecision, RouteStep};
 
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
-use crate::relay::{InboundRuntime, normalize_sockaddr};
+use crate::relay::{
+    InboundRuntime, Tracked, dial_target, log_inbound_packets, normalize_sockaddr, open_udp, track,
+};
 #[cfg(target_os = "linux")]
 use crate::tunloop::Engine;
 
@@ -303,6 +305,7 @@ struct L3PinnedFlow {
     last_active: Instant,
     is_tcp: bool,
     closing: bool,
+    conn: Tracked,
 }
 
 #[cfg(target_os = "linux")]
@@ -574,9 +577,16 @@ impl L3BypassManager {
             && pinned.leaf_tag.as_ref() == leaf_tag
         {
             pinned.last_active = now;
+            pinned.conn.add_download(parsed.ip_pkt.len());
             if parsed.proto == 6 && is_closing {
                 pinned.closing = true;
             }
+        }
+    }
+
+    fn unpin(&mut self, proto: u8, key: FlowKey) {
+        if let Some(f) = self.pinned_flows.remove(&(proto, key)) {
+            self.remove_nat_flow(&f.leaf_tag, proto, key);
         }
     }
 
@@ -607,6 +617,15 @@ impl L3BypassManager {
 
     fn prune_expired(&mut self, now: Instant) {
         self.last_prune = Some(now);
+        let closed: Vec<(u8, FlowKey)> = self
+            .pinned_flows
+            .iter()
+            .filter(|(_, f)| f.conn.is_closed())
+            .map(|(k, _)| *k)
+            .collect();
+        for (proto, key) in closed {
+            self.unpin(proto, key);
+        }
         for att in self.attached.values_mut() {
             att.nat.prune_expired(now);
         }
@@ -809,7 +828,7 @@ fn select_l3_bypass_leaf(
     network: Network,
     src_ip: IpAddr,
     dst: SocketAddr,
-) -> Option<OutboundRef> {
+) -> Option<(OutboundRef, RouteDecision)> {
     // FakeIP destinations must go through L4 so domain names are resolved upstream.
     if rt.router.fakeip().is_some_and(|p| p.contains(dst.ip())) {
         return None;
@@ -833,7 +852,31 @@ fn select_l3_bypass_leaf(
         return None;
     }
     let leaf = resolve_active_leaf_outbound(&rt.outbounds, &dec.outbound)?;
-    leaf.supports_l3().then_some(leaf)
+    leaf.supports_l3().then_some((leaf, dec))
+}
+
+#[cfg(target_os = "linux")]
+fn track_l3_flow(
+    rt: &InboundRuntime,
+    tag: &str,
+    network: &str,
+    key: FlowKey,
+    leaf: &str,
+    dec: &RouteDecision,
+) -> Tracked {
+    LogId::new().sync_scope(|| {
+        for line in &dec.trace {
+            log::debug!("router: pre-{line}");
+        }
+        log::info!(
+            "router: pre-match: forward {network} connection from {} to {} via outbound/{}[{leaf}]",
+            key.src,
+            key.dst,
+            rt.outbounds.type_of(leaf).unwrap_or_default()
+        );
+    });
+    let target = TargetAddr::Ip(key.dst);
+    track(rt, network, "tun", tag, key.src, &target, dec)
 }
 
 #[cfg(target_os = "linux")]
@@ -882,35 +925,32 @@ fn handle_incoming_ip_packet(
             //    if the outbound is unchanged, L3NatTable reuses the existing nat_port cleanly,
             //    and if the outbound changed (or fell back to L4), the stale NAT entry on the old
             //    attachment is evicted so late packets from the old tunnel cannot collide.
-            let mut prev_l3_tag: Option<Arc<str>> = None;
-            if let Some(leaf_tag) = l3_mgr
+            let mut prev: Option<L3PinnedFlow> = None;
+            if is_syn {
+                prev = l3_mgr.pinned_flows.remove(&(6, key));
+            } else if let Some(leaf_tag) = l3_mgr
                 .pinned_flows
                 .get(&(6, key))
                 .map(|p| Arc::clone(&p.leaf_tag))
             {
-                if is_syn {
-                    l3_mgr.pinned_flows.remove(&(6, key));
-                    prev_l3_tag = Some(leaf_tag);
-                } else if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
+                if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
                     && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
+                    && let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(6, key))
+                    && !pinned.conn.is_closed()
                 {
-                    if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(6, key)) {
-                        pinned.last_active = now;
-                        if is_closing {
-                            pinned.closing = true;
-                        }
-                    }
+                    pinned.last_active = now;
+                    pinned.closing |= is_closing;
+                    pinned.conn.add_upload(ip_pkt.len());
                     l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
-                } else {
-                    l3_mgr.pinned_flows.remove(&(6, key));
-                    l3_mgr.remove_nat_flow(&leaf_tag, 6, key);
                 }
+                l3_mgr.unpin(6, key);
             }
 
             // 3. New TCP SYN -> prefer direct L3-bypass when targeting WG/AWG/MASQUE
             if is_syn {
-                if let Some(leaf_ob) = select_l3_bypass_leaf(rt, tag, Network::Tcp, src_ip, key.dst)
+                if let Some((leaf_ob, dec)) =
+                    select_l3_bypass_leaf(rt, tag, Network::Tcp, src_ip, key.dst)
                     && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
                 {
                     if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
@@ -918,11 +958,16 @@ fn handle_incoming_ip_packet(
                     }
                     if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
                         let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
-                        if let Some(prev) = prev_l3_tag.as_deref()
-                            && prev != leaf_tag.as_ref()
+                        if let Some(p) = &prev
+                            && p.leaf_tag != leaf_tag
                         {
-                            l3_mgr.remove_nat_flow(prev, 6, key);
+                            l3_mgr.remove_nat_flow(&p.leaf_tag, 6, key);
                         }
+                        let conn = prev
+                            .filter(|p| p.leaf_tag == leaf_tag && !p.closing && !p.conn.is_closed())
+                            .map(|p| p.conn)
+                            .unwrap_or_else(|| track_l3_flow(rt, tag, "tcp", key, &leaf_tag, &dec));
+                        conn.add_upload(ip_pkt.len());
                         l3_mgr.pinned_flows.insert(
                             (6, key),
                             L3PinnedFlow {
@@ -930,14 +975,15 @@ fn handle_incoming_ip_packet(
                                 last_active: now,
                                 is_tcp: true,
                                 closing: false,
+                                conn,
                             },
                         );
                         l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                         return;
                     }
                 }
-                if let Some(prev) = prev_l3_tag.as_deref() {
-                    l3_mgr.remove_nat_flow(prev, 6, key);
+                if let Some(p) = &prev {
+                    l3_mgr.remove_nat_flow(&p.leaf_tag, 6, key);
                 }
             }
             engine.packet(ip_pkt);
@@ -965,15 +1011,15 @@ fn handle_incoming_ip_packet(
             {
                 if let Some(leaf_ob) = rt.outbounds.get(&leaf_tag)
                     && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
+                    && let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(17, key))
+                    && !pinned.conn.is_closed()
                 {
-                    if let Some(pinned) = l3_mgr.pinned_flows.get_mut(&(17, key)) {
-                        pinned.last_active = now;
-                    }
+                    pinned.last_active = now;
+                    pinned.conn.add_upload(ip_pkt.len());
                     l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
                 }
-                l3_mgr.pinned_flows.remove(&(17, key));
-                l3_mgr.remove_nat_flow(&leaf_tag, 17, key);
+                l3_mgr.unpin(17, key);
             }
 
             // 2. Existing L4 UDP flow
@@ -991,7 +1037,8 @@ fn handle_incoming_ip_packet(
 
             // 3. New UDP flow -> prefer direct L3-bypass when targeting WG/AWG/MASQUE (and not HijackDns/FakeIP)
             if !to_dns
-                && let Some(leaf_ob) = select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
+                && let Some((leaf_ob, dec)) =
+                    select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
                 && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
             {
                 if l3_mgr.pinned_flows.len() >= MAX_L3_PINNED_FLOWS {
@@ -999,6 +1046,8 @@ fn handle_incoming_ip_packet(
                 }
                 if l3_mgr.pinned_flows.len() < MAX_L3_PINNED_FLOWS {
                     let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
+                    let conn = track_l3_flow(rt, tag, "udp", key, &leaf_tag, &dec);
+                    conn.add_upload(ip_pkt.len());
                     l3_mgr.pinned_flows.insert(
                         (17, key),
                         L3PinnedFlow {
@@ -1006,6 +1055,7 @@ fn handle_incoming_ip_packet(
                             last_active: now,
                             is_tcp: false,
                             closing: false,
+                            conn,
                         },
                     );
                     l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
@@ -1048,53 +1098,60 @@ fn handle_incoming_ip_packet(
                 65_507
             };
             let inbound_idle = udp_opts.udp_timeout;
-            tokio::spawn(async move {
+            tokio::spawn(LogId::new().scope(async move {
                 let target = TargetAddr::Ip(key.dst);
+                if !to_dns {
+                    log_inbound_packets("tun", &tag_s, key.src, &target);
+                }
                 let mut rx = crate::relay::UdpInbox::new(rx);
-                let (ob_tag, dial_target, flow_idle) = {
-                    let dec = match to_dns {
-                        true => None,
-                        false => Some(rx.route(&rt_c.router, &tag_s, key.src.ip(), &target).await),
-                    };
-                    if dec
-                        .as_ref()
-                        .is_some_and(|d| d.action == RouteAction::Reject)
-                    {
-                        return;
-                    }
-                    let Some(dec) = dec.filter(|d| d.action != RouteAction::HijackDns) else {
-                        if let Some(dns) = &rt_c.dns {
-                            while let Ok(Some(data)) =
-                                tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
-                            {
-                                if let Some(reply) =
-                                    dns.handle_udp_query(&data, Some(key.src.ip())).await
-                                    && reply.len() <= max_udp_payload
-                                    && let Some(ip_pkt) = build_ip_udp_packet(
-                                        dst_ip, dst_port, src_ip, src_port, &reply,
-                                    )
-                                    && reply_tx.send(ip_pkt).await.is_err()
-                                {
-                                    break;
+                let dec = match to_dns {
+                    true => None,
+                    false => Some(rx.route(&rt_c.router, &tag_s, key.src.ip(), &target).await),
+                };
+                if dec
+                    .as_ref()
+                    .is_some_and(|d| d.action == RouteAction::Reject)
+                {
+                    return;
+                }
+                let Some(dec) = dec.filter(|d| d.action != RouteAction::HijackDns) else {
+                    if let Some(dns) = &rt_c.dns {
+                        while let Ok(Some(data)) =
+                            tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
+                        {
+                            let answer = async {
+                                if to_dns {
+                                    log::info!(
+                                        "inbound/tun[{tag_s}]: inbound DNS packet from {}",
+                                        key.src
+                                    );
                                 }
+                                dns.handle_udp_query(&data, Some(key.src.ip())).await
+                            };
+                            let reply = match to_dns {
+                                true => LogId::new().scope(answer).await,
+                                false => answer.await,
+                            };
+                            if let Some(reply) = reply
+                                && reply.len() <= max_udp_payload
+                                && let Some(ip_pkt) =
+                                    build_ip_udp_packet(dst_ip, dst_port, src_ip, src_port, &reply)
+                                && reply_tx.send(ip_pkt).await.is_err()
+                            {
+                                break;
                             }
                         }
-                        return;
-                    };
-                    let dt = dec
-                        .resolved_domain
-                        .map(|d| TargetAddr::Domain(d, dst_port))
-                        .unwrap_or(target);
-                    (dec.outbound, dt, dec.udp_timeout)
-                };
-                let Some(ob) = rt_c.outbounds.get(&ob_tag) else {
+                    }
                     return;
                 };
-                let Ok(pkt_stream) = ob.dial_udp(&dial_target).await else {
+                let dial_target = dial_target(&dec, target);
+                let Some(link) =
+                    open_udp(&rt_c, "tun", &tag_s, key.src, dial_target.clone(), &dec).await
+                else {
                     return;
                 };
-                let idle = flow_idle.unwrap_or(inbound_idle);
-                let pkt_arc = Arc::new(pkt_stream);
+                let idle = dec.udp_timeout.unwrap_or(inbound_idle);
+                let pkt_arc = Arc::new(link);
                 let pkt_rx = Arc::clone(&pkt_arc);
                 let expected_target = dial_target.clone();
                 let (down_tx, mut down_rx) = mpsc::channel::<()>(8);
@@ -1132,9 +1189,11 @@ fn handle_incoming_ip_packet(
                 // M3: Tear down immediately when either upstream RX terminates or TX fails so
                 // the TUN loop drops the dead flow and recreates it cleanly on next packet.
                 let deadline = tokio::time::sleep(idle);
-                tokio::pin!(deadline);
+                let closed = pkt_arc.closed();
+                tokio::pin!(deadline, closed);
                 loop {
                     tokio::select! {
+                        _ = &mut closed => break,
                         _ = &mut rx_task => break,
                         _ = &mut deadline => break,
                         act = down_rx.recv() => {
@@ -1155,11 +1214,11 @@ fn handle_incoming_ip_packet(
                     }
                 }
                 rx_task.abort();
-            });
+            }));
         }
         // Native ICMPv4 Echo Request (type 8) / ICMPv6 Echo Request (type 128) via L3-bypass
         1 if !parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 8 => {
-            if let Some(leaf_ob) =
+            if let Some((leaf_ob, _)) =
                 select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, SocketAddr::new(dst_ip, 0))
                 && l3_mgr.can_use_l3(leaf_ob.as_ref(), false, now)
             {
@@ -1168,7 +1227,7 @@ fn handle_incoming_ip_packet(
             }
         }
         58 if parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 128 => {
-            if let Some(leaf_ob) =
+            if let Some((leaf_ob, _)) =
                 select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, SocketAddr::new(dst_ip, 0))
                 && l3_mgr.can_use_l3(leaf_ob.as_ref(), true, now)
             {
@@ -1755,7 +1814,8 @@ mod tests {
             "1.1.1.1:443".parse().unwrap(),
         )
         .expect("IP-matched flow before domain rule must use L3 bypass");
-        assert_eq!(leaf.tag(), "wg0");
+        assert_eq!(leaf.0.tag(), "wg0");
+        assert_eq!(leaf.1.rule, "ip_cidr=1.1.1.0/24 => route(sel)");
 
         // 2. Reaches the sniff rule -> must NOT L3-bypass (the flow has to be sniffed)
         assert!(
@@ -1779,6 +1839,7 @@ mod tests {
                 "8.8.8.8:443".parse().unwrap(),
             )
             .unwrap()
+            .0
             .tag(),
             "wg0"
         );
@@ -1843,6 +1904,17 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn pinned(leaf: &str, last_active: Instant, is_tcp: bool) -> L3PinnedFlow {
+        L3PinnedFlow {
+            leaf_tag: Arc::from(leaf),
+            last_active,
+            is_tcp,
+            closing: false,
+            conn: crate::relay::tests::tracked(&ibbur_proto::StatsRegistry::new()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn l3_bypass_sync_inbound_pin_tracks_tcp_rst_and_refreshes_udp() {
         let mut mgr = L3BypassManager::new();
@@ -1857,24 +1929,10 @@ mod tests {
             src: SocketAddr::new(client, 50001),
             dst: SocketAddr::new(remote, 443),
         };
-        mgr.pinned_flows.insert(
-            (6, tcp_key),
-            L3PinnedFlow {
-                leaf_tag: Arc::from("wg0"),
-                last_active: t0,
-                is_tcp: true,
-                closing: false,
-            },
-        );
-        mgr.pinned_flows.insert(
-            (17, udp_key),
-            L3PinnedFlow {
-                leaf_tag: Arc::from("wg0"),
-                last_active: t0,
-                is_tcp: false,
-                closing: false,
-            },
-        );
+        mgr.pinned_flows
+            .insert((6, tcp_key), pinned("wg0", t0, true));
+        mgr.pinned_flows
+            .insert((17, udp_key), pinned("wg0", t0, false));
 
         // Inbound TCP RST from remote -> client marks pin closing=true (15s TTL instead of 300s)
         let mut rst = vec![0u8; 40];
@@ -1899,6 +1957,12 @@ mod tests {
         )
         .unwrap();
         mgr.sync_inbound_pin("wg0", &udp_reply, t0 + Duration::from_secs(40));
+        let received = |k| {
+            let c = &mgr.pinned_flows.get(&k).unwrap().conn;
+            c.download.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(received((17, udp_key)), 32);
+        assert_eq!(received((6, tcp_key)), 40);
 
         // At t0+70s: closing TCP pin (last_active t0+5s + 15s = t0+20s) must be pruned,
         // while inbound-refreshed UDP pin (last_active t0+40s + 60s = t0+100s) must remain!
@@ -1937,15 +2001,7 @@ mod tests {
         syn[33] = 0x02;
 
         // 1. Stage SYN on wg0, then re-route to wg1 (calling remove_nat_flow + replacing pin)
-        mgr.pinned_flows.insert(
-            (6, key),
-            L3PinnedFlow {
-                leaf_tag: Arc::from("wg0"),
-                last_active: t0,
-                is_tcp: true,
-                closing: false,
-            },
-        );
+        mgr.pinned_flows.insert((6, key), pinned("wg0", t0, true));
         mgr.pending
             .entry(Arc::from("wg0"))
             .or_default()
@@ -1992,12 +2048,7 @@ mod tests {
                     dst: SocketAddr::new(remote, 443),
                 },
             ),
-            L3PinnedFlow {
-                leaf_tag: Arc::from("wg0"),
-                last_active: Instant::now(),
-                is_tcp: true,
-                closing: false,
-            },
+            pinned("wg0", Instant::now(), true),
         );
         drop(rx_out);
         mgr.prune_expired(Instant::now());
