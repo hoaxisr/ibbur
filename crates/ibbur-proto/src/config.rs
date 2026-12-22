@@ -1751,6 +1751,8 @@ pub struct RouteRuleConfig {
     #[serde(default)]
     pub rule_set_ip_cidr_match_source: bool,
     #[serde(default)]
+    pub source_mac_address: StringOrVec,
+    #[serde(default)]
     pub invert: bool,
     #[serde(default)]
     pub action: Option<String>,

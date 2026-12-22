@@ -13,6 +13,7 @@ use ibbur_proto::{Network, TargetAddr};
 
 use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
 use crate::fakeip::FakeIpPool;
+use crate::neighbor::{Mac, mac_of, parse_mac};
 use crate::ruleset::{
     DESTINATION_ADDRESS, DESTINATION_PORT, Flow, Groups, RuleSetData, RuleSetMap, RuleSets,
     SOURCE_ADDRESS, any_contains, matches_suffix_set, normalize_host, parse_ip_or_cidr,
@@ -139,6 +140,7 @@ struct SimplePredicate {
     domain_regexes: Vec<Regex>,
     ip_cidrs: Vec<IpNet>,
     source_ip_cidrs: Vec<IpNet>,
+    source_macs: HashSet<Option<Mac>>,
     ip_is_private: bool,
     ip_version: Option<u8>,
     ports: HashSet<u16>,
@@ -271,6 +273,7 @@ impl CompiledRule {
                 || !r.domain_regex.0.is_empty()
                 || !r.ip_cidr.0.is_empty()
                 || !r.source_ip_cidr.0.is_empty()
+                || !r.source_mac_address.0.is_empty()
                 || r.ip_is_private
                 || r.ip_version.is_some()
                 || !r.port.0.is_empty()
@@ -381,6 +384,12 @@ impl CompiledRule {
                 domain_regexes,
                 ip_cidrs,
                 source_ip_cidrs,
+                source_macs: r
+                    .source_mac_address
+                    .0
+                    .iter()
+                    .map(|m| parse_mac(m))
+                    .collect(),
                 ip_is_private: r.ip_is_private,
                 ip_version: r.ip_version,
                 ports,
@@ -449,6 +458,15 @@ impl SimplePredicate {
         {
             return false;
         }
+        if !self.source_macs.is_empty()
+            && !flow
+                .source
+                .and_then(mac_of)
+                .is_some_and(|mac| self.source_macs.contains(&Some(mac)))
+        {
+            return false;
+        }
+
         let mut groups = Groups::default();
         if !self.source_ip_cidrs.is_empty() {
             let hit = any_contains(&self.source_ip_cidrs, flow.source.as_slice());
@@ -887,6 +905,7 @@ fn rule_payload(r: &RouteRuleConfig) -> String {
             r.ip_is_private.then(|| "ip_is_private=true".to_string()),
             list_item("port", &ports, None),
             list_item("port_range", &r.port_range.0, None),
+            list_item("source_mac_address", &r.source_mac_address.0, None),
             list_item("rule_set", &r.rule_set.0, None),
         ]
         .into_iter()
@@ -1226,6 +1245,43 @@ mod tests {
             auth_user: None,
         };
         assert_eq!(router.route(&ctx).outbound, "alt");
+    }
+
+    #[test]
+    fn source_mac_rules_print_and_match_like_the_reference() {
+        let cfg = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}, {"type": "direct", "tag": "alt"}], "route": {"rules": [{"port_range": ["1:2"], "source_mac_address": ["AA:bb:cc:dd:ee:01"], "outbound": "alt"}, {"source_mac_address": ["typo", "aabbccddee02"], "outbound": "alt"}, {"source_mac_address": "typo", "outbound": "alt"}], "final": "direct"}}"#).unwrap();
+        let router = Router::from_config(&cfg, None).unwrap();
+        let payloads: Vec<String> = router.rules_info().into_iter().map(|r| r.payload).collect();
+        assert_eq!(
+            payloads,
+            [
+                "port_range=1:2 source_mac_address=AA:bb:cc:dd:ee:01",
+                "source_mac_address=[typo aabbccddee02]",
+                "source_mac_address=typo",
+            ]
+        );
+        let route = |source: Option<&str>, port| {
+            router
+                .route(&MatchContext {
+                    inbound: "in".into(),
+                    network: Network::Tcp,
+                    source_ip: source.map(|s| s.parse().unwrap()),
+                    target: TargetAddr::from_host_port("192.0.2.1", port),
+                    protocol: None,
+                    sniffed_domain: None,
+                    client: None,
+                    auth_user: None,
+                })
+                .outbound
+        };
+        assert_eq!(route(Some("fe80::a8bb:ccff:fedd:ee01"), 2), "alt");
+        assert_eq!(route(Some("fe80::a8bb:ccff:fedd:ee01"), 3), "direct");
+        assert_eq!(route(Some("fe80::a8bb:ccff:fedd:ee02"), 3), "alt");
+        assert_eq!(route(Some("fe80::a8bb:ccff:fedd:ee03"), 2), "direct");
+        assert_eq!(route(Some("fe80::1"), 2), "direct");
+        assert_eq!(route(None, 2), "direct");
+        let mixed = Config::from_json_str(r#"{"outbounds": [{"type": "direct", "tag": "direct"}], "route": {"rules": [{"type": "logical", "mode": "or", "source_mac_address": ["aa:bb:cc:dd:ee:01"], "rules": [{"port": [1]}], "outbound": "direct"}]}}"#).unwrap();
+        assert!(Router::from_config(&mixed, None).is_err());
     }
 
     #[test]

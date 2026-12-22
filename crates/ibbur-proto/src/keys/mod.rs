@@ -428,7 +428,6 @@ const UNMODELLED_EVERYWHERE: &[&str] = &[
     "source_geoip",
     "source_hostname",
     "source_ip_is_private",
-    "source_mac_address",
     "source_port",
     "source_port_range",
     "user",
@@ -450,6 +449,7 @@ const UNMODELLED_DNS: &[&str] = &[
     "query_client_subnet",
     "query_dnssec",
     "rule_set_ip_cidr_accept_empty",
+    "source_mac_address",
 ];
 
 fn mark_in(
