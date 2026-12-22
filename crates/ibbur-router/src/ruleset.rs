@@ -27,6 +27,7 @@ pub(crate) struct Flow<'a> {
     pub(crate) network: Option<&'a str>,
     pub(crate) source: Option<IpAddr>,
     pub(crate) match_source: bool,
+    pub(crate) resolved: bool,
 }
 
 pub(crate) const SOURCE_ADDRESS: u8 = 1;

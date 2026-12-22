@@ -13,11 +13,11 @@ pub use autolist::{
     FailureCounters, FailureOutcome, MAX_AUTOLIST_TTL_SECS, SuccessOutcome, is_bogon_ip,
     normalize_and_validate_domain,
 };
-pub use dns::DnsServer;
+pub use dns::{DnsServer, LookupOptions, join_ips};
 pub use fakeip::FakeIpPool;
 pub use router::{
-    MatchContext, Resume, RouteAction, RouteDecision, RouteStep, Router, RuleInfo, SniffRequest,
-    Sniffer,
+    MatchContext, ResolveRequest, Resume, RouteAction, RouteDecision, RouteStep, Router, RuleInfo,
+    SniffRequest, Sniffer,
 };
 pub use ruleset::RuleSetData;
 

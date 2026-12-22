@@ -12,6 +12,7 @@ use ibbur_proto::config::{Config, RouteConfig, RouteRuleConfig};
 use ibbur_proto::{Network, TargetAddr};
 
 use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
+use crate::dns::{LookupOptions, parse_edns_client_subnet};
 use crate::fakeip::FakeIpPool;
 use crate::neighbor::{Mac, mac_of, parse_mac};
 use crate::ruleset::{
@@ -48,8 +49,24 @@ pub struct RouteDecision {
     /// Resolved domain if destination IP was a FakeIP.
     pub resolved_domain: Option<String>,
     pub domain: Option<String>,
+    pub addresses: Vec<IpAddr>,
     pub trace: Vec<String>,
     pub udp_timeout: Option<Duration>,
+}
+
+impl RouteDecision {
+    pub fn unresolved(trace: Vec<String>) -> Self {
+        Self {
+            outbound: String::new(),
+            action: RouteAction::Reject,
+            rule: String::new(),
+            resolved_domain: None,
+            domain: None,
+            addresses: Vec::new(),
+            trace,
+            udp_timeout: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +106,14 @@ pub struct Resume {
     pub index: usize,
     pub udp_timeout: Option<Duration>,
     pub trace: Vec<String>,
+    pub addresses: Vec<IpAddr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolveRequest {
+    pub resume: Resume,
+    pub host: String,
+    pub options: LookupOptions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +127,7 @@ pub struct SniffRequest {
 pub enum RouteStep {
     Done(RouteDecision),
     Sniff(SniffRequest),
+    Resolve(Box<ResolveRequest>),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,17 +180,41 @@ struct CompiledRule {
     unmodelled: bool,
     invert: bool,
     sniff: Option<(Vec<Sniffer>, Option<Duration>)>,
+    resolve: Option<LookupOptions>,
     options: bool,
     udp_timeout: Option<Duration>,
     action: RouteAction,
     outbound: String,
 }
 
-fn is_non_terminating_action(action: Option<&str>) -> bool {
-    matches!(
-        action.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("sniff" | "route-options" | "resolve")
-    )
+fn lookup_options(r: &RouteRuleConfig) -> Result<LookupOptions> {
+    let strategy = match r.strategy.as_deref() {
+        None | Some("" | "as_is") => None,
+        Some(s @ ("prefer_ipv4" | "prefer_ipv6" | "ipv4_only" | "ipv6_only")) => {
+            Some(s.to_string())
+        }
+        Some(other) => bail!("unknown domain strategy: {other}"),
+    };
+    Ok(LookupOptions {
+        server: r.server.clone().filter(|s| !s.is_empty()),
+        strategy,
+        timeout: parse_timeout(r)?,
+        disable_cache: r.disable_cache,
+        client_subnet: r
+            .client_subnet
+            .as_deref()
+            .map(parse_edns_client_subnet)
+            .transpose()
+            .context("client_subnet")?,
+    })
+}
+
+fn parse_timeout(r: &RouteRuleConfig) -> Result<Option<Duration>> {
+    Ok(r.timeout
+        .as_deref()
+        .map(|t| ibbur_proto::duration::parse_go_duration_strict(t, "timeout"))
+        .transpose()?
+        .filter(|d| !d.is_zero()))
 }
 
 fn protocol_udp_timeout(ctx: &MatchContext) -> Option<Duration> {
@@ -206,12 +256,10 @@ fn is_private_ip(addr: IpAddr) -> bool {
 }
 
 impl CompiledRule {
-    fn compile(r: &RouteRuleConfig, default_outbound: &str, depth: usize) -> Result<Option<Self>> {
+    fn compile(r: &RouteRuleConfig, default_outbound: &str, depth: usize) -> Result<Self> {
         if depth > MAX_LOGICAL_RULE_DEPTH {
             bail!("logical route rule exceeded maximum nesting depth ({MAX_LOGICAL_RULE_DEPTH})");
         }
-        // Top-level sing-box 1.11+ modifier actions (`sniff`, `route-options`, `resolve`) do not
-        // select an outbound; skipping them prevents short-circuiting subsequent route rules.
         let is_action = |name: &str| {
             depth == 0
                 && r.action
@@ -220,9 +268,9 @@ impl CompiledRule {
         };
         let is_sniff = is_action("sniff");
         let options = is_action("route-options");
-        if depth == 0 && !is_sniff && !options && is_non_terminating_action(r.action.as_deref()) {
-            return Ok(None);
-        }
+        let resolve = is_action("resolve")
+            .then(|| lookup_options(r))
+            .transpose()?;
         let sniff = if is_sniff {
             let sniffers = r
                 .sniffer
@@ -231,13 +279,7 @@ impl CompiledRule {
                 .map(|n| Sniffer::parse(n))
                 .collect::<Result<Vec<_>>>()
                 .context("action")?;
-            let timeout = r
-                .timeout
-                .as_deref()
-                .map(|t| ibbur_proto::duration::parse_go_duration_strict(t, "timeout"))
-                .transpose()?
-                .filter(|d| !d.is_zero());
-            Some((sniffers, timeout))
+            Some((sniffers, parse_timeout(r)?))
         } else {
             None
         };
@@ -300,11 +342,10 @@ impl CompiledRule {
             }
             let mut sub_rules = Vec::with_capacity(r.rules.len());
             for (j, sub) in r.rules.iter().enumerate() {
-                if let Some(compiled) = Self::compile(sub, default_outbound, depth + 1)
-                    .with_context(|| format!("sub rule[{j}]"))?
-                {
-                    sub_rules.push(compiled);
-                }
+                sub_rules.push(
+                    Self::compile(sub, default_outbound, depth + 1)
+                        .with_context(|| format!("sub rule[{j}]"))?,
+                );
             }
             RulePredicate::Logical {
                 mode,
@@ -414,16 +455,17 @@ impl CompiledRule {
             .clone()
             .unwrap_or_else(|| default_outbound.to_string());
 
-        Ok(Some(Self {
+        Ok(Self {
             predicate,
             unmodelled: r.unmodelled.is_some(),
             invert: r.invert,
             sniff,
+            resolve,
             options,
             udp_timeout,
             action,
             outbound,
-        }))
+        })
     }
 
     fn matches(&self, ctx: &MatchContext, flow: &Flow<'_>, rule_sets: &RuleSetMap) -> bool {
@@ -454,7 +496,7 @@ impl SimplePredicate {
             return false;
         }
         if let Some(ver) = self.ip_version
-            && !flow.ips.iter().any(|ip| ip.is_ipv4() == (ver == 4))
+            && (flow.resolved || !flow.ips.iter().any(|ip| ip.is_ipv4() == (ver == 4)))
         {
             return false;
         }
@@ -541,13 +583,8 @@ fn infer_autolist_outbound(cfg: &Config, fallback_outbound: &str) -> String {
     fallback_outbound.to_string()
 }
 
-struct IndexedRule {
-    index: usize,
-    rule: CompiledRule,
-}
-
 pub struct Router {
-    rules: Vec<IndexedRule>,
+    rules: Vec<CompiledRule>,
     rule_sets: Arc<RuleSets>,
     block_outbounds: HashSet<String>,
     final_outbound: String,
@@ -587,13 +624,18 @@ impl Router {
         }
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
         for (i, r) in route_cfg.rules.iter().enumerate() {
-            if let Some(compiled) = CompiledRule::compile(r, &fallback_outbound, 0)
-                .with_context(|| format!("initialize router: parse rule[{i}]"))?
+            rules.push(
+                CompiledRule::compile(r, &fallback_outbound, 0)
+                    .with_context(|| format!("initialize router: parse rule[{i}]"))?,
+            );
+        }
+        let dns_servers = cfg.dns.as_ref().map_or(&[][..], |d| &d.servers);
+        for (i, rule) in rules.iter().enumerate() {
+            if let Some(tag) = rule.resolve.as_ref().and_then(|o| o.server.as_deref())
+                && !dns_servers.iter().any(|s| s.tag == tag)
+                && !(dns_servers.is_empty() && tag == "local")
             {
-                rules.push(IndexedRule {
-                    index: i,
-                    rule: compiled,
-                });
+                bail!("initialize router: rule[{i}]: DNS server not found: {tag}");
             }
         }
 
@@ -677,7 +719,7 @@ impl Router {
     fn route_inner(&self, ctx: &MatchContext) -> RouteDecision {
         match self.evaluate(ctx, Resume::default(), false) {
             RouteStep::Done(d) => d,
-            RouteStep::Sniff(_) => unreachable!(),
+            RouteStep::Sniff(_) | RouteStep::Resolve(_) => unreachable!(),
         }
     }
 
@@ -736,13 +778,24 @@ impl Router {
         };
         let route_ip = if is_fakeip { None } else { socket_ip };
 
+        let asked_domain = match &ctx.target {
+            TargetAddr::Domain(..) => domain_owned.as_deref(),
+            TargetAddr::Ip(_) => resolved_domain.as_deref(),
+        };
+        let addresses = start.addresses;
+        let resolved = !addresses.is_empty();
         let flow = Flow {
             domain: domain_owned.as_deref(),
-            ips: route_ip.as_slice(),
+            ips: if resolved {
+                &addresses
+            } else {
+                route_ip.as_slice()
+            },
             port: ctx.target.port(),
             network: Some(ctx.network.as_str()),
             source: ctx.source_ip.map(unwrap_v4_mapped),
             match_source: false,
+            resolved,
         };
 
         let mut udp_timeout = start.udp_timeout;
@@ -755,15 +808,16 @@ impl Router {
         }
         let mut static_decision: Option<RouteDecision> = None;
         let sets = self.rule_sets.snapshot();
-        for (at, IndexedRule { index, rule }) in self.rules.iter().enumerate().skip(start.index) {
+        for (index, rule) in self.rules.iter().enumerate().skip(start.index) {
             if let Some((sniffers, timeout)) = &rule.sniff {
                 if stop_at_sniff && ctx.protocol.is_none() && rule.matches(ctx, &flow, &sets) {
-                    self.trace_match(*index, &mut trace);
+                    self.trace_match(index, &mut trace);
                     return RouteStep::Sniff(SniffRequest {
                         resume: Resume {
-                            index: at + 1,
+                            index: index + 1,
                             udp_timeout,
                             trace,
+                            addresses,
                         },
                         sniffers: sniffers.clone(),
                         timeout: *timeout,
@@ -771,9 +825,27 @@ impl Router {
                 }
                 continue;
             }
+            if let Some(options) = &rule.resolve {
+                if stop_at_sniff && rule.matches(ctx, &flow, &sets) {
+                    self.trace_match(index, &mut trace);
+                    if let Some(host) = asked_domain {
+                        return RouteStep::Resolve(Box::new(ResolveRequest {
+                            resume: Resume {
+                                index: index + 1,
+                                udp_timeout,
+                                trace,
+                                addresses: Vec::new(),
+                            },
+                            host: host.to_string(),
+                            options: options.clone(),
+                        }));
+                    }
+                }
+                continue;
+            }
             let matched = rule.matches(ctx, &flow, &sets);
             if matched {
-                self.trace_match(*index, &mut trace);
+                self.trace_match(index, &mut trace);
             }
             if rule.options {
                 if matched && rule.udp_timeout.is_some() {
@@ -788,9 +860,10 @@ impl Router {
                     return RouteStep::Done(RouteDecision {
                         outbound: rule.outbound.clone(),
                         action: rule.action,
-                        rule: self.rule_text(*index),
+                        rule: self.rule_text(index),
                         resolved_domain,
                         domain: domain_owned,
+                        addresses,
                         trace,
                         udp_timeout: rule.udp_timeout.or(udp_timeout),
                     });
@@ -798,9 +871,10 @@ impl Router {
                 static_decision = Some(RouteDecision {
                     outbound: rule.outbound.clone(),
                     action: rule.action,
-                    rule: self.rule_text(*index),
+                    rule: self.rule_text(index),
                     resolved_domain: resolved_domain.clone(),
                     domain: domain_owned.clone(),
+                    addresses: addresses.clone(),
                     trace: Vec::new(),
                     udp_timeout: rule.udp_timeout.or(udp_timeout),
                 });
@@ -825,6 +899,7 @@ impl Router {
                     action: RouteAction::Route,
                     resolved_domain,
                     domain: domain_owned,
+                    addresses,
                     trace,
                     udp_timeout,
                 }
@@ -836,6 +911,7 @@ impl Router {
                 rule: "final".to_string(),
                 resolved_domain,
                 domain: domain_owned,
+                addresses,
                 trace,
                 udp_timeout,
             },
@@ -936,7 +1012,35 @@ fn rule_action_text(r: &RouteRuleConfig, default_outbound: &str) -> String {
             None | Some("" | "default") => "reject".to_string(),
             Some(m) => format!("reject({m})"),
         },
-        "hijack-dns" | "resolve" => action,
+        "hijack-dns" => action,
+        "resolve" => {
+            let strategy = r.strategy.clone().filter(|s| s != "as_is");
+            let mut parts: Vec<String> = [r.server.clone(), strategy]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect();
+            if r.disable_cache {
+                parts.push("disable_cache".to_string());
+            }
+            if r.disable_optimistic_cache {
+                parts.push("disable_optimistic_cache".to_string());
+            }
+            parts.extend(r.rewrite_ttl.map(|t| format!("rewrite_ttl={t}")));
+            parts.extend(
+                parse(r.timeout.as_deref()).map(|t| format!("timeout={}", go_duration_text(t))),
+            );
+            parts.extend(
+                r.client_subnet
+                    .as_deref()
+                    .map(|c| format!("client_subnet={}", prefix_text(c))),
+            );
+            if parts.is_empty() {
+                action
+            } else {
+                format!("resolve({})", parts.join(","))
+            }
+        }
         "sniff" => {
             let mut parts = r.sniffer.0.clone();
             parts.extend(parse(r.timeout.as_deref()).map(go_duration_text));
@@ -2093,7 +2197,7 @@ mod tests {
     fn done(step: RouteStep) -> RouteDecision {
         match step {
             RouteStep::Done(d) => d,
-            RouteStep::Sniff(s) => panic!("expected a decision, got sniff {s:?}"),
+            other => panic!("expected a decision, got {other:?}"),
         }
     }
 
@@ -2186,6 +2290,135 @@ mod tests {
             format!("{err:#}").contains("unknown sniffer: bogus"),
             "{err:#}"
         );
+    }
+
+    fn resolve_router(rules: &str) -> Result<Router> {
+        let raw = format!(
+            r#"{{"dns":{{"servers":[{{"type":"local","tag":"d"}}]}},
+            "outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"direct","tag":"a"}},{{"type":"direct","tag":"b"}}],
+            "route":{{"rules":{rules},"final":"direct"}}}}"#
+        );
+        Router::from_config(&Config::from_json_str(&raw).unwrap(), None)
+    }
+
+    #[test]
+    fn a_resolve_rule_must_name_a_known_dns_server() {
+        let rules = |tag: &str| {
+            format!(r#"[{{"action":"sniff"}},{{"action":"resolve","server":"{tag}"}}]"#)
+        };
+        let err = |r: Result<Router>| r.err().map(|e| format!("{e:#}"));
+        let missing = |tag| {
+            Some(format!(
+                "initialize router: rule[1]: DNS server not found: {tag}"
+            ))
+        };
+        assert_eq!(err(resolve_router(&rules("d"))), None);
+        assert_eq!(err(resolve_router(&rules("local"))), missing("local"));
+        assert_eq!(err(sniff_router(&rules("local"))), None);
+        assert_eq!(err(sniff_router(&rules("d"))), missing("d"));
+    }
+
+    fn domain_ctx(host: &str) -> MatchContext {
+        MatchContext {
+            target: TargetAddr::Domain(host.into(), 443),
+            ..tcp_ctx("y", None, None)
+        }
+    }
+
+    #[test]
+    fn a_resolve_rule_pauses_routing_and_address_rules_see_the_answer() {
+        let r = resolve_router(
+            r#"[{"action":"route-options","udp_timeout":"7s"},
+                {"domain":["r.test"],"action":"resolve","server":"d","strategy":"ipv6_only",
+                 "timeout":"3s","disable_cache":true,"client_subnet":"192.0.2.0/24"},
+                {"ip_version":4,"outbound":"b"},
+                {"ip_cidr":["10.0.0.0/8"],"outbound":"a"},
+                {"ip_is_private":true,"action":"reject"}]"#,
+        )
+        .unwrap();
+        let RouteStep::Resolve(req) = r.route_from(&domain_ctx("R.test."), Resume::default())
+        else {
+            panic!("expected a lookup")
+        };
+        assert_eq!(req.host, "r.test");
+        assert_eq!(
+            req.options,
+            LookupOptions {
+                server: Some("d".into()),
+                strategy: Some("ipv6_only".into()),
+                timeout: secs(3),
+                disable_cache: true,
+                client_subnet: Some(parse_edns_client_subnet("192.0.2.0/24").unwrap()),
+            }
+        );
+        assert_eq!(req.resume.udp_timeout, secs(7));
+        let with = |ips: &[&str]| {
+            let start = Resume {
+                addresses: ips.iter().map(|i| i.parse().unwrap()).collect(),
+                ..req.resume.clone()
+            };
+            done(r.route_from(&domain_ctx("r.test"), start))
+        };
+        let dec = with(&["198.51.100.1", "10.0.0.7"]);
+        assert_eq!(dec.outbound, "a");
+        assert_eq!(dec.addresses.len(), 2);
+        assert_eq!(dec.domain.as_deref(), Some("r.test"));
+        assert_eq!(with(&["192.168.1.1"]).action, RouteAction::Reject);
+        let last = with(&["198.51.100.1"]);
+        assert_eq!(
+            (last.outbound.as_str(), last.addresses.len()),
+            ("direct", 1)
+        );
+        for ctx in [domain_ctx("other.test"), tcp_ctx("y", None, Some("r.test"))] {
+            assert!(
+                done(r.route_from(&ctx, Resume::default()))
+                    .addresses
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn a_sniff_after_a_resolve_keeps_the_addresses() {
+        let r = sniff_router(
+            r#"[{"action":"resolve"},{"action":"sniff"},{"ip_cidr":["10.0.0.0/8"],"outbound":"a"}]"#,
+        )
+        .unwrap();
+        let RouteStep::Resolve(req) = r.route_from(&domain_ctx("r.test"), Resume::default()) else {
+            panic!("expected a lookup")
+        };
+        let start = Resume {
+            addresses: vec!["10.0.0.7".parse().unwrap()],
+            ..req.resume
+        };
+        let RouteStep::Sniff(req) = r.route_from(&domain_ctx("r.test"), start) else {
+            panic!("expected a sniff")
+        };
+        assert_eq!(
+            done(r.route_from(&domain_ctx("r.test"), req.resume)).outbound,
+            "a"
+        );
+    }
+
+    #[test]
+    fn resolve_options_are_printed_and_checked_like_the_reference() {
+        let r = resolve_router(
+            r#"[{"action":"resolve","strategy":"as_is"},
+                {"action":"resolve","client_subnet":"1.2.3.4","timeout":"90s","rewrite_ttl":60,
+                 "disable_optimistic_cache":true,"disable_cache":true,"strategy":"prefer_ipv6","server":"d"}]"#,
+        )
+        .unwrap();
+        let texts: Vec<_> = r.rules_info().into_iter().map(|i| i.proxy).collect();
+        assert_eq!(
+            texts,
+            [
+                "resolve",
+                "resolve(d,prefer_ipv6,disable_cache,disable_optimistic_cache,rewrite_ttl=60,timeout=1m30s,client_subnet=1.2.3.4/32)",
+            ]
+        );
+        let err = sniff_router(r#"[{"action":"resolve","strategy":"ipv5_only"}]"#).err();
+        let err = format!("{:#}", err.unwrap());
+        assert!(err.contains("unknown domain strategy: ipv5_only"), "{err}");
     }
 
     #[test]

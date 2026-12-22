@@ -9,11 +9,12 @@ use anyhow::Result;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 
-use ibbur_proto::{BoxFuture, LogId, ProxyStream, TargetAddr};
+use ibbur_proto::{BoxFuture, LogId, Network, ProxyStream, TargetAddr};
+use ibbur_router::ResolveRequest;
 
 use crate::relay::{
-    BROKEN_UPLOAD_LINGER, InboundRuntime, Planned, TcpPlan, Tracked, dial_upstream,
-    handle_hijacked_tcp_dns, log_inbound, plan_tcp, track,
+    Answers, BROKEN_UPLOAD_LINGER, InboundRuntime, Planned, TcpPlan, Tracked, dial_upstream,
+    handle_hijacked_tcp_dns, log_inbound, plan_tcp, resolve, track,
 };
 
 const RING_CAP: usize = 64 * 1024;
@@ -70,6 +71,7 @@ pub(crate) struct Opts {
 
 enum Conn {
     Waiting(Pin<Box<tokio::time::Sleep>>),
+    Resolving(Box<ResolveRequest>, BoxFuture<'static, Vec<IpAddr>>),
     Dialing(BoxFuture<'static, Result<ProxyStream>>),
     Open(ProxyStream),
 }
@@ -106,8 +108,9 @@ struct Flow {
     last_win: u16,
     dead: bool,
     stat: Option<Tracked>,
-    born: Instant,
+    sniff_from: Instant,
     sniff_until: Option<Instant>,
+    answers: Answers,
 }
 
 impl Flow {
@@ -520,8 +523,9 @@ impl Engine {
                     log,
                     key: s.key,
                     conn: Conn::Waiting(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT))),
-                    born: Instant::now(),
+                    sniff_from: Instant::now(),
                     sniff_until: None,
+                    answers: Answers::default(),
                     waker,
                     rcv_nxt: s.seq.wrapping_add(1),
                     iss,
@@ -725,6 +729,12 @@ enum Dial {
     Drop,
 }
 
+fn sleep_until(at: Instant, cx: &mut Context<'_>) -> Conn {
+    let mut s = Box::pin(tokio::time::sleep_until(at.into()));
+    let _ = s.as_mut().poll(cx);
+    Conn::Waiting(s)
+}
+
 fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial {
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
@@ -733,7 +743,7 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
         let dns = rt.dns.clone();
         Ok(Planned::Ready(dns.map_or(TcpPlan::Reject, TcpPlan::Dns)))
     } else {
-        log.sync_scope(|| plan_tcp(rt, &o.tag, None, peer, target, &f.up, expired))
+        log.sync_scope(|| plan_tcp(rt, &o.tag, None, peer, target, &f.up, expired, &f.answers))
     };
     match plan {
         Err(e) => {
@@ -741,6 +751,10 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
             Dial::Drop
         }
         Ok(Planned::Wait(limit)) => Dial::Wait(limit),
+        Ok(Planned::Resolve(req)) => {
+            let found = log.sync_scope(|| resolve(rt, &req, peer.ip(), Network::Tcp));
+            Dial::Go(Conn::Resolving(req, Box::pin(log.scope(found))))
+        }
         Ok(Planned::Ready(TcpPlan::Reject)) => Dial::Drop,
         Ok(Planned::Ready(TcpPlan::Dns(dns))) => {
             let (ours, theirs) = tokio::io::duplex(UP_CAP);
@@ -792,7 +806,19 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
     }
     let waker = f.waker.clone();
     let mut cx = Context::from_waker(&waker);
-    if let Conn::Waiting(sleep) = &mut f.conn {
+    loop {
+        if let Conn::Resolving(req, found) = &mut f.conn {
+            let Poll::Ready(ips) = found.as_mut().poll(&mut cx) else {
+                send_ack(f, tx, mss);
+                return;
+            };
+            f.answers.add(req, ips);
+            f.sniff_from = Instant::now();
+            f.conn = sleep_until(f.sniff_from, &mut cx);
+        }
+        let Conn::Waiting(sleep) = &mut f.conn else {
+            break;
+        };
         let fired = sleep.as_mut().poll(&mut cx).is_ready();
         if f.up.is_empty() && !f.client_fin && !fired {
             return;
@@ -803,12 +829,11 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
         match dial(f, rt, o, expired) {
             Dial::Go(c) => f.conn = c,
             Dial::Wait(limit) => {
-                let until = f.born + limit;
+                let until = f.sniff_from + limit;
                 if f.sniff_until != Some(until) {
                     f.sniff_until = Some(until);
-                    let mut s = Box::pin(tokio::time::sleep_until(until.into()));
-                    let _ = s.as_mut().poll(&mut cx);
-                    f.conn = Conn::Waiting(s);
+                    f.conn = sleep_until(until, &mut cx);
+                    continue;
                 }
                 send_ack(f, tx, mss);
                 return;
@@ -1552,6 +1577,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_silent_client_is_dialed_when_the_sniff_time_is_already_over() {
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"sniff","timeout":"10ms"}],"final":"direct"}}"#;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, _rt) = start_with(cfg, l.local_addr().unwrap()).await;
+        open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        within(l.accept()).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_silent_client_is_dialed_once_the_sniff_timeout_passes() {
         let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
             "route":{"rules":[{"action":"sniff","timeout":"400ms"}],"final":"direct"}}"#;
@@ -1913,6 +1948,108 @@ mod tests {
         })
         .await;
         assert_eq!(got, vec![p1, p2]);
+    }
+
+    fn fake_rt(name: &str, rules: &str) -> (Arc<InboundRuntime>, IpAddr) {
+        let pool = Arc::new(
+            ibbur_router::FakeIpPool::from_config(&ibbur_proto::config::FakeIpConfig {
+                enabled: true,
+                inet4_range: "198.18.0.0/15".into(),
+                inet6_range: "fc00::/18".into(),
+            })
+            .unwrap(),
+        );
+        let fake = IpAddr::V4(pool.allocate_v4(name));
+        let cfg = ibbur_proto::Config::from_json_str(&format!(
+            r#"{{"dns":{{"servers":[{{"type":"local","tag":"l"}}],
+                "rules":[{{"domain":["r.test"],"action":"predefined","answer":["r.test. IN A 127.0.0.1"]}},{{"action":"reject"}}]}},
+                "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":{rules}}}}}"#
+        ))
+        .unwrap();
+        let dns = ibbur_router::DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None);
+        let rt = InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, Some(pool)).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(dns.unwrap())),
+            stats: ibbur_proto::StatsRegistry::new(),
+        };
+        (Arc::new(rt), fake)
+    }
+
+    const RESOLVED_ONLY: &str = r#"[{"action":"resolve"},{"action":"sniff"},{"ip_cidr":["127.0.0.1/32"],"outbound":"direct"},{"action":"reject"}]"#;
+
+    #[tokio::test]
+    async fn a_fake_address_is_resolved_and_dialed_at_the_answer() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (rt, fake) = fake_rt("r.test", RESOLVED_ONLY);
+        let peer = spawn(rt, SocketAddr::new(fake, port));
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"hello").await;
+        let (mut c, _) = within(l.accept()).await.unwrap();
+        let mut b = [0u8; 5];
+        within(c.read_exact(&mut b)).await.unwrap();
+        assert_eq!(&b, b"hello");
+
+        let (rt, fake) = fake_rt("gone.test", RESOLVED_ONLY);
+        let peer = spawn(rt, SocketAddr::new(fake, port));
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"hello").await;
+        peer.until(|g| g.flags & RST != 0).await;
+    }
+
+    #[tokio::test]
+    async fn udp_to_a_fake_address_goes_to_the_answer_and_back() {
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        let (rt, fake) = fake_rt("r.test", RESOLVED_ONLY);
+        let to = SocketAddr::new(fake, port);
+        let peer = spawn(rt, to);
+        send_udp(&peer, peer.key.0, to, b"ping");
+        let from = sender(&echo).await;
+        echo.send_to(b"pong", from).await.unwrap();
+        let mut b = vec![0u8; 2000];
+        let n = within(async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n > 0 {
+                    return n as usize;
+                }
+                g.clear_ready();
+            }
+        })
+        .await;
+        let ip = &b[VNET_LEN..n];
+        let IpAddr::V4(want) = fake else { panic!() };
+        assert_eq!(&ip[12..16], &want.octets());
+        assert_eq!(&ip[28..], b"pong");
+    }
+
+    #[tokio::test]
+    async fn a_sniff_after_a_slow_lookup_waits_its_own_time() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let dns = crate::relay::tests::dns_upstream(500, 0).await;
+        let (rt, fake) = fake_rt("slow.test", crate::relay::tests::RESOLVE_THEN_SNIFF);
+        let cfg = serde_json::json!({"servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": dns}], "strategy": "ipv4_only"});
+        let cfg = serde_json::from_value(cfg).unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::clone(&rt.router),
+            outbounds: Arc::clone(&rt.outbounds),
+            dns: Some(Arc::new(
+                ibbur_router::DnsServer::from_config(&cfg, None, None).unwrap(),
+            )),
+            stats: Arc::clone(&rt.stats),
+        });
+        let peer = spawn(rt, SocketAddr::new(fake, port));
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let req = b"GET / HTTP/1.1\r\nHost: slow.test\r\n\r\n";
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], req).await;
+        peer.until(|g| g.flags & RST != 0).await;
+        let dialed = tokio::time::timeout(Duration::from_millis(100), l.accept()).await;
+        assert!(dialed.is_err());
     }
 
     fn udp_rt(rules: &str) -> Arc<InboundRuntime> {

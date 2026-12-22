@@ -1058,12 +1058,11 @@ async fn start_instance(
     }
     let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
     let default_interface = cfg.route.as_ref().and_then(|r| r.default_bind_interface());
-    let has_hijack_dns = cfg.route.as_ref().is_some_and(|r| {
+    let needs_dns = cfg.route.as_ref().is_some_and(|r| {
         r.rules.iter().any(|rule| {
-            rule.action
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|a| a.eq_ignore_ascii_case("hijack-dns"))
+            rule.action.as_deref().map(str::trim).is_some_and(|a| {
+                a.eq_ignore_ascii_case("hijack-dns") || a.eq_ignore_ascii_case("resolve")
+            })
         })
     });
     let dns: Option<Arc<DnsServer>> = if let Some(dns_cfg) = &cfg.dns {
@@ -1089,7 +1088,7 @@ async fn start_instance(
             }));
         }
         Some(srv)
-    } else if has_hijack_dns {
+    } else if needs_dns {
         // Do NOT hijack outbound DNS to hardcoded 1.1.1.1 when `cfg.dns` is omitted;
         // outbounds keep using pure-Rust `/etc/resolv.conf` resolution.
         Some(Arc::new(

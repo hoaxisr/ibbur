@@ -436,6 +436,15 @@ enum Outcome {
     Exchange(usize, Option<EdnsClientSubnet>),
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LookupOptions {
+    pub(crate) server: Option<String>,
+    pub(crate) strategy: Option<String>,
+    pub(crate) timeout: Option<Duration>,
+    pub(crate) disable_cache: bool,
+    pub(crate) client_subnet: Option<EdnsClientSubnet>,
+}
+
 struct WalkCtx<'a> {
     query: &'a [u8],
     qend: usize,
@@ -444,6 +453,7 @@ struct WalkCtx<'a> {
     client: Option<IpAddr>,
     network: &'a str,
     sets: &'a RuleSetMap,
+    lookup: Option<&'a LookupOptions>,
 }
 
 struct Armed {
@@ -867,6 +877,7 @@ impl CompiledDnsRule {
             network: Some(c.network),
             source: c.client,
             match_source: self.match_source,
+            resolved: false,
         };
         self.rule_sets.iter().any(|tag| {
             c.sets
@@ -1319,6 +1330,7 @@ impl DnsServer {
                     client,
                     network,
                     sets: &self.rule_sets.snapshot(),
+                    lookup: None,
                 };
                 match self.walk(&c, &parsed).await {
                     Outcome::Reply(r) => return Some(r),
@@ -1328,7 +1340,114 @@ impl DnsServer {
             }
             None => (self.final_idx, None),
         };
-        self.exchange(query, parsed, server_idx, rule_ecs).await
+        self.exchange(query, parsed, server_idx, rule_ecs, None)
+            .await
+    }
+
+    pub async fn lookup(
+        &self,
+        host: &str,
+        client: IpAddr,
+        network: &str,
+        opts: &LookupOptions,
+    ) -> Result<Vec<IpAddr>> {
+        log::debug!("dns: lookup domain {host}");
+        let ask = |qtype| self.lookup_type(host, qtype, client, network, opts);
+        let strategy = opts
+            .strategy
+            .as_deref()
+            .or(self.default_strategy.as_deref());
+        let found = async {
+            match strategy {
+                Some("ipv4_only") => ask(QTYPE_A).await,
+                Some("ipv6_only") => ask(QTYPE_AAAA).await,
+                _ => {
+                    let (v4, v6) = tokio::join!(ask(QTYPE_A), ask(QTYPE_AAAA));
+                    let (first, second) = match strategy {
+                        Some("prefer_ipv6") => (v6, v4),
+                        _ => (v4, v6),
+                    };
+                    match (first, second) {
+                        (Ok(mut a), Ok(b)) => {
+                            a.extend(b);
+                            Ok(a)
+                        }
+                        (Ok(ips), Err(_)) | (Err(_), Ok(ips)) if !ips.is_empty() => Ok(ips),
+                        (Err(a), Err(b)) => {
+                            let (e4, e6) = match strategy {
+                                Some("prefer_ipv6") => (b, a),
+                                _ => (a, b),
+                            };
+                            bail!("(exchange4: {e4:#} | exchange6: {e6:#})")
+                        }
+                        (Err(e), _) | (_, Err(e)) => Err(e),
+                    }
+                }
+            }
+        };
+        let found = match opts.timeout {
+            Some(limit) => tokio::time::timeout(limit, found)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("context deadline exceeded"))),
+            None => found.await,
+        };
+        let found = found.and_then(|ips| match ips.is_empty() {
+            true => bail!("empty result"),
+            false => Ok(ips),
+        });
+        match &found {
+            Ok(ips) => log::info!("dns: lookup succeed for {host}: {}", join_ips(ips, " ")),
+            Err(e) => log::error!("dns: lookup failed for {host}: {e:#}"),
+        }
+        found
+    }
+
+    async fn lookup_type(
+        &self,
+        host: &str,
+        qtype: u16,
+        client: IpAddr,
+        network: &str,
+        opts: &LookupOptions,
+    ) -> Result<Vec<IpAddr>> {
+        let query = build_dns_query_packet(next_dns_txid(), host, qtype)?;
+        let parsed = parse_dns_question(&query);
+        let qend = parsed.as_ref().map(|p| p.2).context("bad question")?;
+        let (idx, ecs) = match &opts.server {
+            Some(tag) => {
+                let idx = self.servers_by_tag.get(tag);
+                let idx = idx.with_context(|| format!("DNS server not found: {tag}"))?;
+                (*idx, None)
+            }
+            None => {
+                let c = WalkCtx {
+                    query: &query,
+                    qend,
+                    name: &normalize_host(host),
+                    qtype,
+                    client: Some(unwrap_v4_mapped(client)),
+                    network,
+                    sets: &self.rule_sets.snapshot(),
+                    lookup: Some(opts),
+                };
+                match self.walk(&c, &parsed).await {
+                    Outcome::Reply(r) => return lookup_answer(&r, qtype),
+                    Outcome::NoReply => bail!("request dropped"),
+                    Outcome::Exchange(idx, ecs) => (idx, ecs),
+                }
+            }
+        };
+        let reply = self
+            .exchange(&query, parsed, idx, ecs, Some(opts))
+            .await
+            .context("no answer")?;
+        lookup_answer(&reply, qtype)
+    }
+
+    fn server_for(&self, c: &WalkCtx<'_>, tag: &str) -> Option<usize> {
+        let idx = *self.servers_by_tag.get(tag)?;
+        let fake = matches!(self.servers[idx].upstream, DnsUpstream::FakeIp);
+        (c.lookup.is_none() || !fake).then_some(idx)
     }
 
     fn terminal(
@@ -1340,7 +1459,7 @@ impl DnsServer {
         Some(match &rule.action {
             DnsRuleAction::Respond => resp.map_or(Outcome::NoReply, |r| Outcome::Reply(r.to_vec())),
             DnsRuleAction::Server(tag) => {
-                Outcome::Exchange(*self.servers_by_tag.get(tag)?, rule.client_subnet.clone())
+                Outcome::Exchange(self.server_for(c, tag)?, rule.client_subnet.clone())
             }
             DnsRuleAction::Reject(rcode) => {
                 let mut r = build_empty_rcode_response(c.query, c.qend, *rcode);
@@ -1461,14 +1580,15 @@ impl DnsServer {
                 continue;
             }
             match &rule.action {
-                DnsRuleAction::Evaluate { server, tag } => match self.servers_by_tag.get(server) {
-                    Some(&idx) => {
+                DnsRuleAction::Evaluate { server, tag } => match self.server_for(c, server) {
+                    Some(idx) => {
                         let s = slots.len();
                         slots.push(None);
                         let (p, ecs, q) = (parsed.clone(), rule.client_subnet.clone(), c.query);
-                        pending.push(Box::pin(
-                            async move { (s, self.exchange(q, p, idx, ecs).await) },
-                        ));
+                        let lookup = c.lookup;
+                        pending.push(Box::pin(async move {
+                            (s, self.exchange(q, p, idx, ecs, lookup).await)
+                        }));
                         match tag {
                             Some(t) => {
                                 named.insert(t.as_str(), s);
@@ -1511,8 +1631,10 @@ impl DnsServer {
         parsed: Option<(String, u16, usize)>,
         server_idx: usize,
         rule_ecs: Option<EdnsClientSubnet>,
+        lookup: Option<&LookupOptions>,
     ) -> Option<Vec<u8>> {
-        if let Some((_, qtype, qend)) = parsed
+        if lookup.is_none()
+            && let Some((_, qtype, qend)) = parsed
             && matches!(
                 (self.default_strategy.as_deref(), qtype),
                 (Some("ipv4_only"), QTYPE_AAAA) | (Some("ipv6_only"), QTYPE_A)
@@ -1522,6 +1644,7 @@ impl DnsServer {
         }
         let srv = self.servers.get(server_idx)?;
         let configured_ecs = rule_ecs
+            .or_else(|| lookup.and_then(|l| l.client_subnet.clone()))
             .or_else(|| srv.client_subnet.clone())
             .or_else(|| self.default_client_subnet.clone());
         let client_ecs = extract_query_edns0_client_subnet(query);
@@ -1566,7 +1689,8 @@ impl DnsServer {
         }
 
         // Cache lookup (keyed by server_tag + normalized qname + qtype + actual ECS sent upstream)
-        let cache_key = if cacheable_ecs && is_simple_request(query) {
+        let use_cache = cacheable_ecs && !lookup.is_some_and(|l| l.disable_cache);
+        let cache_key = if use_cache && is_simple_request(query) {
             parsed.as_ref().map(|(qname, qtype, _)| {
                 (
                     srv.tag.clone(),
@@ -4081,6 +4205,22 @@ fn answer_summary(verb: &str, reply: &[u8]) -> Option<String> {
             format!("{verb} {name} {rcode} {}", reply_ttl(reply))
         }
     })
+}
+
+pub fn join_ips(ips: &[IpAddr], sep: &str) -> String {
+    let ips: Vec<String> = ips.iter().map(IpAddr::to_string).collect();
+    ips.join(sep)
+}
+
+fn lookup_answer(reply: &[u8], qtype: u16) -> Result<Vec<IpAddr>> {
+    match reply.get(3).map(|b| b & 0x0F) {
+        Some(RCODE_NOERROR) => Ok(extract_dns_answer_ips(reply, qtype)),
+        Some(rcode) => match RCODE_NAMES.get(usize::from(rcode)) {
+            Some(name) => bail!("{name}"),
+            None => bail!("RCODE{rcode}"),
+        },
+        None => bail!("short reply"),
+    }
 }
 
 fn log_answer(verb: &str, reply: &[u8]) {
@@ -6655,6 +6795,168 @@ mod tests {
                 vec![]
             },
         ))
+    }
+
+    async fn two_family_upstream(v4: &'static [u8], v6: &'static [u8]) -> (u16, Arc<AtomicUsize>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                seen.fetch_add(1, AtomicOrdering::SeqCst);
+                let (_, qtype, qend) = parse_dns_question(&buf[..n]).unwrap();
+                let ip = if qtype == QTYPE_A { v4 } else { v6 };
+                let reply = match ip {
+                    [] => build_empty_rcode_response(&buf[..n], qend, RCODE_NXDOMAIN),
+                    ip => build_address_response(&buf[..n], qend, qtype, ip),
+                };
+                sock.send_to(&reply, peer).await.unwrap();
+            }
+        });
+        (port, asked)
+    }
+
+    async fn found(srv: &DnsServer, name: &str, opts: LookupOptions) -> Vec<String> {
+        let me = "10.0.0.2".parse().unwrap();
+        let ips = tokio::time::timeout(Duration::from_secs(5), srv.lookup(name, me, "tcp", &opts));
+        match ips.await.unwrap() {
+            Ok(ips) => ips.iter().map(IpAddr::to_string).collect(),
+            Err(e) => vec![format!("{e:#}")],
+        }
+    }
+
+    fn strategy(name: &str) -> LookupOptions {
+        LookupOptions {
+            strategy: Some(name.into()),
+            ..Default::default()
+        }
+    }
+
+    const V6_ONE: &[u8] = &[0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    #[tokio::test]
+    async fn a_lookup_orders_families_by_strategy() {
+        let (port, _) = two_family_upstream(&[192, 0, 2, 1], V6_ONE).await;
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": port}],
+            "strategy": "ipv4_only"
+        }))
+        .unwrap();
+        let srv = DnsServer::from_config(&cfg, None, None).unwrap();
+        for (opts, want) in [
+            (LookupOptions::default(), &["192.0.2.1"][..]),
+            (strategy("ipv6_only"), &["2001:db8::1"]),
+            (strategy("prefer_ipv4"), &["192.0.2.1", "2001:db8::1"]),
+            (strategy("prefer_ipv6"), &["2001:db8::1", "192.0.2.1"]),
+        ] {
+            assert_eq!(found(&srv, "x.test", opts.clone()).await, want, "{opts:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lookup_survives_one_failed_family_but_not_two() {
+        let (half, _) = two_family_upstream(&[192, 0, 2, 1], &[]).await;
+        let (none, _) = two_family_upstream(&[], &[]).await;
+        let srv = chain_server(&[("half", half), ("none", none)], serde_json::json!([])).unwrap();
+        let on = |tag: &str| LookupOptions {
+            server: Some(tag.into()),
+            ..Default::default()
+        };
+        assert_eq!(found(&srv, "x.test", on("half")).await, ["192.0.2.1"]);
+        assert_eq!(
+            found(&srv, "x.test", on("none")).await,
+            ["(exchange4: NXDOMAIN | exchange6: NXDOMAIN)"]
+        );
+        let one = LookupOptions {
+            strategy: Some("ipv6_only".into()),
+            ..on("half")
+        };
+        assert_eq!(found(&srv, "x.test", one).await, ["NXDOMAIN"]);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_walks_the_dns_rules_and_steps_over_fakeip() {
+        let (one, _) = two_family_upstream(&[192, 0, 2, 1], &[]).await;
+        let (two, _) = two_family_upstream(&[192, 0, 2, 2], &[]).await;
+        let udp = |tag: &str, port: u16| serde_json::json!({"type": "udp", "tag": tag, "server": "127.0.0.1", "server_port": port});
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
+            "servers": [
+                {"type": "fakeip", "tag": "f", "inet4_range": "198.18.0.0/15"},
+                udp("one", one), udp("two", two)
+            ],
+            "rules": [
+                {"domain": ["no.test"], "action": "reject"},
+                {"query_type": ["A", "AAAA"], "server": "f"},
+                {"source_ip_cidr": ["10.0.0.2"], "network": "tcp", "domain": ["x.test"], "server": "two"}
+            ],
+            "final": "one"
+        }))
+        .unwrap();
+        let pool = FakeIpPool::from_config(&ibbur_proto::config::FakeIpConfig {
+            enabled: true,
+            inet4_range: "198.18.0.0/15".into(),
+            inet6_range: "fc00::/18".into(),
+        });
+        let pool = Some(Arc::new(pool.unwrap()));
+        let srv = DnsServer::from_config(&cfg, pool, None).unwrap();
+        assert_eq!(
+            found(&srv, "x.test", LookupOptions::default()).await,
+            ["192.0.2.2"]
+        );
+        assert_eq!(
+            found(&srv, "y.test", LookupOptions::default()).await,
+            ["192.0.2.1"]
+        );
+        assert_eq!(
+            found(&srv, "no.test", LookupOptions::default()).await,
+            ["(exchange4: REFUSED | exchange6: REFUSED)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lookup_sends_its_client_subnet() {
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = up.local_addr().unwrap().port();
+        let srv = chain_server(&[("u", port)], serde_json::json!([])).unwrap();
+        let opts = LookupOptions {
+            client_subnet: Some(parse_edns_client_subnet("192.0.2.0/24").unwrap()),
+            timeout: Some(Duration::from_millis(200)),
+            ..strategy("ipv4_only")
+        };
+        found(&srv, "x.test", opts).await;
+        let mut b = [0u8; 512];
+        let n = up.try_recv(&mut b).unwrap();
+        let want = [0, 8, 0, 7, 0, 1, 24, 0, 192, 0, 2];
+        assert!(b[..n].windows(want.len()).any(|w| w == want));
+    }
+
+    #[tokio::test]
+    async fn a_lookup_honours_its_cache_and_timeout_options() {
+        let (port, asked) = two_family_upstream(&[192, 0, 2, 1], &[]).await;
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mute = silent.local_addr().unwrap().port();
+        let srv = chain_server(&[("u", port), ("mute", mute)], serde_json::json!([])).unwrap();
+        for (disable_cache, total) in [(false, 1), (false, 1), (true, 2), (true, 3)] {
+            let opts = LookupOptions {
+                disable_cache,
+                ..strategy("ipv4_only")
+            };
+            assert_eq!(found(&srv, "x.test", opts).await, ["192.0.2.1"]);
+            assert_eq!(asked.load(AtomicOrdering::SeqCst), total);
+        }
+        let started = Instant::now();
+        let opts = LookupOptions {
+            server: Some("mute".into()),
+            timeout: Some(Duration::from_millis(100)),
+            ..Default::default()
+        };
+        assert_eq!(
+            found(&srv, "x.test", opts).await,
+            ["context deadline exceeded"]
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     async fn dead_port() -> u16 {

@@ -15,6 +15,7 @@ use ibbur_router::{MatchContext, RouteAction, RouteDecision, RouteStep};
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
 use crate::relay::{
     InboundRuntime, Tracked, dial_target, log_inbound_packets, normalize_sockaddr, open_udp, track,
+    udp_dial_target,
 };
 #[cfg(target_os = "linux")]
 use crate::tunloop::Engine;
@@ -1150,7 +1151,7 @@ fn handle_incoming_ip_packet(
                 let mut rx = crate::relay::UdpInbox::new(rx);
                 let dec = match to_dns {
                     true => None,
-                    false => Some(rx.route(&rt_c.router, &tag_s, key.src.ip(), &target).await),
+                    false => Some(rx.route(&rt_c, &tag_s, key.src.ip(), &target).await),
                 };
                 if dec
                     .as_ref()
@@ -1194,6 +1195,7 @@ fn handle_incoming_ip_packet(
                 else {
                     return;
                 };
+                let dial_target = udp_dial_target(&dec, &dial_target);
                 let idle = dec.udp_timeout.unwrap_or(inbound_idle);
                 let pkt_arc = Arc::new(link);
                 let pkt_rx = Arc::clone(&pkt_arc);

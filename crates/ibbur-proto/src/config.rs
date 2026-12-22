@@ -1766,6 +1766,18 @@ pub struct RouteRuleConfig {
     pub udp_timeout: Option<String>,
     #[serde(default)]
     pub method: Option<String>,
+    #[serde(default)]
+    pub server: Option<String>,
+    #[serde(default)]
+    pub strategy: Option<String>,
+    #[serde(default)]
+    pub disable_cache: bool,
+    #[serde(default)]
+    pub disable_optimistic_cache: bool,
+    #[serde(default)]
+    pub rewrite_ttl: Option<u32>,
+    #[serde(default)]
+    pub client_subnet: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

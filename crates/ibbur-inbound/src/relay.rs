@@ -21,7 +21,10 @@ use ibbur_outbound::block::Blocked;
 use ibbur_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
 use ibbur_proto::traits::OutboundLookup;
 use ibbur_proto::{LogId, Network, PacketStream, ProxyStream, TargetAddr};
-use ibbur_router::{DnsServer, MatchContext, RouteAction, RouteDecision, RouteStep, Router};
+use ibbur_router::{
+    DnsServer, MatchContext, ResolveRequest, Resume, RouteAction, RouteDecision, RouteStep, Router,
+    join_ips,
+};
 
 use crate::sniff::{self, Peek};
 
@@ -126,7 +129,7 @@ pub(crate) fn log_decision(dec: &RouteDecision) {
     for line in &dec.trace {
         log::debug!("router: {line}");
     }
-    if dec.action == RouteAction::Reject {
+    if dec.action == RouteAction::Reject && !dec.rule.is_empty() {
         log::debug!("router: connection closed: rejected");
     }
 }
@@ -158,6 +161,80 @@ pub(crate) struct TcpDial {
 pub(crate) enum Planned {
     Ready(TcpPlan),
     Wait(Duration),
+    Resolve(Box<ResolveRequest>),
+}
+
+#[derive(Debug)]
+pub(crate) enum UdpPause {
+    Wait(Duration),
+    Resolve(Box<ResolveRequest>),
+}
+
+struct Answer {
+    rule: usize,
+    host: String,
+    ips: Vec<IpAddr>,
+}
+
+#[derive(Default)]
+pub(crate) struct Answers(VecDeque<Answer>);
+
+const MAX_ANSWERS: usize = 256;
+
+impl Answers {
+    pub(crate) fn add(&mut self, req: &ResolveRequest, ips: Vec<IpAddr>) {
+        if self.0.len() >= MAX_ANSWERS {
+            self.0.pop_front();
+        }
+        self.0.push_back(Answer {
+            rule: req.resume.index,
+            host: req.host.clone(),
+            ips,
+        });
+    }
+
+    pub(crate) fn forget_failures(&mut self) {
+        self.0.retain(|a| !a.ips.is_empty());
+    }
+
+    fn resume(&self, req: Box<ResolveRequest>) -> Result<Resume, Box<ResolveRequest>> {
+        let same = |a: &&Answer| a.rule == req.resume.index && a.host == req.host;
+        let Some(Answer { ips, .. }) = self.0.iter().find(same) else {
+            return Err(req);
+        };
+        let mut start = req.resume;
+        start.trace.clear();
+        if log::log_enabled!(log::Level::Debug) && !ips.is_empty() {
+            start
+                .trace
+                .push(format!("resolved [{}]", join_ips(ips, " ")));
+        }
+        start.addresses = ips.clone();
+        Ok(start)
+    }
+}
+
+pub(crate) fn resolve(
+    rt: &InboundRuntime,
+    req: &ResolveRequest,
+    source: IpAddr,
+    network: Network,
+) -> impl Future<Output = Vec<IpAddr>> + Send + 'static {
+    let dns = rt.dns.clone();
+    let (host, options) = (req.host.clone(), req.options.clone());
+    for line in &req.resume.trace {
+        log::debug!("router: {line}");
+    }
+    async move {
+        let found = match dns {
+            Some(dns) => dns.lookup(&host, source, network.as_str(), &options).await,
+            None => Err(anyhow::anyhow!("no DNS server")),
+        };
+        found.unwrap_or_else(|e| {
+            log::error!("router: lookup {host}: {e:#}");
+            Vec::new()
+        })
+    }
 }
 
 pub(crate) struct UdpInbox {
@@ -182,7 +259,7 @@ impl UdpInbox {
 
     pub(crate) async fn route(
         &mut self,
-        router: &Router,
+        rt: &InboundRuntime,
         inbound_tag: &str,
         source: IpAddr,
         target: &TargetAddr,
@@ -193,22 +270,39 @@ impl UdpInbox {
             self.held.push_back(p);
         }
         let mut may_wait = true;
+        let mut answers = Answers::default();
         loop {
             let pkts: Vec<&[u8]> = self.held.iter().map(Vec::as_slice).collect();
-            match route_udp(router, inbound_tag, None, source, target, &pkts, may_wait) {
+            match route_udp(
+                &rt.router,
+                inbound_tag,
+                None,
+                source,
+                target,
+                &pkts,
+                may_wait,
+                &answers,
+            ) {
                 Ok(d) => {
                     log_decision(&d);
                     return d;
                 }
-                Err(limit) => match tokio::time::timeout(limit, self.rx.recv()).await {
-                    Ok(Some(p)) => self.held.push_back(p),
-                    _ => may_wait = false,
-                },
+                Err(UdpPause::Resolve(req)) => {
+                    let ips = resolve(rt, &req, source, Network::Udp).await;
+                    answers.add(&req, ips);
+                }
+                Err(UdpPause::Wait(limit)) => {
+                    match tokio::time::timeout(limit, self.rx.recv()).await {
+                        Ok(Some(p)) => self.held.push_back(p),
+                        _ => may_wait = false,
+                    }
+                }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn route_udp(
     router: &Router,
     inbound_tag: &str,
@@ -217,7 +311,8 @@ pub(crate) fn route_udp(
     target: &TargetAddr,
     pkts: &[&[u8]],
     may_wait: bool,
-) -> Result<RouteDecision, Duration> {
+    answers: &Answers,
+) -> Result<RouteDecision, UdpPause> {
     let mut ctx = MatchContext {
         inbound: inbound_tag.to_string(),
         network: Network::Udp,
@@ -232,6 +327,12 @@ pub(crate) fn route_udp(
     loop {
         match router.route_from(&ctx, std::mem::take(&mut start)) {
             RouteStep::Done(d) => return Ok(d),
+            RouteStep::Resolve(req) => {
+                start = answers.resume(req).map_err(UdpPause::Resolve)?;
+                if start.addresses.is_empty() {
+                    return Ok(RouteDecision::unresolved(start.trace));
+                }
+            }
             RouteStep::Sniff(req) => {
                 start = req.resume;
                 if sniff::skip(target.port()) || !sniff::has_packet(&req.sniffers) {
@@ -251,7 +352,9 @@ pub(crate) fn route_udp(
                         ctx.protocol = Some(protocol.to_string());
                         ctx.sniffed_domain = domain;
                     }
-                    Peek::More if may_wait => return Err(req.timeout.unwrap_or(sniff::TIMEOUT)),
+                    Peek::More if may_wait => {
+                        return Err(UdpPause::Wait(req.timeout.unwrap_or(sniff::TIMEOUT)));
+                    }
                     Peek::More => ctx.protocol = Some("quic".to_string()),
                     Peek::Miss => {}
                 }
@@ -269,6 +372,7 @@ pub(crate) fn plan_tcp(
     target: TargetAddr,
     data: &[u8],
     expired: bool,
+    answers: &Answers,
 ) -> Result<Planned> {
     let mut ctx = MatchContext {
         inbound: inbound_tag.to_string(),
@@ -284,6 +388,11 @@ pub(crate) fn plan_tcp(
     let decision = loop {
         match rt.router.route_from(&ctx, std::mem::take(&mut start)) {
             RouteStep::Done(d) => break d,
+            RouteStep::Resolve(req) => match answers.resume(req) {
+                Ok(s) if s.addresses.is_empty() => break RouteDecision::unresolved(s.trace),
+                Ok(s) => start = s,
+                Err(req) => return Ok(Planned::Resolve(req)),
+            },
             RouteStep::Sniff(req) => {
                 start = req.resume;
                 if sniff::skip(target.port()) || !sniff::has_stream(&req.sniffers) {
@@ -347,6 +456,13 @@ pub(crate) fn dial_target(dec: &RouteDecision, target: TargetAddr) -> TargetAddr
     }
 }
 
+pub(crate) fn udp_dial_target(dec: &RouteDecision, target: &TargetAddr) -> TargetAddr {
+    match dec.addresses.first() {
+        Some(ip) => TargetAddr::Ip(SocketAddr::new(*ip, target.port())),
+        None => target.clone(),
+    }
+}
+
 struct Leaf {
     kind: String,
     label: String,
@@ -371,6 +487,7 @@ pub(crate) fn dial_upstream(
     let (identity, target) = (d.identity.clone(), d.target.clone());
     let Leaf { kind, label } = Leaf::of(rt, &d.dec.outbound);
     let ob = outbound(rt, &d.dec.outbound);
+    let ips = d.dec.addresses.clone();
     async move {
         let ob = ob?;
         let verb = if kind == "block" {
@@ -378,12 +495,37 @@ pub(crate) fn dial_upstream(
         } else {
             "outbound"
         };
-        log::info!("{label}: {verb} connection to {target}");
-        ibbur_proto::with_learning_identity(identity, ob.dial_tcp(&target))
-            .await
-            .inspect_err(|e| {
-                log::error!("connection: open connection to {target} using {label}: {e:#}")
-            })
+        if ips.is_empty() {
+            log::info!("{label}: {verb} connection to {target}");
+            return ibbur_proto::with_learning_identity(identity, ob.dial_tcp(&target))
+                .await
+                .inspect_err(|e| {
+                    log::error!("connection: open connection to {target} using {label}: {e:#}")
+                });
+        }
+        if kind == "direct" {
+            log::info!("{label}: {verb} connection to {target}");
+        }
+        let mut last = anyhow::anyhow!("network: no destination addresses");
+        let identity = match &target {
+            TargetAddr::Domain(d, _) => Some(d.clone()),
+            TargetAddr::Ip(_) => identity,
+        };
+        for ip in &ips {
+            let to = TargetAddr::Ip(SocketAddr::new(*ip, target.port()));
+            if kind != "direct" {
+                log::info!("{label}: {verb} connection to {to}");
+            }
+            match ibbur_proto::with_learning_identity(identity.clone(), ob.dial_tcp(&to)).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = e,
+            }
+        }
+        log::error!(
+            "connection: open connection to [{}] using {label}: {last:#}",
+            join_ips(&ips, ",")
+        );
+        Err(last)
     }
 }
 
@@ -421,6 +563,7 @@ pub(crate) fn open_udp(
     let conn = track(rt, "udp", inbound_type, inbound_tag, peer, &target, dec);
     let Leaf { kind, label } = Leaf::of(rt, &dec.outbound);
     let ob = rt.outbounds.get(&dec.outbound);
+    let target = udp_dial_target(dec, &target);
     async move {
         let ob = ob?;
         match kind.as_str() {
@@ -592,8 +735,9 @@ where
 {
     let mut pre_buf = initial_data.unwrap_or_default();
     log_inbound(inbound_type, inbound_tag, peer_addr, &target, auth_user);
-    let started = tokio::time::Instant::now();
+    let mut started = tokio::time::Instant::now();
     let mut expired = false;
+    let mut answers = Answers::default();
     let plan = loop {
         match plan_tcp(
             &rt,
@@ -603,8 +747,14 @@ where
             target.clone(),
             &pre_buf,
             expired,
+            &answers,
         )? {
             Planned::Ready(p) => break p,
+            Planned::Resolve(req) => {
+                let ips = resolve(&rt, &req, peer_addr.ip(), Network::Tcp).await;
+                answers.add(&req, ips);
+                started = tokio::time::Instant::now();
+            }
             Planned::Wait(limit) => {
                 answer_socks(&mut client, &mut unanswered, Ok(None)).await?;
                 let mut chunk = [0u8; 4096];
@@ -1442,7 +1592,17 @@ pub(crate) mod tests {
             None,
         )
         .await;
-        let dec = route_udp(&rt.router, "in", None, peer.ip(), &to, &[], false).unwrap();
+        let dec = route_udp(
+            &rt.router,
+            "in",
+            None,
+            peer.ip(),
+            &to,
+            &[],
+            false,
+            &Answers::default(),
+        )
+        .unwrap();
         assert!(open_udp(&rt, "mixed", "in", peer, to, &dec).await.is_none());
         let lines = |level| {
             logged(level, "blk-leaf")
@@ -1494,13 +1654,16 @@ pub(crate) mod tests {
             .filter(|(i, _)| *i == id)
             .map(|(_, r)| r.to_string())
             .collect();
-        assert_eq!(own[0], "router: match[2] => sniff");
+        assert_eq!(
+            own[..2],
+            ["router: match[0] => resolve", "router: match[2] => sniff"]
+        );
         assert!(
-            own[1].starts_with("router: sniffed protocol: tls, domain: trace.example"),
+            own[2].starts_with("router: sniffed protocol: tls, domain: trace.example"),
             "{own:?}"
         );
         assert_eq!(
-            own[2..],
+            own[3..],
             [
                 "router: match[3] domain=trace.example => reject",
                 "router: connection closed: rejected",
@@ -1526,7 +1689,17 @@ pub(crate) mod tests {
         .unwrap();
         let router = Router::from_config(&cfg, Some(pool)).unwrap();
         let from = "10.0.0.2".parse().unwrap();
-        let dec = route_udp(&router, "in", None, from, &TargetAddr::Ip(to), &[], false).unwrap();
+        let dec = route_udp(
+            &router,
+            "in",
+            None,
+            from,
+            &TargetAddr::Ip(to),
+            &[],
+            false,
+            &Answers::default(),
+        )
+        .unwrap();
         assert_eq!(
             dec.trace,
             [
@@ -1566,6 +1739,7 @@ pub(crate) mod tests {
                 &TargetAddr::Ip("192.0.2.9:443".parse().unwrap()),
                 &[p],
                 false,
+                &Answers::default(),
             )
             .unwrap()
             .action
@@ -1588,6 +1762,7 @@ pub(crate) mod tests {
             target,
             &hello,
             false,
+            &Answers::default(),
         )
         .unwrap()
         {
@@ -1614,6 +1789,7 @@ pub(crate) mod tests {
                 TargetAddr::Ip("192.0.2.9:22".parse().unwrap()),
                 data,
                 false,
+                &Answers::default(),
             )
             .unwrap()
         };
@@ -1623,6 +1799,267 @@ pub(crate) mod tests {
         assert!(rejected(plan(b"SSH-2.0-OpenSSH_9.6 Ubuntu")));
         assert!(!rejected(plan(b"SSH-2.0-dropbear\r\n")));
         assert!(!rejected(plan(b"SSH-2.0-OpenSSH_9.6 Ubuntu-x\r\n")));
+    }
+
+    fn resolve_rt(answers: &[&str], rules: &str) -> Arc<InboundRuntime> {
+        let answers: Vec<String> = answers.iter().map(|a| format!("r.test. IN {a}")).collect();
+        let cfg = ibbur_proto::Config::from_json_str(&format!(
+            r#"{{"dns":{{"servers":[{{"type":"local","tag":"l"}}],
+                "rules":[{{"domain":["r.test"],"action":"predefined","answer":{}}},{{"action":"reject"}}]}},
+                "outbounds":[{{"type":"direct","tag":"direct"}},{{"type":"block","tag":"blk"}}],
+                "route":{{"rules":{rules},"final":"direct"}}}}"#,
+            serde_json::to_string(&answers).unwrap()
+        ))
+        .unwrap();
+        let dns = DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None).unwrap();
+        Arc::new(InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(dns)),
+            stats: StatsRegistry::new(),
+        })
+    }
+
+    pub(crate) const RESOLVE_THEN_SNIFF: &str = r#"[{"action":"resolve"},{"action":"sniff","timeout":"400ms"},{"protocol":["http"],"action":"reject"}]"#;
+
+    pub(crate) async fn dns_upstream(delay_ms: u64, failures: usize) -> u16 {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut asked = 0;
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let qend = 12 + buf[12..].iter().position(|b| *b == 0).unwrap() + 5;
+                let mut reply = buf[..qend.min(n)].to_vec();
+                reply[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
+                if asked < failures {
+                    reply[3] = 0x82;
+                } else if reply[qend - 3] == 1 {
+                    reply[7] = 1;
+                    reply.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 1,
+                    ]);
+                }
+                asked += 1;
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                sock.send_to(&reply, peer).await.unwrap();
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_sniff_after_a_slow_lookup_waits_its_own_time() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = TargetAddr::Domain("slow.test".into(), l.local_addr().unwrap().port());
+        let dns = dns_upstream(500, 0).await;
+        let cfg = ibbur_proto::Config::from_json_str(&format!(
+            r#"{{"dns":{{"servers":[{{"type":"udp","tag":"u","server":"127.0.0.1","server_port":{dns}}}],"strategy":"ipv4_only"}},
+                "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":{RESOLVE_THEN_SNIFF}}}}}"#
+        ))
+        .unwrap();
+        let dns = DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None).unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(Router::from_config(&cfg, None).unwrap()),
+            outbounds: OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(dns)),
+            stats: StatsRegistry::new(),
+        });
+        let (mut ours, theirs) = tokio::io::duplex(1024);
+        let peer = "10.0.0.2:5000".parse().unwrap();
+        let relay = tokio::spawn(relay_tcp(rt, "in", "socks", peer, theirs, to, None, None));
+        tokio::time::sleep(Duration::from_millis(650)).await;
+        ours.write_all(b"GET / HTTP/1.1\r\nHost: slow.test\r\n\r\n")
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(2), relay).await;
+        ended.unwrap().unwrap().unwrap();
+        let dialed = tokio::time::timeout(Duration::from_millis(100), l.accept()).await;
+        assert!(dialed.is_err());
+    }
+
+    struct Learner(std::sync::Mutex<Vec<(String, Option<String>)>>);
+
+    impl ibbur_proto::Outbound for Learner {
+        fn tag(&self) -> &str {
+            "learner"
+        }
+        fn kind(&self) -> &'static str {
+            "learner"
+        }
+        fn dial_tcp<'a>(
+            &'a self,
+            to: &'a TargetAddr,
+        ) -> ibbur_proto::BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async move {
+                let seen = (to.to_host_port(), ibbur_proto::learning_identity());
+                self.0.lock().unwrap().push(seen);
+                anyhow::bail!("no")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolved_dial_keeps_the_name_as_its_identity() {
+        let learner = Arc::new(Learner(Default::default()));
+        let ob: ibbur_proto::OutboundRef = learner.clone();
+        let base = resolve_rt(&["A 192.0.2.7"], r#"[{"action":"resolve"}]"#);
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::clone(&base.router),
+            outbounds: OutboundRegistry::from_entries(vec![("direct".into(), ob)]),
+            dns: base.dns.clone(),
+            stats: StatsRegistry::new(),
+        });
+        assert!(relayed_to(rt, "r.test", 443).await.is_err());
+        assert_eq!(
+            *learner.0.lock().unwrap(),
+            [("192.0.2.7:443".to_string(), Some("r.test".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn lookups_are_traced_once_and_in_order() {
+        captured_logs();
+        let rules = r#"[{"domain":["r.test","localhost"],"action":"resolve"},{"network":"tcp","outbound":"blk"}]"#;
+        let mut own = Vec::new();
+        for (host, port) in [("r.test", 4431), ("localhost", 4432)] {
+            let _ = relayed_to(resolve_rt(&["A 192.0.2.71"], rules), host, port).await;
+            let first = logged(
+                log::Level::Info,
+                &format!("inbound connection to {host}:{port}"),
+            );
+            let (id, _) = split_prefix(&first[0]).unwrap();
+            let lines: Vec<String> = [log::Level::Debug, log::Level::Error]
+                .into_iter()
+                .flat_map(|l| logged(l, "router: "))
+                .filter_map(|m| split_prefix(&m).map(|(i, r)| (i == id, r.to_string())))
+                .filter_map(|(mine, r)| mine.then_some(r))
+                .collect();
+            own.push(lines);
+        }
+        assert_eq!(
+            own[0],
+            [
+                "router: match[0] domain=[r.test localhost] => resolve",
+                "router: resolved [192.0.2.71]",
+                "router: match[1] network=tcp => route(blk)",
+            ]
+        );
+        assert_eq!(
+            own[1],
+            [
+                "router: match[0] domain=[r.test localhost] => resolve",
+                "router: lookup localhost: (exchange4: REFUSED | exchange6: REFUSED)",
+            ]
+        );
+    }
+
+    async fn relayed_to(rt: Arc<InboundRuntime>, host: &str, port: u16) -> Result<()> {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        drop(ours);
+        let to = TargetAddr::Domain(host.into(), port);
+        let peer = "10.0.0.2:5000".parse().unwrap();
+        relay_tcp(rt, "in", "socks", peer, theirs, to, None, None).await
+    }
+
+    #[tokio::test]
+    async fn a_resolved_name_is_dialed_at_each_address_until_one_answers() {
+        let l = tokio::net::TcpListener::bind("127.0.0.3:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let rt = resolve_rt(
+            &["A 127.0.0.2", "A 127.0.0.3"],
+            r#"[{"action":"resolve"},{"ip_cidr":["127.0.0.3/32"],"outbound":"direct"},{"action":"reject"}]"#,
+        );
+        let accepted = tokio::spawn(async move { drop(l.accept().await.unwrap()) });
+        relayed_to(Arc::clone(&rt), "r.test", port).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), accepted)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_ends_the_connection_before_the_next_rule() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let rt = resolve_rt(
+            &["A 127.0.0.1"],
+            r#"[{"action":"resolve"},{"domain":["localhost"],"outbound":"direct"}]"#,
+        );
+        relayed_to(rt, "localhost", port).await.unwrap();
+        let dialed = tokio::time::timeout(Duration::from_millis(200), l.accept()).await;
+        assert!(dialed.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_fails_at_every_address_names_them_all() {
+        captured_logs();
+        let rt = resolve_rt(
+            &["A 192.0.2.61", "A 192.0.2.62"],
+            r#"[{"action":"resolve"},{"outbound":"blk","network":"tcp"}]"#,
+        );
+        assert!(relayed_to(Arc::clone(&rt), "r.test", 443).await.is_err());
+        let to = TargetAddr::Domain("r.test".into(), 443);
+        let dec = RouteDecision {
+            outbound: "blk".into(),
+            action: RouteAction::Route,
+            addresses: vec!["192.0.2.61".parse().unwrap()],
+            ..RouteDecision::unresolved(Vec::new())
+        };
+        let peer = "10.0.0.2:5000".parse().unwrap();
+        assert!(open_udp(&rt, "s", "in", peer, to, &dec).await.is_none());
+        let lines = |level| {
+            logged(level, "192.0.2.6")
+                .iter()
+                .filter(|m| m.contains("outbound/block"))
+                .map(|m| split_prefix(m).map_or(m.as_str(), |(_, r)| r).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines(log::Level::Info),
+            [
+                "outbound/block[blk]: blocked connection to 192.0.2.61:443",
+                "outbound/block[blk]: blocked connection to 192.0.2.62:443",
+                "outbound/block[blk]: blocked packet connection to 192.0.2.61:443",
+            ]
+        );
+        assert_eq!(
+            lines(log::Level::Error),
+            [
+                "connection: open connection to [192.0.2.61,192.0.2.62] using outbound/block[blk]: operation not permitted"
+            ]
+        );
+    }
+
+    #[test]
+    fn answers_are_kept_per_rule_and_name() {
+        let req = |index, host: &str| {
+            Box::new(ResolveRequest {
+                resume: Resume {
+                    index,
+                    ..Default::default()
+                },
+                host: host.into(),
+                options: Default::default(),
+            })
+        };
+        let ip = |n: u8| vec![IpAddr::from([10, 0, 0, n])];
+        let mut a = Answers::default();
+        a.add(&req(1, "a"), ip(1));
+        a.add(&req(2, "a"), ip(2));
+        a.add(&req(1, "b"), Vec::new());
+        let got = |a: &Answers, i, h: &str| a.resume(req(i, h)).ok().map(|s| s.addresses);
+        assert_eq!(got(&a, 1, "a"), Some(ip(1)));
+        assert_eq!(got(&a, 2, "a"), Some(ip(2)));
+        assert_eq!(got(&a, 1, "b"), Some(Vec::new()));
+        a.forget_failures();
+        assert_eq!(got(&a, 1, "b"), None);
+        assert_eq!(got(&a, 1, "a"), Some(ip(1)));
+        for i in 0..MAX_ANSWERS {
+            a.add(&req(9, &i.to_string()), ip(9));
+        }
+        assert_eq!(got(&a, 1, "a"), None);
+        assert_eq!(a.0.len(), MAX_ANSWERS);
     }
 
     async fn send_split_hello(sni: &str) -> Option<Vec<u8>> {

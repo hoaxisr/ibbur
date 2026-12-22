@@ -11,12 +11,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use ibbur_proto::config::{InboundConfig, InboundUser};
-use ibbur_proto::{LogId, TargetAddr};
+use ibbur_proto::{LogId, Network, TargetAddr};
 use ibbur_router::RouteAction;
 
 use crate::relay::{
-    InboundRuntime, dial_target, log_decision, normalize_sockaddr, open_udp, parse_listen_addr,
-    relay_socks_connect, route_udp, user_label,
+    Answers, InboundRuntime, UdpPause, dial_target, log_decision, normalize_sockaddr, open_udp,
+    parse_listen_addr, relay_socks_connect, resolve, route_udp, udp_dial_target, user_label,
 };
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -212,8 +212,9 @@ async fn handle_socks5_udp_associate(
     // M6: Couple upstream streams with their receiver tasks so errors and LRU eviction abort
     // tasks immediately without leaking memory or locking out new VLESS UDP destinations.
     let mut upstreams: HashMap<String, UdpUpstreamEntry> = HashMap::new();
+    let mut answers = Answers::default();
 
-    loop {
+    'packets: loop {
         tokio::select! {
             ctrl_res = tcp_ctrl.read(&mut ctrl_buf) => {
                 match ctrl_res {
@@ -246,8 +247,12 @@ async fn handle_socks5_udp_associate(
                 };
                 let payload = &buf[3 + consumed..n];
 
-                let Ok(decision) =
-                    route_udp(
+                if !announced {
+                    let u = user_label(user.as_deref());
+                    log::info!("{label}: {u}inbound packet connection to {target}");
+                }
+                let decision = loop {
+                    match route_udp(
                         &rt.router,
                         &cfg.tag,
                         user.as_deref(),
@@ -255,14 +260,19 @@ async fn handle_socks5_udp_associate(
                         &target,
                         &[payload],
                         false,
-                    )
-                else {
-                    continue;
+                        &answers,
+                    ) {
+                        Ok(d) => break d,
+                        Err(UdpPause::Wait(_)) => continue 'packets,
+                        Err(UdpPause::Resolve(req)) => {
+                            let ips = resolve(&rt, &req, peer.ip(), Network::Udp).await;
+                            answers.add(&req, ips);
+                        }
+                    }
                 };
+                answers.forget_failures();
                 if !announced {
                     announced = true;
-                    let u = user_label(user.as_deref());
-                    log::info!("{label}: {u}inbound packet connection to {target}");
                     log_decision(&decision);
                 }
                 if decision.action == RouteAction::Reject {
@@ -286,8 +296,10 @@ async fn handle_socks5_udp_associate(
                     }
                     continue;
                 }
-                let reply_as = decision.resolved_domain.is_some().then(|| target.clone());
-                let dial_target = dial_target(&decision, target);
+                let mapped = decision.resolved_domain.is_some() || !decision.addresses.is_empty();
+                let reply_as = mapped.then(|| target.clone());
+                let named_target = dial_target(&decision, target);
+                let dial_target = udp_dial_target(&decision, &named_target);
                 let Some(ob) = rt.outbounds.get(&decision.outbound) else {
                     continue;
                 };
@@ -318,7 +330,7 @@ async fn handle_socks5_udp_associate(
                 let can_mux =
                     leaf_supports_udp && ob.udp_multiplexes_targets() && reply_as.is_none();
                 let cache_key = if !can_mux {
-                    format!("{}|{}|{}", decision.outbound, leaf_tag, dial_target.to_host_port())
+                    format!("{}|{}|{}", decision.outbound, leaf_tag, named_target.to_host_port())
                 } else {
                     format!("{}|{}", decision.outbound, leaf_tag)
                 };
@@ -343,7 +355,7 @@ async fn handle_socks5_udp_associate(
                         &cfg.inbound_type,
                         &cfg.tag,
                         peer,
-                        dial_target.clone(),
+                        named_target,
                         &decision,
                     );
                     let sock_tx = Arc::clone(&udp_sock);
@@ -472,7 +484,10 @@ mod tests {
         let rt = Arc::new(InboundRuntime {
             router: Arc::new(ibbur_router::Router::from_config(&ac, fakeip).unwrap()),
             outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
-            dns: None,
+            dns: ac
+                .dns
+                .as_ref()
+                .map(|d| Arc::new(ibbur_router::DnsServer::from_config(d, None, None).unwrap())),
             stats: ibbur_proto::StatsRegistry::new(),
         });
         let stats = Arc::clone(&rt.stats);
@@ -822,6 +837,62 @@ mod tests {
             TargetAddr::Ip(to).encode_socks5(&mut want).unwrap();
             want.extend_from_slice(b"ping");
             assert_eq!(&b[..n], &want[..], "{to}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_resolved_udp_target_answers_under_its_own_name() {
+        let cfg = r#"{"dns":{"servers":[{"type":"local","tag":"l"}],
+            "rules":[{"domain":["r.test"],"action":"predefined","answer":["r.test. IN A 127.0.0.1"]},{"domain":["twin.test"],"action":"predefined","answer":["twin.test. IN A 127.0.0.1"]},{"action":"reject"}]},
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"resolve"},{"ip_cidr":["127.0.0.1/32"],"domain":["localhost"],"outbound":"direct"},{"action":"reject"}]}}"#;
+        let (_ctrl, client, relay, stats) = associate_tagged("s", "300", cfg, None).await;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        for (name, reached) in [("localhost", false), ("twin.test", true), ("r.test", true)] {
+            let mut frame = vec![0, 0, 0];
+            let to = TargetAddr::Domain(name.into(), port);
+            to.encode_socks5(&mut frame).unwrap();
+            client
+                .send_to(&[&frame[..], b"ping"].concat(), relay)
+                .await
+                .unwrap();
+            let mut b = [0u8; 64];
+            let got =
+                tokio::time::timeout(Duration::from_millis(500), echo.recv_from(&mut b)).await;
+            assert_eq!(got.is_ok(), reached, "{name}");
+            let Ok(Ok((_, from))) = got else { continue };
+            echo.send_to(b"pong", from).await.unwrap();
+            let n = tokio::time::timeout(Duration::from_secs(5), client.recv(&mut b));
+            let n = n.await.unwrap().unwrap();
+            assert_eq!(&b[..n], &[&frame[..], b"pong"].concat()[..]);
+        }
+        let mut listed = stats.snapshot().connections;
+        assert_eq!(listed.len(), 2);
+        listed.retain(|c| c.metadata.host == "r.test");
+        let c = serde_json::to_value(listed.remove(0)).unwrap();
+        assert_eq!(c["metadata"]["destinationIP"], "");
+    }
+
+    #[tokio::test]
+    async fn a_name_that_failed_once_is_looked_up_again() {
+        let dns = crate::relay::tests::dns_upstream(0, 1).await;
+        let cfg = format!(
+            r#"{{"dns":{{"servers":[{{"type":"udp","tag":"u","server":"127.0.0.1","server_port":{dns}}}],"strategy":"ipv4_only"}},
+            "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":[{{"action":"resolve"}}]}}}}"#
+        );
+        let (_ctrl, client, relay, _) = associate_tagged("s", "300", &cfg, None).await;
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = echo.local_addr().unwrap().port();
+        for want in [false, true] {
+            let mut frame = vec![0, 0, 0];
+            let to = TargetAddr::Domain("late.test".into(), port);
+            to.encode_socks5(&mut frame).unwrap();
+            client.send_to(&frame, relay).await.unwrap();
+            let mut b = [0u8; 64];
+            let got =
+                tokio::time::timeout(Duration::from_millis(500), echo.recv_from(&mut b)).await;
+            assert_eq!(got.is_ok(), want);
         }
     }
 

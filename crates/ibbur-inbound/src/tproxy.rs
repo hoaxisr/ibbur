@@ -16,7 +16,7 @@ use ibbur_router::RouteAction;
 
 use crate::relay::{
     InboundRuntime, UdpInbox, dial_target, log_inbound_packets, normalize_sockaddr, open_udp,
-    parse_listen_addr, relay_tcp,
+    parse_listen_addr, relay_tcp, udp_dial_target,
 };
 
 pub async fn run_tproxy_inbound(
@@ -271,7 +271,7 @@ async fn run_tproxy_udp(
             let (kind, tag) = (&cfg_c.inbound_type, &cfg_c.tag);
             log_inbound_packets(kind, tag, peer, &target);
             let mut rx = UdpInbox::new(rx);
-            let dec = rx.route(&rt_c.router, tag, peer.ip(), &target).await;
+            let dec = rx.route(&rt_c, tag, peer.ip(), &target).await;
             if dec.action == RouteAction::Reject {
                 return;
             }
@@ -316,6 +316,7 @@ async fn run_tproxy_udp(
             else {
                 return;
             };
+            let dial_target = udp_dial_target(&dec, &dial_target);
             let pkt_arc = Arc::new(link);
             let pkt_rx = Arc::clone(&pkt_arc);
             let reply_rx = Arc::clone(&reply_sock);
