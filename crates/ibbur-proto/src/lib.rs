@@ -4,6 +4,7 @@ pub mod cache_file;
 pub mod config;
 pub mod duration;
 pub mod finalmask;
+pub mod gohttp;
 pub mod keys;
 pub mod link;
 pub mod stats;

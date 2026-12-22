@@ -8,6 +8,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
 use ibbur_proto::config::OutboundConfig;
+use ibbur_proto::gohttp;
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, connect_udp_with_fallback, dial_tcp_stream, dial_udp_via_detour};
@@ -427,10 +428,16 @@ impl HttpOutbound {
             _ => "",
         };
         let (uri, host) = match (&self.path, &self.host) {
-            (Some(p), _) => (go_request_path(p)?, go_host_header(&dest)),
-            (None, Some(h)) if h != fqdn => (dest.clone(), go_host_header(h)),
+            (Some(p), _) => (
+                String::from_utf8_lossy(
+                    &gohttp::escaped_path(p.as_bytes()).map_err(anyhow::Error::msg)?,
+                )
+                .into_owned(),
+                go_host(&dest),
+            ),
+            (None, Some(h)) if h != fqdn => (dest.clone(), go_host(h)),
             _ => {
-                let h = go_host_header(&dest);
+                let h = go_host(&dest);
                 (h.clone(), h)
             }
         };
@@ -438,15 +445,15 @@ impl HttpOutbound {
             bail!("net/http: can't write control character in Request.URL");
         }
         let mut req = format!("CONNECT {uri} HTTP/1.1\r\nHost: {host}\r\n");
-        if let Some(ua) = ua.filter(|u| !u.is_empty()).map(go_header_value) {
+        if let Some(ua) = ua.filter(|u| !u.is_empty()).map(go_value) {
             req.push_str(&format!("User-Agent: {ua}\r\n"));
         }
         for (k, vs) in headers {
-            if !go_valid_field_name(k) {
+            if !gohttp::valid_field_name(k) {
                 continue;
             }
             for v in vs {
-                req.push_str(&format!("{k}: {}\r\n", go_header_value(v)));
+                req.push_str(&format!("{k}: {}\r\n", go_value(v)));
             }
         }
         req.push_str("\r\n");
@@ -477,7 +484,7 @@ impl HttpOutbound {
         let mut extra_headers = Vec::new();
         let mut host_header = None;
         for (k, vals) in &cfg.headers {
-            let key = go_canonical_header(k);
+            let key = gohttp::canonical_header_key(k);
             for v in &vals.0 {
                 if key == "Host" {
                     host_header.get_or_insert_with(|| v.clone());
@@ -624,53 +631,12 @@ fn connect_status(head: &[u8]) -> Result<()> {
     }
 }
 
-fn go_canonical_header(name: &str) -> String {
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-    {
-        return name.to_string();
-    }
-    let mut up = true;
-    name.chars()
-        .map(|c| {
-            let c = if up {
-                c.to_ascii_uppercase()
-            } else {
-                c.to_ascii_lowercase()
-            };
-            up = c == '-';
-            c
-        })
-        .collect()
+fn go_host(h: &str) -> String {
+    String::from_utf8_lossy(&gohttp::host_header(h.as_bytes())).into_owned()
 }
 
-fn go_valid_field_name(k: &str) -> bool {
-    !k.is_empty()
-        && k.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-}
-
-fn go_header_value(v: &str) -> String {
-    v.replace(['\r', '\n'], " ")
-        .trim_matches([' ', '\t'])
-        .to_string()
-}
-
-fn go_host_header(h: &str) -> String {
-    let valid = h
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&b));
-    if !valid {
-        return String::new();
-    }
-    if h.starts_with('[')
-        && let Some(end) = h.rfind(']')
-        && let Some(zone) = h[..end].rfind('%')
-    {
-        return format!("{}{}", &h[..zone], &h[end..]);
-    }
-    h.to_string()
+fn go_value(v: &str) -> String {
+    String::from_utf8_lossy(&gohttp::header_value(v.as_bytes())).into_owned()
 }
 
 fn go_socksaddr(target: &TargetAddr) -> String {
@@ -704,55 +670,6 @@ fn go_domain_ip(h: &str) -> Option<String> {
         (IpAddr::V6(v6), Some(z)) => Some(format!("[{v6}%{z}]")),
         _ => None,
     }
-}
-
-fn go_path_keeps(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&b)
-}
-
-fn go_request_path(p: &str) -> Result<String> {
-    let bytes = p.as_bytes();
-    let mut raw = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hex = bytes
-                .get(i + 1..i + 3)
-                .and_then(|h| std::str::from_utf8(h).ok())
-                .and_then(|h| u8::from_str_radix(h, 16).ok());
-            let Some(v) = hex
-                .filter(|_| bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit())
-            else {
-                let end = (i + 3).min(bytes.len());
-                bail!(
-                    "invalid URL escape {:?}",
-                    String::from_utf8_lossy(&bytes[i..end])
-                );
-            };
-            raw.push(v);
-            i += 3;
-        } else {
-            raw.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let valid = bytes
-        .iter()
-        .all(|&b| b == b'%' || b"!$&'()*+,;=:@[]".contains(&b) || go_path_keeps(b));
-    let out = if valid {
-        p.to_string()
-    } else {
-        raw.iter()
-            .map(|&b| {
-                if go_path_keeps(b) {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect()
-    };
-    Ok(if out.is_empty() { "/".into() } else { out })
 }
 
 #[cfg(test)]
