@@ -2,6 +2,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 struct Core {
@@ -18,11 +19,11 @@ impl Drop for Core {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 10_000 + (std::process::id() % 1000) as u16 * 20;
+    std::iter::repeat_with(|| base + NEXT.fetch_add(1, Ordering::Relaxed))
+        .find(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok())
         .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 fn config(port: u16) -> String {
@@ -151,5 +152,6 @@ fn sigterm_exits_cleanly() {
     let mut core = start("term", a);
     signal(&core, "-TERM");
     assert!(wait_until(|| !alive(&mut core)));
-    assert!(core.child.wait().unwrap().success());
+    let status = core.child.wait().unwrap();
+    assert!(status.success(), "{status}: {}", stderr_of(core));
 }
