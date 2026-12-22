@@ -1222,6 +1222,7 @@ dependencies = [
  "anyhow",
  "base64",
  "bytes",
+ "futures-util",
  "ibbur-desync",
  "ibbur-outbound",
  "ibbur-proto",

@@ -728,9 +728,13 @@ enum Dial {
 fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial {
     let peer = f.key.0;
     let target = TargetAddr::Ip(f.key.1);
-    let dns = o.dns_hijack.contains(&f.key.1.ip()).then_some("dns");
     let log = f.log;
-    let plan = log.sync_scope(|| plan_tcp(rt, &o.tag, None, peer, target, &f.up, expired, dns));
+    let plan = if o.dns_hijack.contains(&f.key.1.ip()) {
+        let dns = rt.dns.clone();
+        Ok(Planned::Ready(dns.map_or(TcpPlan::Reject, TcpPlan::Dns)))
+    } else {
+        log.sync_scope(|| plan_tcp(rt, &o.tag, None, peer, target, &f.up, expired))
+    };
     match plan {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
@@ -1693,7 +1697,7 @@ mod tests {
             r#"{"dns":{"servers":[{"tag":"local","address":"udp://127.0.0.1:9"}],
                 "rules":[{"domain":["ads.blocked"],"action":"reject"}],"final":"local"},
             "outbounds":[{"type":"direct","tag":"direct"}],
-            "route":{"rules":[{"protocol":"dns","action":"hijack-dns"}],"final":"direct"}}"#,
+            "route":{"rules":[{"network":"tcp","action":"reject"}],"final":"direct"}}"#,
         )
         .unwrap();
         Arc::new(InboundRuntime {
@@ -1781,7 +1785,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_to_the_tun_dns_address_is_dns_for_the_route_rules() {
+    async fn tcp_to_the_tun_dns_address_is_answered_before_any_route_rule() {
         crate::relay::tests::captured_logs();
         let dns_ip: IpAddr = "192.0.2.202".parse().unwrap();
         let peer = spawn_with(dns_rt(), SocketAddr::new(dns_ip, 5353), vec![dns_ip]);

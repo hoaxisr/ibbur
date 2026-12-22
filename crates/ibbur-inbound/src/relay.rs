@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 #[cfg(target_os = "linux")]
 use tokio::net::TcpStream;
@@ -25,6 +26,8 @@ use ibbur_router::{DnsServer, MatchContext, RouteAction, RouteDecision, RouteSte
 use crate::sniff::{self, Peek};
 
 const RELAY_BUF_SIZE: usize = 64 * 1024;
+const DNS_STREAM_IDLE: Duration = Duration::from_secs(10);
+const DNS_STREAM_PIPELINE: usize = 32;
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
 pub(crate) const BROKEN_UPLOAD_LINGER: Duration = Duration::from_secs(1);
 
@@ -266,14 +269,13 @@ pub(crate) fn plan_tcp(
     target: TargetAddr,
     data: &[u8],
     expired: bool,
-    protocol: Option<&str>,
 ) -> Result<Planned> {
     let mut ctx = MatchContext {
         inbound: inbound_tag.to_string(),
         network: Network::Tcp,
         source_ip: Some(peer_addr.ip()),
         target: target.clone(),
-        protocol: protocol.map(str::to_string),
+        protocol: None,
         sniffed_domain: None,
         client: None,
         auth_user: auth_user.map(str::to_string),
@@ -601,7 +603,6 @@ where
             target.clone(),
             &pre_buf,
             expired,
-            None,
         )? {
             Planned::Ready(p) => break p,
             Planned::Wait(limit) => {
@@ -1027,49 +1028,40 @@ where
     }
 }
 
-/// Answers RFC 1035 TCP DNS (2-byte BE length-prefixed messages) via `DnsServer`.
 pub(crate) async fn handle_hijacked_tcp_dns<S>(
-    mut client: S,
-    mut buf: Vec<u8>,
+    client: S,
+    buf: Vec<u8>,
     dns: &DnsServer,
     client_ip: IpAddr,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut tmp = [0u8; 4096];
-    loop {
-        while buf.len() >= 2 {
-            let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-            if msg_len == 0 || msg_len > 4096 {
-                return Ok(());
-            }
-            if buf.len() < 2 + msg_len {
-                break;
-            }
-            let query = buf[2..2 + msg_len].to_vec();
-            buf.drain(..2 + msg_len);
-            if let Some(reply) = dns.handle_query(&query, Some(client_ip)).await
-                && reply.len() <= u16::MAX as usize
-            {
-                let mut frame = Vec::with_capacity(2 + reply.len());
-                frame.extend_from_slice(&(reply.len() as u16).to_be_bytes());
-                frame.extend_from_slice(&reply);
-                client.write_all(&frame).await?;
-                client.flush().await?;
-            }
+    let (client_read, mut client_write) = tokio::io::split(client);
+    let reader = io::Cursor::new(buf).chain(client_read);
+    let queries = futures_util::stream::unfold(reader, |mut reader| async {
+        let read = async {
+            let mut query = vec![0u8; usize::from(reader.read_u16().await?)];
+            reader.read_exact(&mut query).await?;
+            Ok::<_, io::Error>(query)
+        };
+        match tokio::time::timeout(DNS_STREAM_IDLE, read).await {
+            Ok(Ok(query)) => Some((query, reader)),
+            _ => None,
         }
-        match tokio::time::timeout(Duration::from_secs(10), client.read(&mut tmp)).await {
-            Ok(Ok(0)) | Err(_) => return Ok(()),
-            Ok(Ok(n)) => {
-                if buf.len() + n > 8192 {
-                    return Ok(());
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            Ok(Err(e)) => return Err(e.into()),
-        }
+    });
+    let mut replies = pin!(
+        queries
+            .map(|query| async move { dns.handle_query(&query, Some(client_ip)).await })
+            .buffer_unordered(DNS_STREAM_PIPELINE)
+    );
+    while let Some(Some(reply)) = replies.next().await {
+        let mut frame = u16::try_from(reply.len())?.to_be_bytes().to_vec();
+        frame.extend_from_slice(&reply);
+        client_write.write_all(&frame).await?;
+        client_write.flush().await?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1085,6 +1077,111 @@ pub(crate) mod tests {
         assert!(parse_listen_addr("fe80::1%no-such-if0", 1).is_err());
         assert!(parse_listen_addr("[::1]", 1).is_err());
         assert!(parse_listen_addr("1.2.3.4%lo", 1).is_err());
+    }
+
+    async fn dns_stream(first: &[u8], rest: &[u8], close: bool) -> (Vec<Vec<u8>>, bool) {
+        let up = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = up.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let mut held = None;
+            while let Ok((n, peer)) = up.recv_from(&mut buf).await {
+                buf[2..4].copy_from_slice(&[0x81, 0x80]);
+                if buf[12..].starts_with(b"\x04slow") {
+                    held = Some((buf[..n].to_vec(), peer));
+                    continue;
+                }
+                up.send_to(&buf[..n], peer).await.unwrap();
+                if let Some((slow, asker)) = held.take() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    up.send_to(&slow, asker).await.unwrap();
+                }
+            }
+        });
+        let cfg = serde_json::from_value(serde_json::json!({
+            "servers": [{"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": port}],
+            "rules": [
+                {"domain": ["drop"], "action": "reject", "method": "drop"},
+                {"domain": ["no"], "action": "reject"}
+            ]
+        }))
+        .unwrap();
+        let dns = DnsServer::from_config(&cfg, None, None).unwrap();
+        let (mut ours, theirs) = tokio::io::duplex(1 << 20);
+        let first = first.to_vec();
+        let task = tokio::spawn(async move {
+            handle_hijacked_tcp_dns(theirs, first, &dns, "127.0.0.1".parse().unwrap()).await
+        });
+        ours.write_all(rest).await.unwrap();
+        if close {
+            ours.shutdown().await.unwrap();
+        }
+        let mut out = Vec::new();
+        loop {
+            let read = async {
+                let mut m = vec![0u8; usize::from(ours.read_u16().await?)];
+                ours.read_exact(&mut m).await.map(|_| m)
+            };
+            match tokio::time::timeout(Duration::from_millis(500), read).await {
+                Ok(Ok(m)) => out.push(m),
+                Ok(Err(_)) => return (out, true),
+                Err(_) => {
+                    task.abort();
+                    return (out, false);
+                }
+            }
+        }
+    }
+
+    fn framed_query(id: u8, name: &str, padding: usize) -> Vec<u8> {
+        let mut q = vec![0, id, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, name.len() as u8];
+        q.extend_from_slice(name.as_bytes());
+        q.extend_from_slice(&[0, 0, 1, 0, 1]);
+        if padding > 0 {
+            q[11] = 1;
+            q.extend_from_slice(&[0, 0, 41, 16, 0, 0, 0, 0, 0]);
+            q.extend_from_slice(&(padding as u16).to_be_bytes());
+            q.resize(q.len() + padding, 0);
+        }
+        [&(q.len() as u16).to_be_bytes()[..], &q].concat()
+    }
+
+    fn ids(r: &[Vec<u8>]) -> Vec<u8> {
+        r.iter().map(|m| m[1]).collect()
+    }
+
+    #[tokio::test]
+    async fn a_dns_stream_takes_long_split_messages() {
+        let no = framed_query(1, "no", 0);
+        let (r, closed) = dns_stream(&no[..1], &no[1..], false).await;
+        assert_eq!((ids(&r), r[0][3] & 0xf, closed), (vec![1], 5, false));
+        let (r, _) = dns_stream(&framed_query(2, "no", 60_000), &no, false).await;
+        assert_eq!(ids(&r), [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn a_slow_dns_answer_does_not_hold_the_next_one() {
+        let two = [framed_query(1, "slow", 0), framed_query(2, "fast", 0)].concat();
+        for close in [false, true] {
+            let (r, closed) = dns_stream(&[], &two, close).await;
+            assert_eq!((ids(&r), closed), (vec![2, 1], close));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dns_stream_ends_on_a_message_without_an_answer() {
+        let ok = framed_query(9, "no", 0);
+        for bad in [
+            framed_query(1, "drop", 0),
+            vec![0, 0],
+            [&[0, 5][..], b"abcde"].concat(),
+            [&[0, 40][..], &[0xff; 40]].concat(),
+        ] {
+            let (r, closed) = dns_stream(&bad, &[], false).await;
+            assert_eq!((r.len(), closed), (0, true), "{bad:?}");
+            let (r, closed) = dns_stream(&[&ok[..], &bad].concat(), &[], false).await;
+            assert!(r.len() <= 1 && closed, "{bad:?}");
+        }
     }
 
     pub(crate) struct Capture(std::sync::Mutex<Vec<(log::Level, String)>>);
@@ -1491,7 +1588,6 @@ pub(crate) mod tests {
             target,
             &hello,
             false,
-            None,
         )
         .unwrap()
         {
@@ -1518,7 +1614,6 @@ pub(crate) mod tests {
                 TargetAddr::Ip("192.0.2.9:22".parse().unwrap()),
                 data,
                 false,
-                None,
             )
             .unwrap()
         };
