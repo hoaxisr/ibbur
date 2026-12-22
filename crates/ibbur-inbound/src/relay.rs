@@ -3,6 +3,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +24,7 @@ use crate::sniff::{self, Peek};
 
 const RELAY_BUF_SIZE: usize = 64 * 1024;
 const EARLY_DATA_WAIT: Duration = Duration::from_millis(50);
+pub(crate) const BROKEN_UPLOAD_LINGER: Duration = Duration::from_secs(1);
 
 pub struct InboundRuntime {
     pub router: Arc<Router>,
@@ -500,8 +502,8 @@ where
             match splice_bidirectional_tracked(c_tcp, u_tcp, up_pipe, down_pipe, &rt.stats, &conn)
                 .await
             {
-                Ok(()) | Err(SpliceOutcome::Io) => return Ok(()),
-                Err(SpliceOutcome::UnsupportedBeforeMove) => {
+                Ok(()) | Err(RelayError::Read | RelayError::Write) => return Ok(()),
+                Err(RelayError::SpliceUnsupported) => {
                     // Fall back losslessly to userspace relay without re-sending `pre_buf`
                 }
             }
@@ -546,10 +548,34 @@ where
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-enum SpliceOutcome {
-    UnsupportedBeforeMove,
-    Io,
+#[derive(Debug)]
+enum RelayError {
+    #[cfg(target_os = "linux")]
+    SpliceUnsupported,
+    Read,
+    Write,
+}
+
+async fn join_directions(
+    up: impl Future<Output = Result<(), RelayError>>,
+    down: impl Future<Output = Result<(), RelayError>>,
+) -> Result<(), RelayError> {
+    let (mut up, mut down) = (pin!(up), pin!(down));
+    tokio::select! {
+        biased;
+        res = &mut up => match res {
+            Ok(()) => down.await,
+            Err(RelayError::Write) => {
+                let _ = tokio::time::timeout(BROKEN_UPLOAD_LINGER, down).await;
+                Err(RelayError::Write)
+            }
+            Err(e) => Err(e),
+        },
+        res = &mut down => {
+            res?;
+            up.await
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -634,7 +660,7 @@ async fn splice_one_direction<F>(
     pipe: PipePair,
     any_moved: &AtomicBool,
     on_bytes: F,
-) -> Result<(), SpliceOutcome>
+) -> Result<(), RelayError>
 where
     F: Fn(u64),
 {
@@ -650,7 +676,7 @@ where
         // Invariant: `in_pipe == 0` before reading `src` -> pipe is empty, so EAGAIN means `src`
         // is not readable (never that the pipe is full).
         while in_pipe == 0 && !eof {
-            src.readable().await.map_err(|_| SpliceOutcome::Io)?;
+            src.readable().await.map_err(|_| RelayError::Read)?;
             match src.try_io(Interest::READABLE, || {
                 splice_once(src_fd, pipe.w, RELAY_BUF_SIZE)
             }) {
@@ -664,24 +690,24 @@ where
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) if is_splice_unsupported_err(&e) && !any_moved.load(Ordering::Acquire) => {
-                    return Err(SpliceOutcome::UnsupportedBeforeMove);
+                    return Err(RelayError::SpliceUnsupported);
                 }
-                Err(_) => return Err(SpliceOutcome::Io),
+                Err(_) => return Err(RelayError::Read),
             }
         }
 
         // Invariant: `in_pipe > 0` before writing `dst` -> pipe is non-empty, so EAGAIN means `dst`
         // is not writable (never that the pipe is empty).
         while in_pipe > 0 {
-            dst.writable().await.map_err(|_| SpliceOutcome::Io)?;
+            dst.writable().await.map_err(|_| RelayError::Write)?;
             match dst.try_io(Interest::WRITABLE, || splice_once(pipe.r, dst_fd, in_pipe)) {
-                Ok(0) => return Err(SpliceOutcome::Io),
+                Ok(0) => return Err(RelayError::Write),
                 Ok(n) => {
                     in_pipe -= n;
                     on_bytes(n as u64);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                Err(_) => return Err(SpliceOutcome::Io),
+                Err(_) => return Err(RelayError::Write),
             }
         }
 
@@ -700,7 +726,7 @@ async fn splice_bidirectional_tracked(
     down_pipe: PipePair,
     stats: &StatsRegistry,
     conn: &ActiveConnection,
-) -> Result<(), SpliceOutcome> {
+) -> Result<(), RelayError> {
     let any_moved = AtomicBool::new(false);
     let up_fut = splice_one_direction(client, upstream, up_pipe, &any_moved, |n| {
         stats.add_upload(conn, n);
@@ -711,9 +737,7 @@ async fn splice_bidirectional_tracked(
 
     tokio::select! {
         _ = conn.wait_closed() => Ok(()),
-        res = async { tokio::try_join!(up_fut, down_fut) } => {
-            res.map(|_| ())
-        }
+        res = join_directions(up_fut, down_fut) => res,
     }
 }
 
@@ -752,7 +776,7 @@ async fn copy_bidirectional_tracked<A, B>(
     upstream: &mut B,
     stats: &StatsRegistry,
     conn: &ActiveConnection,
-) -> io::Result<()>
+) -> Result<(), RelayError>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -765,14 +789,16 @@ where
     let up_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = cr.read(&mut buf).await?;
+            let n = cr.read(&mut buf).await.map_err(|_| RelayError::Read)?;
             if n == 0 {
                 let _ = uw.flush().await;
                 let _ = uw.shutdown().await;
-                return Ok::<(), io::Error>(());
+                return Ok(());
             }
-            uw.write_all(&buf[..n]).await?;
-            uw.flush().await?;
+            uw.write_all(&buf[..n])
+                .await
+                .map_err(|_| RelayError::Write)?;
+            uw.flush().await.map_err(|_| RelayError::Write)?;
             stats.add_upload(conn, n as u64);
         }
     };
@@ -780,25 +806,23 @@ where
     let down_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = ur.read(&mut buf).await?;
+            let n = ur.read(&mut buf).await.map_err(|_| RelayError::Read)?;
             if n == 0 {
                 let _ = cw.flush().await;
                 let _ = cw.shutdown().await;
-                return Ok::<(), io::Error>(());
+                return Ok(());
             }
-            cw.write_all(&buf[..n]).await?;
-            cw.flush().await?;
+            cw.write_all(&buf[..n])
+                .await
+                .map_err(|_| RelayError::Write)?;
+            cw.flush().await.map_err(|_| RelayError::Write)?;
             stats.add_download(conn, n as u64);
         }
     };
 
-    // M2: try_join! immediately cancels the sibling direction on transport error while still
-    // allowing clean TCP half-close when one side returns Ok(()).
     tokio::select! {
         _ = conn.wait_closed() => Ok(()),
-        res = async { tokio::try_join!(up_fut, down_fut) } => {
-            res.map(|_| ())
-        }
+        res = join_directions(up_fut, down_fut) => res,
     }
 }
 
@@ -1243,5 +1267,174 @@ pub(crate) mod tests {
         relay_task.await.unwrap();
         echo_task.await.unwrap();
         assert_eq!(echoed, payload);
+    }
+
+    pub(crate) struct WritesFail<T>(pub(crate) T);
+
+    impl<T: AsyncRead + Unpin> AsyncRead for WritesFail<T> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            b: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::pin::Pin::new(&mut self.0).poll_read(cx, b)
+        }
+    }
+
+    impl<T: Unpin> AsyncWrite for WritesFail<T> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    pub(crate) struct ReadsFail;
+
+    impl AsyncRead for ReadsFail {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    fn test_conn(stats: &StatsRegistry) -> Arc<ActiveConnection> {
+        stats.register(
+            ConnectionMeta {
+                network: "tcp".into(),
+                conn_type: "test".into(),
+                source_ip: "127.0.0.1".into(),
+                source_port: "1".into(),
+                destination_ip: "127.0.0.1".into(),
+                destination_port: "2".into(),
+                host: String::new(),
+            },
+            vec!["direct".into()],
+            "Match".into(),
+            String::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_answer_sent_before_the_upload_broke_still_reaches_the_client() {
+        let stats = StatsRegistry::new();
+        let conn = test_conn(&stats);
+        let (mut app, mut client) = tokio::io::duplex(1024);
+        let (mut origin, upstream) = tokio::io::duplex(1024);
+        let mut upstream = WritesFail(upstream);
+        app.write_all(b"body").await.unwrap();
+        let answer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            origin.write_all(b"413").await.unwrap();
+        });
+        let relay = tokio::spawn(async move {
+            let _ = copy_bidirectional_tracked(&mut client, &mut upstream, &stats, &conn).await;
+        });
+        let mut got = Vec::new();
+        app.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"413");
+        answer.await.unwrap();
+        relay.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_broken_upload_does_not_keep_a_silent_upstream_open() {
+        let stats = StatsRegistry::new();
+        let conn = test_conn(&stats);
+        let (mut app, mut client) = tokio::io::duplex(1024);
+        let (_origin, upstream) = tokio::io::duplex(1024);
+        let mut upstream = WritesFail(upstream);
+        app.write_all(b"body").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            copy_bidirectional_tracked(&mut client, &mut upstream, &stats, &conn),
+        )
+        .await
+        .expect("relay outlived its broken upload")
+        .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn an_upload_goes_on_after_the_upstream_finished_sending() {
+        let stats = StatsRegistry::new();
+        let conn = test_conn(&stats);
+        let (mut app, mut client) = tokio::io::duplex(1024);
+        let (mut origin, mut upstream) = tokio::io::duplex(1024);
+        origin.shutdown().await.unwrap();
+        let relay = tokio::spawn(async move {
+            copy_bidirectional_tracked(&mut client, &mut upstream, &stats, &conn).await
+        });
+        assert_eq!(app.read(&mut [0u8; 1]).await.unwrap(), 0);
+        app.write_all(b"late").await.unwrap();
+        app.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        origin.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"late");
+        relay.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_reset_client_ends_the_relay_at_once() {
+        let stats = StatsRegistry::new();
+        let conn = test_conn(&stats);
+        let mut client = tokio::io::join(ReadsFail, tokio::io::sink());
+        let (_origin, mut upstream) = tokio::io::duplex(1024);
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            copy_bidirectional_tracked(&mut client, &mut upstream, &stats, &conn),
+        )
+        .await
+        .expect("relay lingered after the client was reset")
+        .unwrap_err();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn splice_delivers_the_answer_of_an_upstream_that_already_reset() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut upstream = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (mut origin, _) = l.accept().await.unwrap();
+        upstream.write_all(b"unread").await.unwrap();
+        origin.write_all(b"413").await.unwrap();
+        origin.readable().await.unwrap();
+        drop(origin);
+
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = TcpStream::connect(front.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (client, _) = front.accept().await.unwrap();
+        app.write_all(b"body").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let stats = StatsRegistry::new();
+        let conn = test_conn(&stats);
+        let (up, down) = PipePair::new_pair().unwrap();
+        assert!(
+            splice_bidirectional_tracked(&client, &upstream, up, down, &stats, &conn)
+                .await
+                .is_err()
+        );
+        drop(client);
+        let mut got = [0u8; 3];
+        app.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"413");
     }
 }

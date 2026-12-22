@@ -13,8 +13,8 @@ use ibbur_proto::stats::ActiveConnection;
 use ibbur_proto::{BoxFuture, ProxyStream, TargetAddr};
 
 use crate::relay::{
-    ConnGuard, ConnLog, InboundRuntime, Planned, TcpPlan, dial_upstream, handle_hijacked_tcp_dns,
-    plan_tcp, track,
+    BROKEN_UPLOAD_LINGER, ConnGuard, ConnLog, InboundRuntime, Planned, TcpPlan, dial_upstream,
+    handle_hijacked_tcp_dns, plan_tcp, track,
 };
 
 const RING_CAP: usize = 64 * 1024;
@@ -99,6 +99,7 @@ struct Flow {
     fin_acked: bool,
     client_fin: bool,
     shut: bool,
+    broken: Option<Instant>,
     dup_acks: u8,
     rto: Duration,
     rto_at: Option<Instant>,
@@ -539,6 +540,7 @@ impl Engine {
                     fin_acked: false,
                     client_fin: false,
                     shut: false,
+                    broken: None,
                     dup_acks: 0,
                     rto: RTO_MIN,
                     rto_at: None,
@@ -583,7 +585,10 @@ impl Engine {
         let mtu = self.mtu;
         let mut gone = Vec::new();
         for (id, f) in self.flows.iter_mut() {
-            if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed()) {
+            if f.stat.as_ref().is_some_and(|(c, _)| c.is_closed())
+                || f.broken
+                    .is_some_and(|t| now.duration_since(t) >= BROKEN_UPLOAD_LINGER)
+            {
                 f.dead = true;
                 self.touched.push(*id);
             }
@@ -823,11 +828,10 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
         }
     }
     let Conn::Open(st) = &mut f.conn else { return };
-    while !f.up.is_empty() {
+    while !f.up.is_empty() && f.broken.is_none() {
         match Pin::new(&mut *st).poll_write(&mut cx, &f.up) {
             Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => {
-                f.dead = true;
-                return;
+                f.broken = Some(Instant::now());
             }
             Poll::Ready(Ok(n)) => {
                 f.up.drain(..n);
@@ -871,12 +875,16 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
                 }
             }
             Poll::Ready(Err(_)) => {
-                f.dead = true;
-                tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
-                return;
+                f.broken.get_or_insert_with(Instant::now);
+                f.out_eof = true;
             }
             Poll::Pending => break,
         }
+    }
+    if f.broken.is_some() && f.out_eof && f.start == f.end {
+        f.dead = true;
+        tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
+        return;
     }
     let win = f.our_win();
     loop {
@@ -916,7 +924,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
         f.rto_at = Some(Instant::now() + f.rto);
     }
     let all_sent = inflight == f.end - f.start;
-    if f.out_eof && all_sent && !f.fin_sent {
+    if f.out_eof && all_sent && !f.fin_sent && f.broken.is_none() {
         tx.send(&f.key, f.snd_nxt, f.rcv_nxt, FIN | ACK, win, &[], &[], mss);
         f.snd_nxt = f.snd_nxt.wrapping_add(1);
         f.fin_sent = true;
@@ -1286,6 +1294,45 @@ mod tests {
         (rt, fixed)
     }
 
+    struct Prepared(Mutex<Option<ProxyStream>>);
+
+    impl ibbur_proto::Outbound for Prepared {
+        fn tag(&self) -> &str {
+            "prepared"
+        }
+        fn kind(&self) -> &'static str {
+            "prepared"
+        }
+        fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            let st = self.0.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(st) })
+        }
+    }
+
+    fn prepared_peer(st: ProxyStream) -> Peer {
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"prepared"}],"route":{"final":"prepared"}}"#,
+        )
+        .unwrap();
+        let ob: ibbur_proto::OutboundRef = Arc::new(Prepared(Mutex::new(Some(st))));
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_entries(vec![(
+                "prepared".into(),
+                ob,
+            )]),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        spawn(rt, "192.0.2.9:80".parse().unwrap())
+    }
+
+    fn broken_upload_peer() -> (Peer, tokio::io::DuplexStream) {
+        let (origin, upstream) = tokio::io::duplex(4096);
+        let st = crate::relay::tests::WritesFail(upstream);
+        (prepared_peer(Box::new(st)), origin)
+    }
+
     async fn within<T>(f: impl std::future::Future<Output = T>) -> T {
         tokio::time::timeout(Duration::from_secs(5), f)
             .await
@@ -1373,6 +1420,53 @@ mod tests {
         let a = peer.until(|g| g.ack == cseq.wrapping_add(3)).await;
         assert_eq!(a.flags & ACK, ACK);
         assert_eq!(within(srv).await.unwrap(), b"abc");
+    }
+
+    #[tokio::test]
+    async fn an_answer_sent_before_the_upload_broke_is_delivered_then_reset() {
+        let (peer, mut origin) = broken_upload_peer();
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::io::AsyncWriteExt::write_all(&mut origin, b"413")
+            .await
+            .unwrap();
+        drop(origin);
+        let d = peer.until(|g| !g.data.is_empty()).await;
+        assert_eq!(
+            (d.data.as_slice(), d.seq, d.flags & RST),
+            (&b"413"[..], sseq, 0)
+        );
+        assert!(peer.recv(Duration::from_millis(100)).await.is_none());
+        let end = sseq.wrapping_add(3);
+        peer.send(cseq.wrapping_add(3), end, ACK, 65535, &[], &[])
+            .await;
+        let r = peer.until(|g| g.flags & RST != 0).await;
+        assert_eq!((r.seq, r.data.len()), (end, 0));
+    }
+
+    #[tokio::test]
+    async fn bytes_read_before_an_upstream_reset_are_sent_before_the_reset() {
+        let down = tokio::io::AsyncReadExt::chain(&b"413"[..], crate::relay::tests::ReadsFail);
+        let peer = prepared_peer(Box::new(tokio::io::join(down, tokio::io::sink())));
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        let d = peer
+            .until(|g| !g.data.is_empty() || g.flags & RST != 0)
+            .await;
+        assert_eq!((d.data.as_slice(), d.flags & RST), (&b"413"[..], 0));
+        let end = sseq.wrapping_add(3);
+        peer.send(cseq.wrapping_add(3), end, ACK, 65535, &[], &[])
+            .await;
+        assert_eq!(peer.until(|g| g.flags & RST != 0).await.seq, end);
+    }
+
+    #[tokio::test]
+    async fn a_broken_upload_resets_the_client_when_the_upstream_stays_silent() {
+        let (peer, _origin) = broken_upload_peer();
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        peer.until(|g| g.flags & RST != 0).await;
     }
 
     #[test]
