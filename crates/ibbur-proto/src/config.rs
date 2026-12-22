@@ -980,6 +980,8 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub tolerance: Option<u16>,
     #[serde(default)]
+    pub interrupt_exist_connections: bool,
+    #[serde(default)]
     pub idle_timeout: Option<String>,
     #[serde(default, deserialize_with = "bandwidth_test_or_empty")]
     pub bandwidth_test: Option<BandwidthTestConfig>,

@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
+use ibbur_proto::stats::StatsRegistry;
 use ibbur_proto::traits::OutboundRef;
 use ibbur_proto::{BoxFuture, L3Channel, Outbound, PacketStream, ProxyStream, TargetAddr};
 
@@ -124,6 +125,13 @@ pub struct SelectorOutbound {
     members: Vec<String>,
     selected: RwLock<String>,
     resolver: Arc<RwLock<HashMap<String, OutboundRef>>>,
+    interrupt: Option<Arc<StatsRegistry>>,
+}
+
+fn interrupt_flows(stats: &Option<Arc<StatsRegistry>>, group: &str, member: &str) {
+    if let Some(stats) = stats {
+        stats.close_where(|c| c.chains.windows(2).any(|w| w[1] == group && w[0] != member));
+    }
 }
 
 impl SelectorOutbound {
@@ -146,7 +154,13 @@ impl SelectorOutbound {
             members,
             selected: RwLock::new(initial),
             resolver,
+            interrupt: None,
         })
+    }
+
+    pub fn with_interrupt(mut self, stats: Option<Arc<StatsRegistry>>) -> Self {
+        self.interrupt = stats;
+        self
     }
 
     fn selected_member_sync(&self) -> Option<OutboundRef> {
@@ -253,6 +267,7 @@ impl Outbound for SelectorOutbound {
             );
         }
         *self.selected.write().unwrap_or_else(|e| e.into_inner()) = member.to_string();
+        interrupt_flows(&self.interrupt, &self.tag, member);
         Ok(())
     }
 }
@@ -352,6 +367,8 @@ impl Priorities {
 
 struct AutoGroupState {
     selected: String,
+    settled: Option<String>,
+    moved: bool,
     delays: HashMap<String, u32>,
     consecutive_failures: HashMap<String, u32>,
 }
@@ -370,6 +387,7 @@ pub struct AutoGroupOutbound {
     state: RwLock<AutoGroupState>,
     reprobe_notify: Arc<Notify>,
     bandwidth: Option<BandwidthTest>,
+    interrupt: Option<Arc<StatsRegistry>>,
 }
 
 impl AutoGroupOutbound {
@@ -403,12 +421,28 @@ impl AutoGroupOutbound {
             history,
             state: RwLock::new(AutoGroupState {
                 selected: initial,
+                settled: None,
+                moved: false,
                 delays: HashMap::new(),
                 consecutive_failures: HashMap::new(),
             }),
             reprobe_notify: Arc::new(Notify::new()),
             bandwidth: None,
+            interrupt: None,
         })
+    }
+
+    pub fn with_interrupt(mut self, stats: Option<Arc<StatsRegistry>>) -> Self {
+        self.interrupt = stats;
+        self
+    }
+
+    fn settle(&self, st: &mut AutoGroupState) {
+        let moved = std::mem::take(&mut st.moved);
+        let before = st.settled.replace(st.selected.clone());
+        if before.is_some_and(|b| moved || b != st.selected) {
+            interrupt_flows(&self.interrupt, &self.tag, &st.selected);
+        }
     }
 
     pub fn with_bandwidth(mut self, b: Option<BandwidthTest>) -> Self {
@@ -467,13 +501,6 @@ impl AutoGroupOutbound {
                 }
                 if let Some(first_alive) = pick {
                     st.selected = first_alive.clone();
-                } else if let Some(least_failed) = self.members.iter().min_by_key(|m| {
-                    st.consecutive_failures
-                        .get(m.as_str())
-                        .copied()
-                        .unwrap_or(0)
-                }) {
-                    st.selected = least_failed.clone();
                 }
             }
             AutoGroupMode::UrlTest { tolerance_ms } => {
@@ -601,6 +628,7 @@ impl AutoGroupOutbound {
                 let prev = st.selected.clone();
                 self.recompute_selected(&mut st, &prio);
                 if st.selected != prev {
+                    st.moved = true;
                     log::info!(
                         "group '{}' failed over from '{}' to '{}' after {} errors",
                         self.tag,
@@ -677,7 +705,14 @@ impl AutoGroupOutbound {
                     }
                 }
             }
+            if st.moved
+                && let Some(settled) = st.settled.clone()
+                && Self::is_member_healthy(&st, &settled)
+            {
+                st.selected = settled;
+            }
             self.recompute_selected(&mut st, &prio);
+            self.settle(&mut st);
             (prev, st.selected.clone())
         };
         if prev_selected != next_selected {
@@ -763,6 +798,9 @@ impl AutoGroupOutbound {
             let mut st = self.state.write().unwrap_or_else(|e| e.into_inner());
             let prev = st.selected.clone();
             self.recompute_selected(&mut st, &prio);
+            if !st.moved {
+                self.settle(&mut st);
+            }
             if st.selected != prev {
                 log::info!(
                     "group '{}' ({}) selected '{}' (was '{}')",
@@ -1325,6 +1363,163 @@ mod tests {
         srv.abort();
     }
 
+    struct Switching {
+        grp: AutoGroupOutbound,
+        alive: [Arc<AtomicBool>; 2],
+        target: TargetAddr,
+        stats: Arc<StatsRegistry>,
+        _srv: JoinHandle<()>,
+    }
+
+    impl Switching {
+        async fn new(mode: AutoGroupMode) -> Self {
+            let (addr, srv) = spawn_http_204_server().await;
+            let alive = [true, true].map(|a| Arc::new(AtomicBool::new(a)));
+            let map = ["a", "b"].iter().zip(&alive).map(|(tag, alive)| {
+                let ob = Arc::new(MockOutbound {
+                    tag: tag.to_string(),
+                    delay_ms: 0,
+                    alive: Arc::clone(alive),
+                    udp: false,
+                    udp_mux: false,
+                });
+                (tag.to_string(), ob as OutboundRef)
+            });
+            let stats = StatsRegistry::new();
+            let grp = AutoGroupOutbound::new(
+                "g".into(),
+                mode,
+                vec!["a".into(), "b".into()],
+                Some(format!("http://{addr}/")),
+                Duration::from_secs(60),
+                2000,
+                Arc::new(RwLock::new(map.collect())),
+                Arc::new(RwLock::new(HashMap::new())),
+            )
+            .unwrap()
+            .with_interrupt(Some(Arc::clone(&stats)));
+            Self {
+                grp,
+                alive,
+                target: TargetAddr::Ip(addr),
+                stats,
+                _srv: srv,
+            }
+        }
+
+        async fn probe(&self, a: bool, b: bool) -> String {
+            self.alive[0].store(a, Ordering::Relaxed);
+            self.alive[1].store(b, Ordering::Relaxed);
+            self.grp.probe_once().await;
+            self.grp.selected().unwrap()
+        }
+
+        fn flow(&self, member: &str) -> Arc<ibbur_proto::stats::ActiveConnection> {
+            crate::registry::flow_via(&self.stats, vec![member.into(), "g".into()])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_pick_closes_old_flows_but_the_first_pick_does_not() {
+        for mode in [
+            AutoGroupMode::Fallback,
+            AutoGroupMode::UrlTest {
+                tolerance_ms: 1_000,
+            },
+        ] {
+            let s = Switching::new(mode).await;
+            let early = s.flow("a");
+            assert_eq!(s.probe(false, true).await, "b");
+            assert!(!early.is_closed());
+            let on_b = s.flow("b");
+            assert_eq!(s.probe(false, true).await, "b");
+            assert!(!on_b.is_closed());
+            assert_eq!(s.probe(true, false).await, "a");
+            assert!(on_b.is_closed());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_with_every_member_dead_stays_where_it_is() {
+        let s = Switching::new(AutoGroupMode::Fallback).await;
+        assert_eq!(s.probe(false, true).await, "b");
+        let on_b = s.flow("b");
+        assert_eq!(s.probe(false, false).await, "b");
+        assert!(!on_b.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_failover_closes_flows_only_after_the_next_probe() {
+        let urltest = AutoGroupMode::UrlTest {
+            tolerance_ms: 1_000,
+        };
+        for (mode, a_is_really_dead) in [
+            (AutoGroupMode::Fallback, false),
+            (AutoGroupMode::Fallback, true),
+            (urltest, false),
+            (urltest, true),
+        ] {
+            let s = Switching::new(mode).await;
+            assert_eq!(s.probe(true, false).await, "a");
+            assert_eq!(s.probe(true, true).await, "a");
+            let on_a = s.flow("a");
+            s.alive[0].store(false, Ordering::Relaxed);
+            for _ in 0..2 {
+                s.grp.dial_tcp(&s.target).await.unwrap();
+            }
+            assert_eq!(s.grp.selected().as_deref(), Some("b"));
+            assert!(!on_a.is_closed());
+            let on_b = s.flow("b");
+            s.probe(!a_is_really_dead, true).await;
+            assert_eq!(
+                [on_a.is_closed(), on_b.is_closed()],
+                [a_is_really_dead, !a_is_really_dead]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failover_stays_when_the_probe_finds_every_member_dead() {
+        let s = Switching::new(AutoGroupMode::Fallback).await;
+        assert_eq!(s.probe(true, true).await, "a");
+        s.alive[0].store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            s.grp.dial_tcp(&s.target).await.unwrap();
+        }
+        let on_b = s.flow("b");
+        assert_eq!(s.probe(false, false).await, "b");
+        assert!(!on_b.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_bandwidth_round_leaves_a_suspected_member_to_the_probe() {
+        let _serial = crate::download::SERIAL.lock().await;
+        let (addr, _) = file_server(16384).await;
+        let mut s = Switching::new(AutoGroupMode::Fallback).await;
+        s.grp.bandwidth = Some(bt(serde_json::json!({"url": format!("http://{addr}/f")})).unwrap());
+        assert_eq!(s.probe(true, true).await, "a");
+        let on_a = s.flow("a");
+        s.alive[0].store(false, Ordering::Relaxed);
+        for _ in 0..2 {
+            s.grp.dial_tcp(&s.target).await.unwrap();
+        }
+        s.grp.bandwidth_round().await;
+        assert_eq!(sampled(&s.grp), [("b".into(), Priority::Passed)]);
+        assert!(!on_a.is_closed());
+        s.probe(false, true).await;
+        assert!(on_a.is_closed());
+    }
+
+    #[tokio::test]
+    async fn flows_older_than_the_first_pick_survive_a_steady_group() {
+        let s = Switching::new(AutoGroupMode::Fallback).await;
+        let early = s.flow("a");
+        for _ in 0..3 {
+            assert_eq!(s.probe(false, true).await, "b");
+            assert!(!early.is_closed());
+        }
+    }
+
     #[tokio::test]
     async fn tcp_only_primary_udp_dial_uses_udp_backup_without_poisoning_selection() {
         let (addr, srv) = spawn_http_204_server().await;
@@ -1705,8 +1900,12 @@ mod tests {
         .with_bandwidth(Some(
             bt(serde_json::json!({"url": format!("http://{addr}/f")})).unwrap(),
         ));
+        let stats = StatsRegistry::new();
+        let g = g.with_interrupt(Some(Arc::clone(&stats)));
+        let on_m2 = crate::registry::flow_via(&stats, vec!["m2".into(), "g".into()]);
         {
             let mut st = g.state.write().unwrap();
+            st.settled = Some("m2".into());
             st.delays = [("m1", 100), ("m2", 5), ("m3", 100), ("m4", 100)]
                 .iter()
                 .map(|(m, d)| (m.to_string(), *d))
@@ -1724,6 +1923,7 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(g.selected().as_deref(), Some("m1"));
+        assert!(on_m2.is_closed());
         g.bandwidth_round().await;
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         assert_eq!(sampled(&g).len(), 4);

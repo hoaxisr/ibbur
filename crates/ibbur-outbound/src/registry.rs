@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use ibbur_proto::TargetAddr;
 use ibbur_proto::cache_file::CacheFile;
 use ibbur_proto::config::{Config, EndpointConfig, OutboundConfig};
+use ibbur_proto::stats::StatsRegistry;
 use ibbur_proto::traits::{
     DomainResolver, EndpointSwapResult, EndpointSwapSpec, OutboundLookup, OutboundRef,
 };
@@ -68,6 +69,7 @@ pub struct OutboundRegistry {
     auto_groups: Vec<Arc<AutoGroupOutbound>>,
     domain_resolver: DomainResolverSlot,
     cache: Option<Arc<CacheFile>>,
+    stats: Arc<StatsRegistry>,
 }
 
 const SELECTED_BUCKET: &str = "selected";
@@ -102,6 +104,7 @@ impl OutboundRegistry {
             auto_groups: Vec::new(),
             domain_resolver: Arc::new(RwLock::new(None)),
             cache: None,
+            stats: StatsRegistry::new(),
         })
     }
 
@@ -238,17 +241,22 @@ impl OutboundRegistry {
         }
 
         // Pass 2: instantiate selector, urltest, and fallback groups
+        let stats = StatsRegistry::new();
         for (i, ob) in outbounds.iter().enumerate() {
-            let mut build_group = || -> Result<()> {
+            let interrupt = ob.interrupt_exist_connections.then(|| Arc::clone(&stats));
+            let build_group = || -> Result<()> {
                 match ob.outbound_type.as_str() {
                     "selector" => {
-                        let grp: OutboundRef = Arc::new(SelectorOutbound::new(
-                            ob.tag.clone(),
-                            "Selector",
-                            ob.outbounds.clone(),
-                            ob.default.clone(),
-                            Arc::clone(&map),
-                        )?);
+                        let grp: OutboundRef = Arc::new(
+                            SelectorOutbound::new(
+                                ob.tag.clone(),
+                                "Selector",
+                                ob.outbounds.clone(),
+                                ob.default.clone(),
+                                Arc::clone(&map),
+                            )?
+                            .with_interrupt(interrupt),
+                        );
                         map.write().unwrap().insert(ob.tag.clone(), grp);
                     }
                     "urltest" | "fallback" => {
@@ -283,7 +291,8 @@ impl OutboundRegistry {
                                     .as_ref()
                                     .map(crate::group::BandwidthTest::from_config)
                                     .transpose()?,
-                            ),
+                            )
+                            .with_interrupt(interrupt),
                         );
                         auto_groups.push(Arc::clone(&grp));
                         map.write()
@@ -331,6 +340,7 @@ impl OutboundRegistry {
             auto_groups,
             domain_resolver,
             cache,
+            stats,
         }))
     }
 
@@ -375,16 +385,6 @@ impl OutboundRegistry {
             .cloned()
     }
 
-    pub fn resolve_chain(&self, tag: &str) -> Vec<String> {
-        let mut chain = vec![tag.to_string()];
-        while chain.len() <= self.order.len()
-            && let Some(next) = self.get(&chain[0]).and_then(|ob| ob.selected())
-        {
-            chain.insert(0, next);
-        }
-        chain
-    }
-
     pub fn select(&self, group_tag: &str, member: &str) -> Result<()> {
         let ob = self
             .get(group_tag)
@@ -398,6 +398,10 @@ impl OutboundRegistry {
             log::error!("store selected: {e}");
         }
         Ok(())
+    }
+
+    pub fn stats(&self) -> Arc<StatsRegistry> {
+        Arc::clone(&self.stats)
     }
 
     pub fn cache_file(&self) -> Option<Arc<CacheFile>> {
@@ -1004,6 +1008,22 @@ pub(crate) fn parse_probe_url(url: &str) -> Result<(bool, String, u16, String)> 
 }
 
 #[cfg(test)]
+pub(crate) fn flow_via(
+    stats: &StatsRegistry,
+    chain: Vec<String>,
+) -> Arc<ibbur_proto::stats::ActiveConnection> {
+    let at = "127.0.0.1:1".parse().unwrap();
+    let meta = ibbur_proto::stats::ConnectionMeta::new(
+        "tcp",
+        "test".into(),
+        at,
+        &TargetAddr::Ip(at),
+        String::new(),
+    );
+    stats.register(meta, chain, "final".into())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream};
@@ -1550,6 +1570,29 @@ mod tests {
         drop(stream);
         http_task.await.unwrap();
         socks_task.await.unwrap();
+    }
+
+    #[test]
+    fn a_selector_switch_closes_its_old_flows_only_when_asked_to() {
+        let cfg = Config::from_json_str(
+            r#"{"outbounds":[
+                {"type":"direct","tag":"a"},{"type":"direct","tag":"b"},
+                {"type":"selector","tag":"cut","outbounds":["a","b"],"interrupt_exist_connections":true},
+                {"type":"selector","tag":"outer","outbounds":["cut"]},
+                {"type":"selector","tag":"keep","outbounds":["a","b"]}]}"#,
+        )
+        .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let flow = |tag: &str| flow_via(&reg.stats(), reg.resolve_chain(tag));
+        let [cut, outer, keep, plain] = ["cut", "outer", "keep", "a"].map(flow);
+        reg.select("cut", "a").unwrap();
+        assert!(!cut.is_closed());
+        reg.select("keep", "b").unwrap();
+        reg.select("cut", "b").unwrap();
+        assert_eq!(
+            [&cut, &outer, &keep, &plain].map(|c| c.is_closed()),
+            [true, true, false, false]
+        );
     }
 
     #[test]

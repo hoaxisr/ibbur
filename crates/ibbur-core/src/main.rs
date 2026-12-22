@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 use ibbur_api::{ClashApiServer, ClashApiState};
 use ibbur_inbound::{DEFAULT_TUN_INTERFACE_NAME, InboundRuntime, start_inbounds};
 use ibbur_outbound::OutboundRegistry;
-use ibbur_proto::{Config, DomainResolver, LogBroadcaster, OutboundLookup, StatsRegistry};
+use ibbur_proto::{Config, DomainResolver, LogBroadcaster, OutboundLookup};
 use ibbur_router::{DnsServer, FakeIpPool, Router};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -1043,7 +1043,7 @@ async fn start_instance(
     cfg.start_http_clients(ibbur_proto::config::deprecated_feature_enabled(
         "MISSING_DOMAIN_RESOLVER",
     ))?;
-    let stats = StatsRegistry::new();
+    let stats = outbounds.stats();
 
     let mut bg_tasks = Vec::new();
     if fakeip_store.is_some() {

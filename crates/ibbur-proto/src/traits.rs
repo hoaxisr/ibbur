@@ -287,6 +287,16 @@ pub async fn with_learning_identity<F: std::future::Future>(
 /// without introducing circular dependencies between `ibbur-router` and `ibbur-outbound`.
 pub trait OutboundLookup: Send + Sync {
     fn get_outbound(&self, tag: &str) -> Option<OutboundRef>;
+
+    fn resolve_chain(&self, tag: &str) -> Vec<String> {
+        let mut chain = vec![tag.to_string()];
+        while let Some(next) = self.get_outbound(&chain[0]).and_then(|ob| ob.selected())
+            && !chain.contains(&next)
+        {
+            chain.insert(0, next);
+        }
+        chain
+    }
 }
 
 /// Pure-Rust DNS resolver interface shared across crates (`ibbur-router::DnsServer` -> `ibbur-outbound`)

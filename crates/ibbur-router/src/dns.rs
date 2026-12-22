@@ -312,6 +312,7 @@ pub(crate) fn inject_edns0_client_subnet(query: &[u8], ecs: &EdnsClientSubnet) -
 
 struct QuicDnsConn {
     epoch: u32,
+    via: Vec<String>,
     _endpoint: quinn::Endpoint,
     conn: quinn::Connection,
     _h3_ctrl: Option<quinn::SendStream>,
@@ -2831,10 +2832,12 @@ fn is_valid_dns_reply(query: &[u8], resp: &[u8]) -> bool {
     resp.len() >= 12 && resp[..2] == query[..2] && (resp[2] & 0x80) != 0
 }
 
+type DetourVia = (OutboundRef, Vec<String>);
+
 fn detour_outbound(
     detour: Option<&str>,
     outbounds: Option<&dyn OutboundLookup>,
-) -> Result<Option<OutboundRef>> {
+) -> Result<Option<DetourVia>> {
     let Some(tag) = detour else {
         return Ok(None);
     };
@@ -2843,7 +2846,7 @@ fn detour_outbound(
     })?;
     lookup
         .get_outbound(tag)
-        .map(Some)
+        .map(|ob| Some((ob, lookup.resolve_chain(tag))))
         .ok_or_else(|| anyhow::anyhow!("DNS detour outbound '{tag}' not found"))
 }
 
@@ -3107,7 +3110,7 @@ fn try_decode_http_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>> {
 
 #[allow(clippy::too_many_arguments)]
 async fn get_or_connect_quic_dns(
-    detour: Option<&OutboundRef>,
+    detour: Option<&DetourVia>,
     target: &TargetAddr,
     server_name: &str,
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
@@ -3118,10 +3121,14 @@ async fn get_or_connect_quic_dns(
     is_h3: bool,
 ) -> Result<Arc<QuicDnsConn>> {
     let dial_epoch = net_epoch.load(AtomicOrdering::Acquire);
+    let via = detour.map(|(_, via)| via.clone()).unwrap_or_default();
     {
         let mut guard = pool.lock().await;
         if let Some(cached) = guard.as_ref() {
-            if cached.epoch == dial_epoch && cached.conn.close_reason().is_none() {
+            if cached.epoch == dial_epoch
+                && cached.via == via
+                && cached.conn.close_reason().is_none()
+            {
                 return Ok(Arc::clone(cached));
             }
             let _ = guard.take();
@@ -3143,7 +3150,7 @@ async fn get_or_connect_quic_dns(
 
     let mut last_err = None;
     for sa in addrs {
-        let endpoint = if let Some(ob) = detour {
+        let endpoint = if let Some((ob, _)) = detour {
             match crate::quic_detour::detour_endpoint(ob, target, sa).await {
                 Ok(ep) => ep,
                 Err(e) => {
@@ -3242,6 +3249,7 @@ async fn get_or_connect_quic_dns(
                 let cur_epoch = net_epoch.load(AtomicOrdering::Acquire);
                 if let Some(existing) = guard.as_ref()
                     && existing.epoch == cur_epoch
+                    && existing.via == via
                     && existing.conn.close_reason().is_none()
                 {
                     conn.close(0u32.into(), b"superseded");
@@ -3249,6 +3257,7 @@ async fn get_or_connect_quic_dns(
                 }
                 let qconn = Arc::new(QuicDnsConn {
                     epoch: dial_epoch,
+                    via,
                     _endpoint: endpoint,
                     conn,
                     _h3_ctrl: h3_ctrl,
@@ -3287,7 +3296,7 @@ enum QuicDnsErr {
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_doq_dns(
-    detour: Option<OutboundRef>,
+    detour: Option<DetourVia>,
     target: &TargetAddr,
     server_name: &str,
     quic_cfg: &Arc<dyn quinn::crypto::ClientConfig>,
@@ -3392,7 +3401,7 @@ async fn forward_doq_dns(
 
 #[allow(clippy::too_many_arguments)]
 async fn forward_doh3_dns(
-    detour: Option<OutboundRef>,
+    detour: Option<DetourVia>,
     target: &TargetAddr,
     host_header: &str,
     server_name: &str,
@@ -6824,6 +6833,7 @@ mod tests {
     struct UdpRelayOb {
         to: SocketAddr,
         seen: Mutex<Vec<TargetAddr>>,
+        picked: Mutex<Option<String>>,
     }
 
     impl Outbound for UdpRelayOb {
@@ -6832,6 +6842,9 @@ mod tests {
         }
         fn kind(&self) -> &'static str {
             "Mock"
+        }
+        fn selected(&self) -> Option<String> {
+            self.picked.lock().unwrap().clone()
         }
         fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
             Box::pin(async { bail!("tcp not expected") })
@@ -6857,8 +6870,14 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn doq_with_a_detour_runs_quic_through_the_detour_outbound() {
+    struct DoqVia {
+        ob: Arc<UdpRelayOb>,
+        srv: DnsServer,
+        port: u16,
+        _lookup: Arc<dyn OutboundLookup>,
+    }
+
+    fn doq_via_detour() -> DoqVia {
         let server = doq_server(b"doq");
         let port = server.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -6882,6 +6901,7 @@ mod tests {
         let ob = Arc::new(UdpRelayOb {
             to: SocketAddr::from(([127, 0, 0, 1], port)),
             seen: Mutex::new(Vec::new()),
+            picked: Mutex::new(None),
         });
         let lookup: Arc<dyn OutboundLookup> = Arc::new(DetLookup(ob.clone()));
         let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
@@ -6898,6 +6918,22 @@ mod tests {
             Some(Arc::downgrade(&lookup)),
         )
         .unwrap();
+        DoqVia {
+            ob,
+            srv,
+            port,
+            _lookup: lookup,
+        }
+    }
+
+    #[tokio::test]
+    async fn doq_with_a_detour_runs_quic_through_the_detour_outbound() {
+        let DoqVia {
+            ob,
+            srv,
+            port,
+            _lookup,
+        } = doq_via_detour();
         let got = answer_of(&srv, "x.test").await;
         assert_eq!(got.map(|(_, a)| a), Some(vec![9, 9, 9, 9]));
         assert!(
@@ -6908,11 +6944,27 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_pooled_doq_connection_is_dropped_when_the_detour_group_switches() {
+        let via = doq_via_detour();
+        let dials_after = async |name: &str| {
+            assert!(answer_of(&via.srv, name).await.is_some());
+            via.ob.seen.lock().unwrap().len()
+        };
+        *via.ob.picked.lock().unwrap() = Some("a".into());
+        assert_eq!(dials_after("one.test").await, 1);
+        assert_eq!(dials_after("two.test").await, 1);
+        *via.ob.picked.lock().unwrap() = Some("b".into());
+        assert_eq!(dials_after("three.test").await, 2);
+        assert_eq!(dials_after("four.test").await, 2);
+    }
+
     #[test]
     fn doq_and_doh3_with_a_detour_are_accepted() {
         let lookup: Arc<dyn OutboundLookup> = Arc::new(DetLookup(Arc::new(UdpRelayOb {
             to: "127.0.0.1:1".parse().unwrap(),
             seen: Mutex::new(Vec::new()),
+            picked: Mutex::new(None),
         })));
         for server in [
             serde_json::json!({"type": "h3", "tag": "h", "server": "192.0.2.7", "detour": "det"}),
