@@ -11,12 +11,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 use ibbur_proto::config::{InboundConfig, InboundUser};
-use ibbur_proto::{LogId, Network, TargetAddr};
-use ibbur_router::{MatchContext, Resume, RouteAction, RouteStep};
+use ibbur_proto::{LogId, TargetAddr};
+use ibbur_router::RouteAction;
 
 use crate::relay::{
-    InboundRuntime, dial_target, log_decision, log_inbound, normalize_sockaddr, open_udp,
-    parse_listen_addr, relay_tcp, route_udp, user_label,
+    InboundRuntime, dial_target, log_decision, normalize_sockaddr, open_udp, parse_listen_addr,
+    relay_socks_connect, route_udp, user_label,
 };
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -103,43 +103,13 @@ pub async fn handle_socks5_stream(
 
     match cmd {
         0x01 => {
-            let step = rt.router.route_from(
-                &MatchContext {
-                    inbound: cfg.tag.clone(),
-                    network: Network::Tcp,
-                    source_ip: Some(peer.ip()),
-                    target: target.clone(),
-                    protocol: None,
-                    sniffed_domain: None,
-                    client: None,
-                    auth_user: user.clone(),
-                },
-                Resume::default(),
-            );
-            if let RouteStep::Done(d) = &step
-                && d.action == RouteAction::Reject
-            {
-                LogId::new().sync_scope(|| {
-                    let user = user.as_deref();
-                    log_inbound(&cfg.inbound_type, &cfg.tag, peer, &target, user);
-                    log_decision(d);
-                });
-                let _ = stream
-                    .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                    .await;
-                return Ok(());
-            }
-            stream
-                .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-            relay_tcp(
+            relay_socks_connect(
                 rt,
                 &cfg.tag,
                 &cfg.inbound_type,
                 peer,
                 stream,
                 target,
-                None,
                 user.as_deref(),
             )
             .await
@@ -625,7 +595,7 @@ mod tests {
             .unwrap();
         let mut r = [0u8; 12];
         c.read_exact(&mut r).await.unwrap();
-        assert_eq!(r[3], 2);
+        assert_eq!(r[3], 1);
         let lines: Vec<String> = crate::relay::tests::logged(log::Level::Info, "[rej-log]")
             .iter()
             .filter_map(|m| crate::relay::tests::split_prefix(m).map(|(_, r)| r.to_string()))
@@ -642,35 +612,69 @@ mod tests {
         );
     }
 
-    async fn connect_reply(rules: &str) -> u8 {
+    struct Replied {
+        code: u8,
+        bind: SocketAddr,
+        inbound: SocketAddr,
+        client: TcpStream,
+    }
+
+    fn bound_but_deaf() -> tokio::net::TcpSocket {
+        let s = tokio::net::TcpSocket::new_v4().unwrap();
+        s.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        s
+    }
+
+    async fn connect_reply(rules: &str, to: SocketAddr) -> Replied {
         let cfg: InboundConfig =
             serde_json::from_str(r#"{"type":"socks","tag":"s","listen_port":1}"#).unwrap();
+        let deaf = bound_but_deaf();
+        let gone = deaf.local_addr().unwrap().port();
         let ac = ibbur_proto::Config::from_json_str(&format!(
-            r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":[{rules}{{"domain_suffix":["allowed.test"],"outbound":"direct"}},{{"action":"reject"}}]}}}}"#
+            r#"{{"outbounds":[
+                {{"type":"direct","tag":"direct"}},{{"type":"block","tag":"block"}},
+                {{"type":"http","tag":"gone","server":"127.0.0.1","server_port":{gone}}}],
+                "route":{{"rules":[{rules}]}}}}"#
         ))
         .unwrap();
         let rt = Arc::new(InboundRuntime {
             router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
             outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
-            dns: None,
+            dns: Some(Arc::new(
+                ibbur_router::DnsServer::from_config(&Default::default(), None, None).unwrap(),
+            )),
             stats: ibbur_proto::StatsRegistry::new(),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let inbound = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (s, peer) = listener.accept().await.unwrap();
             let _ = handle_socks5_stream(s, peer, &cfg, rt, false).await;
         });
-        let mut ctrl = TcpStream::connect(addr).await.unwrap();
-        ctrl.write_all(&[5, 1, 0]).await.unwrap();
-        let mut b = [0u8; 2];
-        ctrl.read_exact(&mut b).await.unwrap();
-        ctrl.write_all(&[5, 1, 0, 1, 127, 0, 0, 1, 0, 9])
-            .await
-            .unwrap();
-        let mut r = [0u8; 10];
-        ctrl.read_exact(&mut r).await.unwrap();
-        r[1]
+        let mut client = TcpStream::connect(inbound).await.unwrap();
+        let mut hello = vec![5, 1, 0, 5, 1, 0];
+        TargetAddr::Ip(to).encode_socks5(&mut hello).unwrap();
+        client.write_all(&hello).await.unwrap();
+        let mut r = [0u8; 12];
+        client.read_exact(&mut r).await.unwrap();
+        assert_eq!((&r[..3], &r[4..6]), (&[5, 0, 5][..], &[0, 1][..]));
+        Replied {
+            code: r[3],
+            bind: SocketAddr::from(([r[6], r[7], r[8], r[9]], u16::from_be_bytes([r[10], r[11]]))),
+            inbound,
+            client,
+        }
+    }
+
+    async fn ping_pong(client: &mut TcpStream, origin: tokio::net::TcpListener) -> SocketAddr {
+        client.write_all(b"ping").await.unwrap();
+        let (mut s, from) = origin.accept().await.unwrap();
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await.unwrap();
+        s.write_all(&b).await.unwrap();
+        client.read_exact(&mut b).await.unwrap();
+        assert_eq!(&b, b"ping");
+        from
     }
 
     async fn udp_reached_as(user: &str) -> bool {
@@ -723,9 +727,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_is_answered_before_a_sniff_can_change_a_reject() {
-        assert_eq!(connect_reply(r#"{"action":"sniff"},"#).await, 0x00);
-        assert_eq!(connect_reply("").await, 0x02);
+    async fn connect_says_why_it_failed() {
+        let deaf = bound_but_deaf();
+        let refused = deaf.local_addr().unwrap();
+        let unreachable = "255.255.255.255:80".parse().unwrap();
+        for (rules, to, code) in [
+            (r#"{"action":"reject"}"#, refused, 1),
+            (r#"{"outbound":"block"}"#, refused, 2),
+            (r#"{"outbound":"direct"}"#, unreachable, 3),
+            (r#"{"outbound":"direct"}"#, refused, 5),
+            (r#"{"outbound":"gone"}"#, unreachable, 5),
+        ] {
+            let mut r = connect_reply(rules, to).await;
+            assert_eq!((r.code, r.bind), (code, ([0; 4], 0).into()), "{rules} {to}");
+            assert_eq!(r.client.read(&mut [0u8; 1]).await.unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn a_dial_error_keeps_its_socks_code_under_context() {
+        for (errno, code) in [
+            (libc::EPERM, 2),
+            (libc::ENETUNREACH, 3),
+            (libc::EHOSTUNREACH, 4),
+            (libc::ECONNREFUSED, 5),
+            (libc::ETIMEDOUT, 1),
+            (libc::EACCES, 1),
+        ] {
+            let e = anyhow::Error::from(std::io::Error::from_raw_os_error(errno));
+            assert_eq!(crate::relay::socks_code(&e.context("dial")), code);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_is_answered_with_the_upstream_socket_address() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = origin.local_addr().unwrap();
+        let mut r = connect_reply(r#"{"outbound":"direct"}"#, to).await;
+        assert_eq!(r.code, 0);
+        assert_eq!(ping_pong(&mut r.client, origin).await, r.bind);
+    }
+
+    #[tokio::test]
+    async fn connect_to_a_hijacked_resolver_is_answered_at_once() {
+        let r = connect_reply(
+            r#"{"action":"hijack-dns"}"#,
+            "192.0.2.1:53".parse().unwrap(),
+        )
+        .await;
+        assert_eq!((r.code, r.bind), (0, r.inbound));
+    }
+
+    #[tokio::test]
+    async fn connect_is_answered_before_a_sniff_reads_the_client() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = origin.local_addr().unwrap();
+        let sniff = r#"{"action":"sniff","timeout":"100ms"}"#;
+        let r = connect_reply(&format!(r#"{sniff},{{"action":"reject"}}"#), to).await;
+        assert_eq!((r.code, r.bind), (0, r.inbound));
+        let mut r = connect_reply(&format!(r#"{sniff},{{"outbound":"direct"}}"#), to).await;
+        assert_eq!((r.code, r.bind), (0, r.inbound));
+        ping_pong(&mut r.client, origin).await;
     }
 
     #[tokio::test]

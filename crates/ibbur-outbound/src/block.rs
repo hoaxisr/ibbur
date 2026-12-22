@@ -1,5 +1,3 @@
-use anyhow::bail;
-
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 pub struct BlockOutbound {
@@ -11,6 +9,17 @@ impl BlockOutbound {
         Self { tag }
     }
 }
+
+#[derive(Debug)]
+pub struct Blocked;
+
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("operation not permitted")
+    }
+}
+
+impl std::error::Error for Blocked {}
 
 impl Outbound for BlockOutbound {
     fn tag(&self) -> &str {
@@ -29,13 +38,13 @@ impl Outbound for BlockOutbound {
         &'a self,
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, anyhow::Result<ProxyStream>> {
-        Box::pin(async move { bail!("operation not permitted") })
+        Box::pin(async move { Err(Blocked.into()) })
     }
 
     fn dial_udp<'a>(
         &'a self,
         _target: &'a TargetAddr,
     ) -> BoxFuture<'a, anyhow::Result<Box<dyn PacketStream>>> {
-        Box::pin(async move { bail!("operation not permitted") })
+        Box::pin(async move { Err(Blocked.into()) })
     }
 }

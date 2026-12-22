@@ -16,7 +16,9 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use ibbur_outbound::OutboundRegistry;
+use ibbur_outbound::block::Blocked;
 use ibbur_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
+use ibbur_proto::traits::OutboundLookup;
 use ibbur_proto::{LogId, Network, PacketStream, ProxyStream, TargetAddr};
 use ibbur_router::{DnsServer, MatchContext, RouteAction, RouteDecision, RouteStep, Router};
 
@@ -505,8 +507,70 @@ where
             target,
             initial_data,
             auth_user,
+            None,
         ))
         .await
+}
+
+pub(crate) async fn relay_socks_connect(
+    rt: Arc<InboundRuntime>,
+    inbound_tag: &str,
+    inbound_type: &str,
+    peer_addr: SocketAddr,
+    client: TcpStream,
+    target: TargetAddr,
+    auth_user: Option<&str>,
+) -> Result<()> {
+    let unanswered = Some(client.local_addr()?);
+    LogId::new()
+        .scope(route_and_relay_tcp(
+            rt,
+            inbound_tag,
+            inbound_type,
+            peer_addr,
+            client,
+            target,
+            None,
+            auth_user,
+            unanswered,
+        ))
+        .await
+}
+
+async fn answer_socks<S: AsyncWrite + Unpin>(
+    client: &mut S,
+    unanswered: &mut Option<SocketAddr>,
+    result: Result<Option<SocketAddr>, u8>,
+) -> io::Result<()> {
+    let Some(local) = unanswered.take() else {
+        return Ok(());
+    };
+    let (code, bind) = match result {
+        Ok(bind) => (0, normalize_sockaddr(bind.unwrap_or(local))),
+        Err(code) => (code, SocketAddr::from(([0; 4], 0))),
+    };
+    let mut reply = vec![5, code, 0];
+    TargetAddr::Ip(bind)
+        .encode_socks5(&mut reply)
+        .map_err(io::Error::other)?;
+    client.write_all(&reply).await
+}
+
+const SOCKS_FAILURE: u8 = 1;
+
+pub(crate) fn socks_code(err: &anyhow::Error) -> u8 {
+    if err.chain().any(|e| e.is::<Blocked>()) {
+        return 2;
+    }
+    let errno =
+        |e: &(dyn std::error::Error + 'static)| e.downcast_ref::<io::Error>()?.raw_os_error();
+    match err.chain().find_map(errno) {
+        Some(libc::EPERM) => 2,
+        Some(libc::ENETUNREACH) => 3,
+        Some(libc::EHOSTUNREACH) => 4,
+        Some(libc::ECONNREFUSED) => 5,
+        _ => SOCKS_FAILURE,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -519,6 +583,7 @@ async fn route_and_relay_tcp<S>(
     target: TargetAddr,
     initial_data: Option<Vec<u8>>,
     auth_user: Option<&str>,
+    mut unanswered: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -540,6 +605,7 @@ where
         )? {
             Planned::Ready(p) => break p,
             Planned::Wait(limit) => {
+                answer_socks(&mut client, &mut unanswered, Ok(None)).await?;
                 let mut chunk = [0u8; 4096];
                 match tokio::time::timeout_at(started + limit, client.read(&mut chunk)).await {
                     Ok(Ok(n)) if n > 0 => {
@@ -552,8 +618,14 @@ where
         }
     };
     match plan {
-        TcpPlan::Reject => Ok(()),
-        TcpPlan::Dns(dns) => handle_hijacked_tcp_dns(client, pre_buf, &dns, peer_addr.ip()).await,
+        TcpPlan::Reject => {
+            answer_socks(&mut client, &mut unanswered, Err(SOCKS_FAILURE)).await?;
+            Ok(())
+        }
+        TcpPlan::Dns(dns) => {
+            answer_socks(&mut client, &mut unanswered, Ok(None)).await?;
+            handle_hijacked_tcp_dns(client, pre_buf, &dns, peer_addr.ip()).await
+        }
         TcpPlan::Dial(dial) => {
             relay_tcp_inner(
                 rt,
@@ -563,12 +635,14 @@ where
                 client,
                 *dial,
                 pre_buf,
+                unanswered,
             )
             .await
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_tcp_inner<S>(
     rt: Arc<InboundRuntime>,
     inbound_tag: &str,
@@ -577,6 +651,7 @@ async fn relay_tcp_inner<S>(
     mut client: S,
     dial: TcpDial,
     mut pre_buf: Vec<u8>,
+    mut unanswered: Option<SocketAddr>,
 ) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -592,8 +667,17 @@ where
     );
     let mut upstream: ProxyStream = tokio::select! {
         _ = conn.wait_closed() => return Ok(()),
-        res = dial_upstream(&rt, &dial) => res?,
+        res = dial_upstream(&rt, &dial) => match res {
+            Ok(upstream) => upstream,
+            Err(e) => {
+                answer_socks(&mut client, &mut unanswered, Err(socks_code(&e))).await?;
+                return Err(e);
+            }
+        },
     };
+    let bind = (*upstream).as_any().downcast_ref::<TcpStream>();
+    let bind = bind.and_then(|s| s.local_addr().ok());
+    answer_socks(&mut client, &mut unanswered, Ok(bind)).await?;
 
     // Fast path on Linux: when both sides are raw TCP sockets (direct / AWG bind_interface),
     // skip the 50ms proxy-header bundling wait when `pre_buf` is empty and use in-kernel
