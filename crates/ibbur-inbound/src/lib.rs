@@ -1,7 +1,9 @@
 mod frag;
+mod http1;
 pub mod http_proxy;
 pub mod l3_nat;
 pub mod manager;
+mod pipe;
 pub mod redirect;
 pub mod relay;
 mod sniff;

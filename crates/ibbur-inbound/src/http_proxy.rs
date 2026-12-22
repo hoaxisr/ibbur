@@ -1,23 +1,14 @@
-use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll, Waker};
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use base64::Engine;
-use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use anyhow::{Context, Result};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
-use ibbur_proto::TargetAddr;
-use ibbur_proto::config::{InboundConfig, InboundUser};
+use ibbur_proto::config::InboundConfig;
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr};
 use crate::socks::handle_socks5_stream;
-
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub async fn run_http_or_mixed_inbound(
     cfg: InboundConfig,
@@ -74,644 +65,30 @@ async fn handle_mixed_stream(
     rt: Arc<InboundRuntime>,
 ) -> Result<()> {
     let mut first = [0u8; 1];
-    match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.read_exact(&mut first)).await {
-        Ok(Ok(_)) if first[0] == 0x05 => handle_socks5_stream(stream, peer, cfg, rt, true).await,
-        Ok(Ok(_)) => handle_http_stream(stream, peer, cfg, rt, Some(first[0])).await,
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(anyhow::anyhow!("mixed inbound handshake timeout")),
+    stream.read_exact(&mut first).await?;
+    if first[0] == 0x05 {
+        handle_socks5_stream(stream, peer, cfg, rt, true).await
+    } else {
+        handle_http_stream(stream, peer, cfg, rt, Some(first[0])).await
     }
-}
-
-/// Constant-time HTTP `Proxy-Authorization: Basic <b64>` validator (C1).
-pub(crate) fn http_proxy_user<'a>(
-    auth_header: Option<&str>,
-    users: &'a [InboundUser],
-) -> Option<&'a str> {
-    let mut parts = auth_header?.split_whitespace();
-    let scheme = parts.next()?;
-    let token = parts.next()?;
-    if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
-    }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(token.trim())
-        .ok()?;
-    let cred = std::str::from_utf8(&decoded).ok()?;
-    let (user, pass) = cred.split_once(':')?;
-    let ub = user.as_bytes();
-    let pb = pass.as_bytes();
-    users
-        .iter()
-        .find(|u| {
-            let eu = u.username.as_bytes();
-            let ep = u.password.as_bytes();
-            ub.len() == eu.len() && pb.len() == ep.len() && bool::from(ub.ct_eq(eu) & pb.ct_eq(ep))
-        })
-        .map(|u| u.username.as_str())
 }
 
 async fn handle_http_stream(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: SocketAddr,
     cfg: &InboundConfig,
     rt: Arc<InboundRuntime>,
     first_byte: Option<u8>,
 ) -> Result<()> {
-    let mut header_buf = Vec::with_capacity(2048);
-    if let Some(b) = first_byte {
-        header_buf.push(b);
-    }
-
-    let header_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        loop {
-            if let Some(pos) = find_crlf_crlf(&header_buf) {
-                return Ok::<usize, anyhow::Error>(pos);
-            }
-            if header_buf.len() > 16_384 {
-                bail!("HTTP request header too large");
-            }
-            let mut tmp = [0u8; 2048];
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                bail!("EOF before HTTP headers complete");
-            }
-            header_buf.extend_from_slice(&tmp[..n]);
-        }
-    })
-    .await
-    .context("HTTP proxy handshake timeout")??;
-
-    let head_bytes = &header_buf[..header_end];
-    let leftover = header_buf[header_end + 4..].to_vec();
-    let head_str = std::str::from_utf8(head_bytes).context("invalid UTF-8 HTTP header")?;
-    if !validate_http_head_lines(head_str) {
-        let _ = stream
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        bail!("malformed HTTP header lines (bare CR/LF or invalid header name)");
-    }
-    let mut lines = head_str.split("\r\n");
-    let request_line = lines
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("empty HTTP request"))?;
-
-    // C1: Enforce Proxy-Authorization when `users` is configured on HTTP or Mixed inbound.
-    let mut user = None;
-    if !cfg.users.is_empty() {
-        let mut proxy_auth: Option<&str> = None;
-        for line in head_str.split("\r\n").skip(1) {
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("proxy-authorization")
-            {
-                proxy_auth = Some(v.trim());
-                break;
-            }
-        }
-        user = http_proxy_user(proxy_auth, &cfg.users);
-        if user.is_none() {
-            let _ = stream
-                .write_all(
-                    b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                      Proxy-Authenticate: Basic realm=\"ibbur\"\r\n\
-                      Content-Length: 0\r\n\
-                      Connection: close\r\n\r\n",
-                )
-                .await;
-            bail!("HTTP proxy authentication failed");
-        }
-    }
-
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target_str = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("HTTP/1.1");
-
-    if method.eq_ignore_ascii_case("CONNECT") {
-        let target = TargetAddr::parse_host_port(target_str)
-            .unwrap_or_else(|_| TargetAddr::from_host_port(target_str, 443));
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        let init = if leftover.is_empty() {
-            None
-        } else {
-            Some(leftover)
-        };
-        return relay_tcp(
-            rt,
-            &cfg.tag,
-            &cfg.inbound_type,
-            peer,
-            stream,
-            target,
-            init,
-            user,
-        )
-        .await;
-    }
-
-    let (host_port, origin_path) = if let Some(rest) = target_str.strip_prefix("http://") {
-        match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
-        }
-    } else {
-        let mut host_hdr = "";
-        for line in head_str.split("\r\n").skip(1) {
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("host")
-            {
-                host_hdr = v.trim();
-                break;
-            }
-        }
-        (host_hdr, target_str)
-    };
-
-    if host_port.is_empty() {
-        let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await;
-        bail!("HTTP proxy request missing host");
-    }
-
-    let target = TargetAddr::parse_host_port(host_port)
-        .unwrap_or_else(|_| TargetAddr::from_host_port(host_port, 80));
-
-    let Ok((rebuilt, body_mode)) =
-        rebuild_plain_http_request(method, origin_path, version, head_str, &leftover)
-    else {
-        let _ = stream
-            .write_all(
-                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        bail!("ambiguous or invalid HTTP proxy request framing");
-    };
-
-    // M5 + H2: Enforce strict single-request body framing (both Content-Length and chunked)
-    // and wake `up_fut` immediately on origin response EOF so keep-alive / pipelined follow-up
-    // requests (and Proxy-Authorization headers) can NEVER leak to the origin server.
-    let guarded = SingleHttpReqStream {
-        inner: stream,
-        body_mode,
-        resp_done: false,
-        read_waker: None,
-    };
-
-    relay_tcp(
-        rt,
-        &cfg.tag,
-        &cfg.inbound_type,
-        peer,
-        guarded,
-        target,
-        Some(rebuilt),
-        user,
-    )
-    .await
-}
-
-/// Validates RFC 9112 §5.1 HTTP header syntax: no bare `\r`/`\n` inside `\r\n`-delimited lines,
-/// and no whitespace or control characters in header field names (preventing request smuggling).
-fn validate_http_head_lines(head_str: &str) -> bool {
-    let mut lines = head_str.split("\r\n");
-    let Some(req_line) = lines.next() else {
-        return false;
-    };
-    if req_line.is_empty() || req_line.contains(['\r', '\n']) {
-        return false;
-    }
-    for line in lines {
-        if line.contains(['\r', '\n']) {
-            return false;
-        }
-        let Some((name, _)) = line.split_once(':') else {
-            return false;
-        };
-        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
-            return false;
-        }
-    }
-    true
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ReqBodyMode {
-    Tunnel,
-    Fixed(u64),
-    Chunked(ChunkedTracker),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ChunkedState {
-    SizeLine,
-    Data(u64),
-    DataCr,
-    DataLf,
-    Trailers { at_line_start: bool, saw_cr: bool },
-    Done,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct ChunkedTracker {
-    state: ChunkedState,
-    line_buf: Vec<u8>,
-}
-
-impl ChunkedTracker {
-    fn new() -> Self {
-        Self {
-            state: ChunkedState::SizeLine,
-            line_buf: Vec::new(),
-        }
-    }
-
-    /// Consumes bytes belonging to a single HTTP/1.1 chunked body and returns
-    /// `(bytes_consumed_for_this_body, body_complete)`. Any bytes after `consumed` belong to a
-    /// pipelined follow-up request and MUST NOT be forwarded to the first origin.
-    fn feed(&mut self, data: &[u8]) -> io::Result<(usize, bool)> {
-        let mut i = 0;
-        while i < data.len() {
-            match self.state {
-                ChunkedState::Done => return Ok((i, true)),
-                ChunkedState::SizeLine => {
-                    let b = data[i];
-                    i += 1;
-                    if b == b'\n' {
-                        if self.line_buf.last() != Some(&b'\r') {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "bare LF in chunk size line",
-                            ));
-                        }
-                        self.line_buf.pop();
-                        let line = std::str::from_utf8(&self.line_buf).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 chunk size")
-                        })?;
-                        // L1: RFC 9112 §7.1 `chunk-size = 1*HEXDIG` (no leading whitespace, no +/- sign)
-                        let hex_part = match line.split_once(';') {
-                            Some((sz_s, _)) => sz_s.trim_end_matches([' ', '\t']),
-                            None => line,
-                        };
-                        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "invalid chunk size syntax",
-                            ));
-                        }
-                        let sz = u64::from_str_radix(hex_part, 16).map_err(|_| {
-                            io::Error::new(io::ErrorKind::InvalidData, "invalid hex chunk size")
-                        })?;
-                        self.line_buf.clear();
-                        if sz == 0 {
-                            self.state = ChunkedState::Trailers {
-                                at_line_start: true,
-                                saw_cr: false,
-                            };
-                        } else {
-                            self.state = ChunkedState::Data(sz);
-                        }
-                    } else {
-                        if self.line_buf.len() >= 1024 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "chunk size line too long",
-                            ));
-                        }
-                        self.line_buf.push(b);
-                    }
-                }
-                ChunkedState::Data(rem) => {
-                    let avail = (data.len() - i) as u64;
-                    let take = rem.min(avail) as usize;
-                    i += take;
-                    let left = rem - take as u64;
-                    self.state = if left == 0 {
-                        ChunkedState::DataCr
-                    } else {
-                        ChunkedState::Data(left)
-                    };
-                }
-                ChunkedState::DataCr => {
-                    if data[i] != b'\r' {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "expected CR after chunk data",
-                        ));
-                    }
-                    i += 1;
-                    self.state = ChunkedState::DataLf;
-                }
-                ChunkedState::DataLf => {
-                    if data[i] != b'\n' {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "expected LF after chunk data",
-                        ));
-                    }
-                    i += 1;
-                    self.state = ChunkedState::SizeLine;
-                }
-                ChunkedState::Trailers {
-                    at_line_start,
-                    saw_cr,
-                } => {
-                    let b = data[i];
-                    i += 1;
-                    if saw_cr {
-                        if b != b'\n' {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "bare CR in chunk trailers",
-                            ));
-                        }
-                        if at_line_start {
-                            self.state = ChunkedState::Done;
-                            return Ok((i, true));
-                        }
-                        self.state = ChunkedState::Trailers {
-                            at_line_start: true,
-                            saw_cr: false,
-                        };
-                    } else if b == b'\r' {
-                        self.state = ChunkedState::Trailers {
-                            at_line_start,
-                            saw_cr: true,
-                        };
-                    } else if b == b'\n' {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "bare LF in chunk trailers",
-                        ));
-                    } else {
-                        self.state = ChunkedState::Trailers {
-                            at_line_start: false,
-                            saw_cr: false,
-                        };
-                    }
-                }
-            }
-        }
-        Ok((i, matches!(self.state, ChunkedState::Done)))
-    }
-}
-
-/// Rewrites a plain HTTP proxy request for forwarding to the origin server:
-/// strips `Proxy-*`, `Connection`, `Keep-Alive`, and any hop-by-hop headers named in `Connection`,
-/// appends `Connection: close` (unless a valid `Connection: Upgrade` + `Upgrade` is requested),
-/// and returns the exact body framing tracker.
-fn rebuild_plain_http_request(
-    method: &str,
-    origin_path: &str,
-    version: &str,
-    head_str: &str,
-    leftover: &[u8],
-) -> Result<(Vec<u8>, ReqBodyMode)> {
-    if !validate_http_head_lines(head_str) {
-        bail!("malformed HTTP header lines");
-    }
-
-    let mut hop_headers: Vec<String> = Vec::new();
-    let mut conn_has_upgrade = false;
-    let mut has_upgrade_hdr = false;
-    let mut te_codings: Vec<String> = Vec::new();
-    let mut content_length: Option<u64> = None;
-
-    for line in head_str.split("\r\n").skip(1) {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            let val = v.trim();
-            if key.eq_ignore_ascii_case("connection") {
-                for tok in val.split(',') {
-                    let t = tok.trim().to_ascii_lowercase();
-                    if t == "upgrade" {
-                        conn_has_upgrade = true;
-                    } else if matches!(t.as_str(), "content-length" | "transfer-encoding" | "host")
-                    {
-                        // M1: Never allow Connection to strip end-to-end framing or routing headers.
-                        bail!("Connection header cannot nominate end-to-end header '{t}'");
-                    } else if !t.is_empty() {
-                        hop_headers.push(t);
-                    }
-                }
-            } else if key.eq_ignore_ascii_case("upgrade") && !val.is_empty() {
-                has_upgrade_hdr = true;
-            } else if key.eq_ignore_ascii_case("transfer-encoding") {
-                // M2: Collect every transfer-coding across all TE headers in strict order.
-                for tok in val.split(',') {
-                    let t = tok.trim().to_ascii_lowercase();
-                    if t.is_empty() {
-                        bail!("empty transfer-coding in Transfer-Encoding header");
-                    }
-                    te_codings.push(t);
-                }
-            } else if key.eq_ignore_ascii_case("content-length") {
-                // L1: RFC 9110 §8.6 `Content-Length = 1*DIGIT` (no leading `+` sign).
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    bail!("invalid Content-Length header");
-                }
-                let parsed = val
-                    .parse::<u64>()
-                    .context("invalid Content-Length header")?;
-                if let Some(prev) = content_length
-                    && prev != parsed
-                {
-                    bail!("conflicting Content-Length headers");
-                }
-                content_length = Some(parsed);
-            }
-        }
-    }
-    let has_transfer_encoding = !te_codings.is_empty();
-    if has_transfer_encoding && content_length.is_some() {
-        bail!("conflicting Transfer-Encoding and Content-Length");
-    }
-    if has_transfer_encoding {
-        let chunked_count = te_codings
-            .iter()
-            .filter(|t| t.as_str() == "chunked")
-            .count();
-        if chunked_count != 1 || te_codings.last().map(|s| s.as_str()) != Some("chunked") {
-            bail!("Transfer-Encoding must end with a single 'chunked' coding");
-        }
-    }
-    let is_upgrade = conn_has_upgrade && has_upgrade_hdr;
-
-    let mut rebuilt = Vec::with_capacity(head_str.len() + leftover.len() + 32);
-    rebuilt.extend_from_slice(format!("{method} {origin_path} {version}\r\n").as_bytes());
-    for line in head_str.split("\r\n").skip(1) {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((k, _)) = line.split_once(':') {
-            let key = k.trim();
-            let protected = key.eq_ignore_ascii_case("content-length")
-                || key.eq_ignore_ascii_case("transfer-encoding")
-                || key.eq_ignore_ascii_case("host")
-                || (is_upgrade && key.eq_ignore_ascii_case("upgrade"));
-            if !protected
-                && (key.eq_ignore_ascii_case("proxy-connection")
-                    || key.eq_ignore_ascii_case("proxy-authorization")
-                    || key.eq_ignore_ascii_case("keep-alive")
-                    || (!is_upgrade && key.eq_ignore_ascii_case("connection"))
-                    || hop_headers.iter().any(|h| key.eq_ignore_ascii_case(h)))
-            {
-                continue;
-            }
-        }
-        rebuilt.extend_from_slice(line.as_bytes());
-        rebuilt.extend_from_slice(b"\r\n");
-    }
-    if !is_upgrade {
-        rebuilt.extend_from_slice(b"Connection: close\r\n");
-    }
-    rebuilt.extend_from_slice(b"\r\n");
-
-    let body_mode = if is_upgrade {
-        rebuilt.extend_from_slice(leftover);
-        ReqBodyMode::Tunnel
-    } else if has_transfer_encoding {
-        let mut tracker = ChunkedTracker::new();
-        let (consumed, done) = tracker.feed(leftover)?;
-        rebuilt.extend_from_slice(&leftover[..consumed]);
-        if done {
-            ReqBodyMode::Fixed(0)
-        } else {
-            ReqBodyMode::Chunked(tracker)
-        }
-    } else if let Some(cl) = content_length {
-        // M3: Take min in u64 before narrowing to usize (safe on 32-bit MIPS when cl >= 4 GiB).
-        let take = cl.min(leftover.len() as u64) as usize;
-        rebuilt.extend_from_slice(&leftover[..take]);
-        ReqBodyMode::Fixed(cl - take as u64)
-    } else {
-        // No body declared: discard any pipelined bytes so follow-up requests never leak.
-        ReqBodyMode::Fixed(0)
-    };
-
-    Ok((rebuilt, body_mode))
-}
-
-struct SingleHttpReqStream {
-    inner: TcpStream,
-    body_mode: ReqBodyMode,
-    resp_done: bool,
-    read_waker: Option<Waker>,
-}
-
-impl AsyncRead for SingleHttpReqStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let this = self.as_mut().get_mut();
-        if this.resp_done {
-            return Poll::Ready(Ok(()));
-        }
-        match &mut this.body_mode {
-            ReqBodyMode::Tunnel => {
-                this.read_waker = Some(cx.waker().clone());
-                Pin::new(&mut this.inner).poll_read(cx, buf)
-            }
-            ReqBodyMode::Fixed(0) => {
-                // Drain/discard any pipelined client bytes to detect client disconnect without
-                // ever forwarding a second request to the origin; wake immediately on response EOF.
-                this.read_waker = Some(cx.waker().clone());
-                let mut discard = [0u8; 256];
-                loop {
-                    let mut dbuf = ReadBuf::new(&mut discard);
-                    match Pin::new(&mut this.inner).poll_read(cx, &mut dbuf) {
-                        Poll::Pending => return Poll::Pending,
-                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(())) => {
-                            if dbuf.filled().is_empty() {
-                                return Poll::Ready(Ok(()));
-                            }
-                        }
-                    }
-                }
-            }
-            ReqBodyMode::Fixed(rem) => {
-                this.read_waker = Some(cx.waker().clone());
-                let limit = (*rem).min(buf.remaining() as u64) as usize;
-                let dst = buf.initialize_unfilled_to(limit);
-                let mut sub = ReadBuf::new(dst);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        let n = sub.filled().len();
-                        buf.advance(n);
-                        *rem -= n as u64;
-                        Poll::Ready(Ok(()))
-                    }
-                }
-            }
-            ReqBodyMode::Chunked(tracker) => {
-                this.read_waker = Some(cx.waker().clone());
-                let limit = buf.remaining();
-                let dst = buf.initialize_unfilled_to(limit);
-                let mut sub = ReadBuf::new(dst);
-                match Pin::new(&mut this.inner).poll_read(cx, &mut sub) {
-                    Poll::Pending => Poll::Pending,
-                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        let filled = sub.filled();
-                        if filled.is_empty() {
-                            return Poll::Ready(Ok(()));
-                        }
-                        let (consumed, done) = match tracker.feed(filled) {
-                            Ok(v) => v,
-                            Err(e) => return Poll::Ready(Err(e)),
-                        };
-                        buf.advance(consumed);
-                        if done {
-                            this.body_mode = ReqBodyMode::Fixed(0);
-                        }
-                        Poll::Ready(Ok(()))
-                    }
-                }
-            }
-        }
-    }
-}
-
-impl AsyncWrite for SingleHttpReqStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        let this = self.as_mut().get_mut();
-        if !matches!(this.body_mode, ReqBodyMode::Tunnel) {
-            this.resp_done = true;
-            if let Some(w) = this.read_waker.take() {
-                w.wake();
-            }
-        }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
-    }
-}
-
-fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
+    crate::http1::serve(stream, first_byte.into_iter().collect(), peer, cfg, rt).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use ibbur_proto::TargetAddr;
+    use tokio::io::AsyncWriteExt;
 
     async fn mixed_inbound_log_lines(
         tag: &'static str,
@@ -849,92 +226,596 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http_proxy_auth_enforced_strictly() {
-        let users = vec![InboundUser {
-            username: "admin".to_string(),
-            password: "s3cret:pass".to_string(),
-        }];
-        let good = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("admin:s3cret:pass")
-        );
-        let bad = format!(
-            "Basic {}",
-            base64::engine::general_purpose::STANDARD.encode("admin:wrong")
-        );
-        assert_eq!(http_proxy_user(Some(&good), &users), Some("admin"));
-        assert_eq!(http_proxy_user(Some(&bad), &users), None);
-        assert_eq!(http_proxy_user(None, &users), None);
-        assert_eq!(http_proxy_user(Some("Bearer xyz"), &users), None);
+    enum Step {
+        Read,
+        Send(&'static [u8]),
+        Sleep(u64),
+        Head,
+        Close,
     }
 
-    #[test]
-    fn plain_http_strips_proxy_auth_forces_close_and_drops_pipelined_second_req() {
-        let head = "GET http://a.example/x HTTP/1.1\r\n\
-Host: a.example\r\n\
-Proxy-Authorization: Basic c2VjcmV0\r\n\
-Connection: keep-alive, X-Hop\r\n\
-X-Hop: secret\r\n\
-User-Agent: test";
-        let pipelined =
-            b"GET http://b.example/ HTTP/1.1\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n";
-        let (rebuilt, mode) =
-            rebuild_plain_http_request("GET", "/x", "HTTP/1.1", head, pipelined).unwrap();
-        let s = String::from_utf8(rebuilt).unwrap();
-        assert!(s.starts_with("GET /x HTTP/1.1\r\n"));
-        assert!(!s.contains("Proxy-Authorization"));
-        assert!(!s.contains("X-Hop"));
-        assert!(!s.contains("b.example"));
-        assert!(s.contains("Connection: close\r\n"));
-        assert_eq!(mode, ReqBodyMode::Fixed(0));
+    async fn origin_conn(
+        mut c: TcpStream,
+        script: Arc<Vec<Step>>,
+        seen: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    ) {
+        use tokio::io::AsyncReadExt;
+        for step in script.iter() {
+            match step {
+                Step::Read => {
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match c.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    while let Ok(Ok(n @ 1..)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(150),
+                        c.read(&mut buf),
+                    )
+                    .await
+                    {
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    seen.lock().unwrap().push(got);
+                }
+                Step::Send(b) => {
+                    let _ = c.write_all(b).await;
+                }
+                Step::Head => {
+                    let mut got = Vec::new();
+                    let mut b = [0u8; 1];
+                    while !got.ends_with(b"\r\n\r\n") {
+                        match c.read(&mut b).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => got.push(b[0]),
+                        }
+                    }
+                    seen.lock().unwrap().push(got);
+                }
+                Step::Sleep(ms) => tokio::time::sleep(std::time::Duration::from_millis(*ms)).await,
+                Step::Close => return,
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
 
-        // Reject ambiguous TE + CL smuggling
-        let bad = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nContent-Length: 5";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", bad, b"").is_err());
+    async fn forward(
+        users: bool,
+        script: Vec<Step>,
+        client: &[u8],
+    ) -> (String, bool, Vec<String>, usize) {
+        forward_for(1200, None, users, script, client).await
+    }
 
-        // Reject bare LF header smuggling (M4)
-        let smuggled = "POST http://a.example/ HTTP/1.1\r\nX-Pad: a\nTransfer-Encoding: chunked\r\nContent-Length: 5";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", smuggled, b"").is_err());
+    async fn forward_for(
+        window_ms: u64,
+        rcvbuf: Option<u32>,
+        users: bool,
+        script: Vec<Step>,
+        client: &[u8],
+    ) -> (String, bool, Vec<String>, usize) {
+        use tokio::io::AsyncReadExt;
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        if let Some(n) = rcvbuf {
+            sock.set_recv_buffer_size(n).unwrap();
+        }
+        sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let origin = sock.listen(64).unwrap();
+        let port = origin.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let script = Arc::new(script);
+        {
+            let (seen, conns) = (Arc::clone(&seen), Arc::clone(&conns));
+            tokio::spawn(async move {
+                while let Ok((c, _)) = origin.accept().await {
+                    conns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::spawn(origin_conn(c, Arc::clone(&script), Arc::clone(&seen)));
+                }
+            });
+        }
+        let users = if users {
+            r#","users":[{"username":"u","password":"p"}]"#
+        } else {
+            ""
+        };
+        let cfg: InboundConfig = serde_json::from_str(&format!(
+            r#"{{"type":"mixed","tag":"fw","listen_port":1{users}}}"#
+        ))
+        .unwrap();
+        let ac = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&ac, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&ac).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (s, peer) = listener.accept().await.unwrap();
+            let _ = handle_mixed_stream(s, peer, &cfg, rt).await;
+        });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let req = String::from_utf8_lossy(client).replace("PORT", &port.to_string());
+        let (req, fin) = match req.strip_suffix("<FIN>") {
+            Some(r) => (r.to_string(), true),
+            None => (req, false),
+        };
+        for (i, part) in req.split("<PAUSE>").enumerate() {
+            if i > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            }
+            let _ = c.write_all(part.as_bytes()).await;
+        }
+        if fin {
+            let _ = c.shutdown().await;
+        }
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(window_ms);
+        let mut closed = false;
+        while let Ok(r) = tokio::time::timeout_at(deadline, c.read(&mut buf)).await {
+            match r {
+                Ok(0) | Err(_) => {
+                    closed = true;
+                    break;
+                }
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+        let mask = |b: &[u8]| String::from_utf8_lossy(b).replace(&port.to_string(), "PORT");
+        let up = seen.lock().unwrap().iter().map(|u| mask(u)).collect();
+        (
+            mask(&got),
+            closed,
+            up,
+            conns.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
 
-        // Chunked body stops forwarding at terminal 0\r\n\r\n so pipelined 2nd req never leaks (H2)
-        let chunked_head =
-            "POST http://a.example/up HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked";
-        let chunked_leftover =
-            b"5\r\nhello\r\n0\r\n\r\nGET http://evil.example/ HTTP/1.1\r\nProxy-Authorization: Basic secret\r\n\r\n";
-        let (rebuilt_c, mode_c) =
-            rebuild_plain_http_request("POST", "/up", "HTTP/1.1", chunked_head, chunked_leftover)
-                .unwrap();
-        let sc = String::from_utf8(rebuilt_c).unwrap();
-        assert!(sc.ends_with("5\r\nhello\r\n0\r\n\r\n"));
-        assert!(!sc.contains("evil.example"));
-        assert!(!sc.contains("Proxy-Authorization"));
-        assert_eq!(mode_c, ReqBodyMode::Fixed(0));
+    const R200: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-A: 1\r\nConnection: X-A\r\nKeep-Alive: timeout=9\r\n\r\nok";
+    const OK: &str = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const BAD: &str = "HTTP/1.1 400 Bad Request\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Request\n";
 
-        // 4 GiB Content-Length preserves leftover body on 32-bit targets (M3)
-        let huge_cl =
-            "POST http://a.example/big HTTP/1.1\r\nHost: a.example\r\nContent-Length: 4294967296";
-        let (rebuilt_h, mode_h) =
-            rebuild_plain_http_request("POST", "/big", "HTTP/1.1", huge_cl, b"abcd").unwrap();
-        assert!(rebuilt_h.ends_with(b"\r\n\r\nabcd"));
-        assert_eq!(mode_h, ReqBodyMode::Fixed(4_294_967_292));
+    #[tokio::test]
+    async fn forwarded_requests_are_rewritten_like_go_request_write() {
+        let (client, closed, up, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(R200)],
+            b"GET http://127.0.0.1:PORT/x?y=1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: w\r\nAccept: */*\r\nProxy-Connection: keep-alive\r\nConnection: X-Drop\r\nX-Drop: 1\r\nTE: trailers\r\nx-z:  1 \r\nPragma: no-cache\r\n\r\n",
+        )
+        .await;
+        assert_eq!(client, OK);
+        assert!(!closed);
+        assert_eq!(
+            up,
+            [
+                "GET /x?y=1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nUser-Agent: w\r\nAccept: */*\r\nCache-Control: no-cache\r\nPragma: no-cache\r\nX-Z: 1\r\n\r\n"
+            ]
+        );
+    }
 
-        // Reject Connection nominating Content-Length / Transfer-Encoding / Host (M1)
-        let conn_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: Content-Length\r\nContent-Length: 4";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", conn_cl, b"abcd").is_err());
+    #[tokio::test]
+    async fn keep_alive_reuses_one_upstream_and_http10_gets_go_headers() {
+        let (client, closed, up, conns) = forward(
+            false,
+            vec![Step::Read, Step::Send(R200), Step::Read, Step::Send(R200)],
+            b"GET http://127.0.0.1:PORT/1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\nGET http://127.0.0.1:PORT/2 HTTP/1.0\r\nProxy-Connection: keep-alive\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            format!(
+                "{OK}HTTP/1.0 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\nProxy-Connection: keep-alive\r\n\r\nok"
+            )
+        );
+        assert!(!closed);
+        assert_eq!(conns, 1);
+        assert_eq!(
+            up,
+            [
+                "GET /1 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\n",
+                "GET /2 HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\n"
+            ]
+        );
+    }
 
-        // Reject TE.TE smuggling (multiple TE headers or duplicate chunked) (M2)
-        let te_id = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_id, b"0\r\n\r\n").is_err());
-        let te_dup = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked, chunked";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", te_dup, b"0\r\n\r\n").is_err());
+    #[tokio::test]
+    async fn bodies_are_reframed_like_go() {
+        let (client, closed, _, _) = forward(
+            false,
+            vec![
+                Step::Read,
+                Step::Send(b"HTTP/1.1 200 OK\r\nServer: s\r\n\r\nbody-until-eof"),
+                Step::Close,
+            ],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nServer: s\r\n\r\ne\r\nbody-until-eof\r\n0\r\n\r\n"
+        );
+        assert!(!closed);
+        let (client, closed, _, _) = forward(
+            false,
+            vec![
+                Step::Read,
+                Step::Send(b"HTTP/1.1 200 OK\r\nServer: s\r\n\r\nbody-until-eof"),
+                Step::Close,
+            ],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.0\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.0 200 OK\r\nConnection: close\r\nServer: s\r\n\r\nbody-until-eof"
+        );
+        assert!(closed);
+        let (_, _, up, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(R200)],
+            b"POST http://127.0.0.1:PORT/p HTTP/1.1\r\nTrailer: x-t\r\nTransfer-Encoding: chunked\r\n\r\n2;e=1\r\nab\r\n0\r\nX-T: 1\r\nX-U: 2\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            up,
+            [
+                "POST /p HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\r\n2\r\nab\r\n0\r\nX-T: 1\r\nX-U: 2\r\n\r\n"
+            ]
+        );
+        let (_, _, up, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(R200)],
+            b"POST http://127.0.0.1:PORT/p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\nX-T: 1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            up,
+            [
+                "POST /p HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"
+            ]
+        );
+    }
 
-        // Reject +5 Content-Length and +5 / leading-WS chunk sizes (L1)
-        let plus_cl = "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: +5";
-        assert!(rebuild_plain_http_request("POST", "/", "HTTP/1.1", plus_cl, b"hello").is_err());
-        let mut tr = ChunkedTracker::new();
-        assert!(tr.feed(b"+5\r\nhello\r\n0\r\n\r\n").is_err());
-        let mut tr2 = ChunkedTracker::new();
-        assert!(tr2.feed(b" 5\r\nhello\r\n0\r\n\r\n").is_err());
+    #[tokio::test]
+    async fn rejects_use_the_go_response_format() {
+        let (client, closed, _, _) = forward(
+            false,
+            vec![Step::Read, Step::Close],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Gateway\n"
+        );
+        assert!(!closed);
+        let (client, closed, _, _) = forward(
+            false,
+            vec![Step::Read, Step::Close],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\nProxy-Connection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Gateway\n"
+        );
+        assert!(closed);
+        let (client, closed, up, _) = forward(
+            false,
+            vec![],
+            b"GET /x HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\n\r\nGET https://a/ HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(client, format!("{BAD}{BAD}"));
+        assert!(!closed);
+        assert!(up.is_empty());
+        for bad in [
+            "GET http://127.0.0.1:PORT/ HTTP/1.x\r\n\r\n",
+            "GET http://127.0.0.1:PORT/\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-A\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n",
+            "GET / HTTP/1.1\r\nX-A: \x01\r\n\r\n",
+        ] {
+            let (client, closed, _, _) = forward(false, vec![], bad.as_bytes()).await;
+            assert_eq!(
+                client,
+                "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Request\n",
+                "{bad:?}"
+            );
+            assert!(closed, "{bad:?}");
+        }
+        let (client, closed, _, _) = forward(true, vec![], b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nContent-Length: 2\r\n\r\nabHEAD http://a/ HTTP/1.0\r\nConnection: keep-alive\r\n\r\n").await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 30\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Authenticate: Basic realm=\"sing-box\", charset=\"UTF-8\"\r\n\r\nProxy Authentication Required\nHTTP/1.0 407 Proxy Authentication Required\r\nContent-Length: 30\r\nConnection: keep-alive\r\nContent-Type: text/plain; charset=utf-8\r\nProxy-Authenticate: Basic realm=\"sing-box\", charset=\"UTF-8\"\r\nProxy-Connection: keep-alive\r\n\r\n"
+        );
+        assert!(!closed);
+    }
+
+    #[tokio::test]
+    async fn connect_and_upgrade_hand_the_stream_over() {
+        let (client, _, up, _) = forward(
+            true,
+            vec![Step::Read, Step::Send(b"pong")],
+            b"CONNECT 127.0.0.1:PORT HTTP/1.0\r\nProxy-Authorization: basic dTpw\r\n\r\nping\r\n\r\n",
+        )
+        .await;
+        assert_eq!(client, "HTTP/1.0 200 Connection established\r\n\r\npong");
+        assert_eq!(up, ["ping\r\n\r\n"]);
+        let (client, closed, up, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\nWS"), Step::Close],
+            b"GET http://127.0.0.1:PORT/ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nWS"
+        );
+        assert!(closed);
+        assert_eq!(
+            up,
+            [
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_upstream_is_not_reused_and_framing_errors_keep_decoded_bytes() {
+        let (client, _, up, conns) = forward(
+            false,
+            vec![Step::Read, Step::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"), Step::Close],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\n\r\n<PAUSE>GET http://127.0.0.1:PORT/2 HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(client, format!("{OK}{OK}"));
+        assert_eq!(conns, 2);
+        assert_eq!(up.len(), 2);
+        let (client, closed, _, _) = forward(
+            false,
+            vec![
+                Step::Read,
+                Step::Send(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\nzz\r\n",
+                ),
+            ],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n"
+        );
+        assert!(closed);
+        let (client, _, up, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(R200)],
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n 4\r\nabcd\r\n0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            client.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{client}"
+        );
+        assert!(!up.iter().any(|u| u.contains("abcd")), "{up:?}");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_upstream_head_is_a_bad_gateway() {
+        static BIG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            let mut v = b"HTTP/1.1 200 OK\r\nX: ".to_vec();
+            v.resize(v.len() + (2 << 20), b'b');
+            v
+        });
+        let (client, _, _, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(BIG.as_slice())],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 12\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nBad Gateway\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn short_peeks_long_lines_chunk_overhead_and_chunked_upgrades_match_go() {
+        let (client, closed, _, _) = forward(false, vec![], b"G<FIN>").await;
+        assert_eq!(client, "");
+        assert!(closed);
+        let mut long = b"GET http://127.0.0.1:PORT/".to_vec();
+        long.resize(long.len() + (2 << 20), b'a');
+        let (client, closed, _, _) = forward(false, vec![], &long).await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 32\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nRequest Header Fields Too Large\n"
+        );
+        assert!(closed);
+        let mut req =
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..8 {
+            req.extend_from_slice(b"1;");
+            req.resize(req.len() + 4000, b'x');
+            req.extend_from_slice(b"\r\na\r\n");
+        }
+        req.extend_from_slice(b"0\r\n\r\n");
+        let (client, closed, _, _) = forward(false, vec![Step::Read, Step::Send(R200)], &req).await;
+        assert!(
+            client.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{client}"
+        );
+        assert!(closed);
+        let (client, _, _, _) = forward(
+            false,
+            vec![
+                Step::Read,
+                Step::Send(b"HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nWS"),
+            ],
+            b"GET http://127.0.0.1:PORT/ HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 101 Switching Protocols\r\nTransfer-Encoding: chunked\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n0\r\n\r\nWS"
+        );
+    }
+
+    #[tokio::test]
+    async fn upstream_is_an_unbuffered_pipe_closed_before_the_request_write_finishes() {
+        let mut line = b"GET http://127.0.0.1:PORT/".to_vec();
+        line.resize(4096 + "PORT".len() - 5, b'a');
+        line.extend_from_slice(b"<FIN>");
+        let (client, closed, _, _) = forward(false, vec![], &line).await;
+        assert_eq!(client.len(), 0, "{client}");
+        assert!(closed);
+        let (client, closed, _, _) = forward(
+            false,
+            vec![],
+            b"POST http://127.0.0.1:1/ HTTP/1.1\r\nContent-Length: 4\r\n\r\nbody<PAUSE>GET http://127.0.0.1:1/ HTTP/1.1\r\n\r\n",
+        )
+        .await;
+        assert!(
+            client.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{client}"
+        );
+        assert!(closed);
+        let (client, closed, up, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(b"garbage\r\n\r\n"), Step::Read],
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n<PAUSE>0\r\n\r\n",
+        )
+        .await;
+        assert!(
+            client.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{client}"
+        );
+        assert!(closed);
+        assert!(!up.concat().contains("0\r\n\r\n"), "{up:?}");
+        let (client, closed, _, _) = forward(
+            false,
+            vec![
+                Step::Read,
+                Step::Send(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n0123456789"),
+                Step::Sleep(800),
+                Step::Send(b"abcdefghij"),
+            ],
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nContent-Length: 10\r\n\r\n01234<PAUSE><FIN>",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n0123456789"
+        );
+        assert!(closed);
+        let mut post =
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nContent-Length: 10000\r\n\r\n".to_vec();
+        post.resize(post.len() + 5000, b'x');
+        let (_, _, up, _) = forward(false, vec![Step::Read], &post).await;
+        let mut want =
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:PORT\r\nContent-Length: 10000\r\n\r\n".to_string();
+        want.push_str(&"x".repeat(4096));
+        assert_eq!(up, vec![want]);
+    }
+
+    #[tokio::test]
+    async fn a_chunked_request_body_timeout_is_final() {
+        let late = format!(
+            "POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n{}0\r\n\r\nGET http://127.0.0.1:PORT/2 HTTP/1.1\r\n\r\n",
+            "<PAUSE>".repeat(18)
+        );
+        let (client, closed, up, conns) = forward_for(
+            9000,
+            None,
+            false,
+            vec![Step::Read, Step::Send(R200), Step::Read, Step::Send(R200)],
+            late.as_bytes(),
+        )
+        .await;
+        assert_eq!(client, OK);
+        assert!(closed);
+        assert_eq!(conns, 1);
+        assert!(!up.concat().contains("GET"), "{up:?}");
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_stops_reading_does_not_poison_a_chunked_body() {
+        let mut req =
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..25 {
+            req.extend_from_slice(b"2710\r\n");
+            req.resize(req.len() + 10000, b'b');
+            req.extend_from_slice(b"\r\n");
+        }
+        req.extend_from_slice(b"0\r\n\r\n<PAUSE>GET http://127.0.0.1:PORT/2 HTTP/1.1\r\n\r\n");
+        let (client, closed, _, conns) = forward_for(
+            7000,
+            Some(4096),
+            false,
+            vec![Step::Head, Step::Send(R200), Step::Sleep(10000)],
+            &req,
+        )
+        .await;
+        assert_eq!(client, format!("{OK}{OK}"));
+        assert!(!closed);
+        assert_eq!(conns, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_write_cuts_an_until_eof_response_short() {
+        let (client, closed, _, _) = forward(
+            false,
+            vec![
+                Step::Head,
+                Step::Send(b"HTTP/1.1 200 OK\r\nX: 1\r\n\r\npart1-"),
+                Step::Sleep(900),
+                Step::Send(b"part2"),
+            ],
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n<PAUSE>zz\r\n",
+        )
+        .await;
+        assert_eq!(
+            client,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX: 1\r\n\r\n6\r\npart1-\r\n"
+        );
+        assert!(closed);
+    }
+
+    #[tokio::test]
+    async fn chunk_overhead_follows_go_int64_accounting() {
+        let mut req =
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..4 {
+            req.extend_from_slice(b"1;");
+            req.resize(req.len() + 4000, b'e');
+            req.extend_from_slice(b"\r\nx\r\n");
+        }
+        req.extend_from_slice(b"0;");
+        req.resize(req.len() + 460, b'e');
+        req.extend_from_slice(b"\r\n\r\n");
+        let (client, closed, _, _) = forward(false, vec![Step::Read, Step::Send(R200)], &req).await;
+        assert_eq!(client, OK);
+        assert!(!closed);
+        let (client, closed, _, _) = forward(
+            false,
+            vec![Step::Read, Step::Send(R200)],
+            b"POST http://127.0.0.1:PORT/ HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5000000000000000\r\nhello",
+        )
+        .await;
+        assert!(
+            client.starts_with("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n"),
+            "{client}"
+        );
+        assert!(closed);
     }
 }
