@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
-use std::task::{Context as TaskContext, Poll};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,7 +22,7 @@ use ibbur_crypto::quic_detour::DetourUdp;
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::utls::UtlsClientConfig;
 use ibbur_proto::config::OutboundConfig;
-use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
+use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, RemoteError, TargetAddr};
 
 use crate::direct::{DialOptions, bind_udp_with_opts, dial_udp_via_detour, quic_peers};
 use crate::hy2_socket::{Hy2Socket, Link};
@@ -735,7 +735,7 @@ impl Outbound for Hysteria2Outbound {
     fn dial_tcp<'a>(&'a self, target: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
         Box::pin(async move {
             let sess = self.get_or_connect().await?;
-            let (mut send, mut recv) = sess
+            let (mut send, recv) = sess
                 .conn
                 .open_bi()
                 .await
@@ -754,38 +754,16 @@ impl Outbound for Hysteria2Outbound {
             req.extend_from_slice(pad.as_bytes());
             send.write_all(&req).await?;
 
-            // M6: Bound TCP response header read with connect_timeout so a stalled server cannot hang.
-            tokio::time::timeout(self.dial_opts.connect_timeout, async {
-                let mut hdr_buf = Vec::with_capacity(64);
-                let mut one = [0u8; 1];
-                loop {
-                    let n = recv.read(&mut one).await?.unwrap_or(0);
-                    if n == 0 {
-                        bail!("hysteria2 TCP response EOF");
-                    }
-                    hdr_buf.push(one[0]);
-                    if let Some((ok, msg, used)) = try_parse_tcp_response(&hdr_buf)? {
-                        if !ok {
-                            bail!("hysteria2 server rejected TCP connect to {target}: {msg}");
-                        }
-                        let leftover = hdr_buf[used..].to_vec();
-                        return Ok(Box::new(Hy2TcpStream {
-                            inner: QuinnBiStream {
-                                send,
-                                recv,
-                                leftover,
-                                leftover_pos: 0,
-                            },
-                            _sess: sess,
-                        }) as ProxyStream);
-                    }
-                    if hdr_buf.len() > 8192 {
-                        bail!("hysteria2 TCP response header too large");
-                    }
-                }
-            })
-            .await
-            .context("hysteria2 TCP response timeout")?
+            Ok(Box::new(Hy2TcpStream {
+                inner: QuinnBiStream {
+                    send,
+                    recv,
+                    leftover: Vec::new(),
+                    leftover_pos: 0,
+                },
+                response: Some(Vec::new()),
+                _sess: sess,
+            }) as ProxyStream)
         })
     }
 
@@ -872,7 +850,33 @@ impl AsyncWrite for QuinnBiStream {
 /// alive for the full lifetime of an active TCP stream even after the session is evicted from the pool.
 struct Hy2TcpStream {
     inner: QuinnBiStream,
+    response: Option<Vec<u8>>,
     _sess: Arc<Hy2Session>,
+}
+
+impl Hy2TcpStream {
+    fn poll_response(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        while let Some(head) = &mut self.response {
+            let mut chunk = [0; 512];
+            let mut chunk = ReadBuf::new(&mut chunk);
+            ready!(Pin::new(&mut self.inner.recv).poll_read(cx, &mut chunk))?;
+            if chunk.filled().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            head.extend_from_slice(chunk.filled());
+            match try_parse_tcp_response(head).map_err(io::Error::other)? {
+                Some((true, _, used)) => {
+                    self.inner.leftover = head.split_off(used);
+                    self.response = None;
+                }
+                Some((false, msg, _)) => {
+                    return Poll::Ready(Err(io::Error::other(RemoteError(msg))));
+                }
+                None => {}
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
 }
 
 impl AsyncRead for Hy2TcpStream {
@@ -881,7 +885,9 @@ impl AsyncRead for Hy2TcpStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.as_mut().get_mut().inner).poll_read(cx, buf)
+        let this = self.as_mut().get_mut();
+        ready!(this.poll_response(cx))?;
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -2383,6 +2389,48 @@ mod tests {
             &soon(ob.get_or_connect()).await.unwrap()
         ));
         assert_eq!(det.seen(), [TargetAddr::Domain("hy2.invalid".into(), 8443)]);
+    }
+
+    #[tokio::test]
+    async fn a_tcp_dial_does_not_wait_for_the_server_to_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (addr, mut conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_port": 8443}));
+        let target = TargetAddr::Domain("a.test".into(), 80);
+        let mut ok = soon(ob.dial_tcp(&target)).await.unwrap();
+        let conn = soon(conns.recv()).await.unwrap();
+        ok.write_all(b"ping").await.unwrap();
+        let (mut send, mut recv) = soon(conn.accept_bi()).await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"ping") {
+            request.push(soon(recv.read_u8()).await.unwrap());
+        }
+        assert_eq!(request[..12], *b"\x44\x01\x09a.test:80");
+        send.write_all(b"\0\x02").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send.write_all(b"hi\x03padpo").await.unwrap();
+        let mut got = [0; 4];
+        soon(ok.read_exact(&mut got[..2])).await.unwrap();
+        send.write_all(b"ng").await.unwrap();
+        soon(ok.read_exact(&mut got[2..])).await.unwrap();
+        assert_eq!(&got, b"pong");
+
+        for (answer, result) in [
+            (&b"\x01\x02no\0more"[..], Err("remote error: no")),
+            (b"\0", Ok(0)),
+            (b"", Ok(0)),
+        ] {
+            let mut stream = soon(ob.dial_tcp(&target)).await.unwrap();
+            let (mut send, _recv) = soon(conn.accept_bi()).await.unwrap();
+            send.write_all(answer).await.unwrap();
+            send.finish().unwrap();
+            let mut rest = Vec::new();
+            let got = soon(stream.read_to_end(&mut rest)).await;
+            assert_eq!(got.map_err(|e| e.to_string()), result.map_err(String::from));
+            let _ = soon(stream.read_to_end(&mut rest)).await;
+            assert!(rest.is_empty());
+        }
     }
 
     #[tokio::test]

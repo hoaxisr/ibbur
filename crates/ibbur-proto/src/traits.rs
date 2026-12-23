@@ -265,6 +265,10 @@ pub trait Outbound: Send + Sync {
 
 pub type OutboundRef = Arc<dyn Outbound>;
 
+#[derive(Debug, thiserror::Error)]
+#[error("remote error: {0}")]
+pub struct RemoteError(pub String);
+
 tokio::task_local! {
     static LEARNING_IDENTITY: String;
 }

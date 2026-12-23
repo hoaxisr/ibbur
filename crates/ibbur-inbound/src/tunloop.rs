@@ -14,7 +14,7 @@ use ibbur_router::ResolveRequest;
 
 use crate::relay::{
     Answers, BROKEN_UPLOAD_LINGER, InboundRuntime, Planned, TcpPlan, Tracked, dial_upstream,
-    handle_hijacked_tcp_dns, log_inbound, plan_tcp, resolve, track,
+    handle_hijacked_tcp_dns, log_inbound, log_refusal, plan_tcp, resolve, track,
 };
 
 const RING_CAP: usize = 64 * 1024;
@@ -907,7 +907,8 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
                     }
                 }
             }
-            Poll::Ready(Err(_)) => {
+            Poll::Ready(Err(e)) => {
+                f.log.sync_scope(|| log_refusal(&e));
                 f.broken.get_or_insert_with(Instant::now);
                 f.out_eof = true;
             }
@@ -971,7 +972,7 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn be_sum(d: &[u8]) -> u32 {
@@ -1436,13 +1437,13 @@ mod tests {
         }
     }
 
-    fn prepared_peer(st: ProxyStream) -> Peer {
+    pub(crate) fn prepared_runtime(st: ProxyStream) -> Arc<InboundRuntime> {
         let cfg = ibbur_proto::Config::from_json_str(
             r#"{"outbounds":[{"type":"direct","tag":"prepared"}],"route":{"final":"prepared"}}"#,
         )
         .unwrap();
         let ob: ibbur_proto::OutboundRef = Arc::new(Prepared(Mutex::new(Some(st))));
-        let rt = Arc::new(InboundRuntime {
+        Arc::new(InboundRuntime {
             router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
             outbounds: ibbur_outbound::OutboundRegistry::from_entries(vec![(
                 "prepared".into(),
@@ -1450,8 +1451,11 @@ mod tests {
             )]),
             dns: None,
             stats: ibbur_proto::StatsRegistry::new(),
-        });
-        spawn(rt, "192.0.2.9:80".parse().unwrap())
+        })
+    }
+
+    fn prepared_peer(st: ProxyStream) -> Peer {
+        spawn(prepared_runtime(st), "192.0.2.9:80".parse().unwrap())
     }
 
     fn broken_upload_peer() -> (Peer, tokio::io::DuplexStream) {
@@ -1586,6 +1590,26 @@ mod tests {
         peer.send(cseq.wrapping_add(3), end, ACK, 65535, &[], &[])
             .await;
         assert_eq!(peer.until(|g| g.flags & RST != 0).await.seq, end);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_dial_is_logged_with_the_flow_id() {
+        crate::relay::tests::captured_logs();
+        let down = crate::relay::tests::Refuses("tun flow");
+        let peer = prepared_peer(Box::new(tokio::io::join(down, tokio::io::sink())));
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        peer.until(|g| g.flags & RST != 0).await;
+        let ids = crate::relay::tests::refusals("tun flow");
+        let from = format!("inbound connection from {}", peer.key.0);
+        let opened = crate::relay::tests::logged(log::Level::Info, &from);
+        assert_eq!(ids.len(), 1);
+        assert!(
+            opened
+                .iter()
+                .filter_map(|m| crate::relay::tests::split_prefix(m))
+                .any(|(id, _)| id == ids[0])
+        );
     }
 
     #[tokio::test]

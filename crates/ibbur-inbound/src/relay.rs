@@ -20,7 +20,7 @@ use ibbur_outbound::OutboundRegistry;
 use ibbur_outbound::block::Blocked;
 use ibbur_proto::stats::{ActiveConnection, ConnectionMeta, StatsRegistry};
 use ibbur_proto::traits::OutboundLookup;
-use ibbur_proto::{LogId, Network, PacketStream, ProxyStream, TargetAddr};
+use ibbur_proto::{LogId, Network, PacketStream, ProxyStream, RemoteError, TargetAddr};
 use ibbur_router::{
     DnsServer, MatchContext, ResolveRequest, Resume, RouteAction, RouteDecision, RouteStep, Router,
     join_ips,
@@ -887,8 +887,15 @@ where
     }
 
     if !pre_buf.is_empty() {
-        upstream.write_all(&pre_buf).await?;
-        upstream.flush().await?;
+        let sent = async {
+            upstream.write_all(&pre_buf).await?;
+            upstream.flush().await
+        };
+        if let Err(e) = sent.await {
+            let down = copy_downstream_only(&mut client, &mut upstream, &rt.stats, &conn);
+            let _ = tokio::time::timeout(BROKEN_UPLOAD_LINGER, down).await;
+            return Err(e.into());
+        }
         rt.stats.add_upload(&conn, pre_buf.len() as u64);
     }
 
@@ -898,6 +905,12 @@ where
         let _ = copy_bidirectional_tracked(&mut client, &mut upstream, &rt.stats, &conn).await;
     }
     Ok(())
+}
+
+pub(crate) fn log_refusal(e: &io::Error) {
+    if e.get_ref().is_some_and(|e| e.is::<RemoteError>()) {
+        log::error!("connection: connection download closed: {e}");
+    }
 }
 
 #[derive(Debug)]
@@ -1106,7 +1119,7 @@ where
     let down_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = upstream.read(&mut buf).await?;
+            let n = upstream.read(&mut buf).await.inspect_err(log_refusal)?;
             if n == 0 {
                 let _ = client.flush().await;
                 let _ = client.shutdown().await;
@@ -1158,7 +1171,8 @@ where
     let down_fut = async {
         let mut buf = vec![0u8; RELAY_BUF_SIZE];
         loop {
-            let n = ur.read(&mut buf).await.map_err(|_| RelayError::Read)?;
+            let read = ur.read(&mut buf).await.inspect_err(log_refusal);
+            let n = read.map_err(|_| RelayError::Read)?;
             if n == 0 {
                 let _ = cw.flush().await;
                 let _ = cw.shutdown().await;
@@ -2212,6 +2226,90 @@ pub(crate) mod tests {
             _: &mut tokio::io::ReadBuf<'_>,
         ) -> std::task::Poll<io::Result<()>> {
             std::task::Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+
+    pub(crate) struct Refuses(pub(crate) &'static str);
+
+    impl AsyncRead for Refuses {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let e = RemoteError(self.0.into());
+            std::task::Poll::Ready(Err(io::Error::other(e)))
+        }
+    }
+
+    pub(crate) fn refusals(reason: &str) -> Vec<u32> {
+        let line = format!("connection: connection download closed: remote error: {reason}");
+        logged(log::Level::Error, &line)
+            .iter()
+            .map(|m| split_prefix(m).unwrap())
+            .filter(|(_, rest)| *rest == line)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn dial_through(rt: &InboundRuntime) -> TcpDial {
+        let target = TargetAddr::Domain("probe.example".into(), 443);
+        let dec = rt.router.route(&MatchContext {
+            inbound: "in".into(),
+            network: Network::Tcp,
+            source_ip: None,
+            target: target.clone(),
+            protocol: None,
+            sniffed_domain: None,
+            client: None,
+            auth_user: None,
+        });
+        TcpDial {
+            target,
+            identity: None,
+            dec,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_first_write_does_not_keep_a_silent_upstream_open() {
+        let (_origin, silent) = tokio::io::duplex(1024);
+        let rt = crate::tunloop::tests::prepared_runtime(Box::new(WritesFail(silent)));
+        let dial = dial_through(&rt);
+        let (_app, client) = tokio::io::duplex(1024);
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let relay = relay_tcp_inner(rt, "in", "mixed", peer, client, dial, b"x".to_vec(), None);
+        tokio::time::timeout(Duration::from_secs(4), relay)
+            .await
+            .expect("relay outlived its failed first write")
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn a_refusal_after_the_dial_is_logged_once_in_every_relay_path() {
+        captured_logs();
+        let reads = |reason| AsyncReadExt::chain(&b"413"[..], Refuses(reason));
+        let accepts = |r| -> ProxyStream { Box::new(tokio::io::join(reads(r), tokio::io::sink())) };
+        let breaks = |r| -> ProxyStream { Box::new(WritesFail(reads(r))) };
+        for (reason, upstream, first, eof) in [
+            ("first write fails", breaks("first write fails"), "x", false),
+            ("both ways", accepts("both ways"), "x", false),
+            ("client is done", accepts("client is done"), "", true),
+        ] {
+            let rt = crate::tunloop::tests::prepared_runtime(upstream);
+            let dial = dial_through(&rt);
+            let (mut app, client) = tokio::io::duplex(1024);
+            if eof {
+                app.shutdown().await.unwrap();
+            }
+            let peer = "127.0.0.1:1".parse().unwrap();
+            let relay = relay_tcp_inner(rt, "in", "mixed", peer, client, dial, first.into(), None);
+            let relay = tokio::spawn(LogId::new().scope(relay));
+            let mut got = Vec::new();
+            app.read_to_end(&mut got).await.unwrap();
+            assert_eq!(got, b"413", "{reason}");
+            let _ = relay.await.unwrap();
+            assert_eq!(refusals(reason).len(), 1, "{reason}");
         }
     }
 
