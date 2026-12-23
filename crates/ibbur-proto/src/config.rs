@@ -1116,6 +1116,60 @@ fn go_int(v: &serde_json::Value) -> Option<i64> {
         .map(|f| f as i64)
 }
 
+pub fn rule_set_format(path: &str) -> &'static str {
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    if path.ends_with(".srs") {
+        "binary"
+    } else if path.ends_with(".json") {
+        "source"
+    } else {
+        ""
+    }
+}
+
+fn single_tag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Tag {
+        Name(String),
+        List([String; 1]),
+    }
+    Tag::deserialize(d).map(|t| match t {
+        Tag::Name(t) | Tag::List([t]) => t,
+    })
+}
+
+pub fn rule_set_decode_error(root: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let sets = root.pointer("/route/rule_set")?.as_array()?;
+    for (i, rs) in sets.iter().enumerate().filter(|(_, rs)| rs.is_object()) {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
+        let tags = match rs.get("tag") {
+            Some(Value::Array(tags)) => tags.iter().map(|t| text(Some(t))).collect(),
+            tag => vec![text(tag)],
+        };
+        let kind = text(rs.get("type"));
+        let inline = matches!(kind.as_str(), "" | "inline");
+        let mut format = text(rs.get("format"));
+        if format.is_empty() {
+            let source = if kind == "local" { "path" } else { "url" };
+            format = rule_set_format(&text(rs.get(source))).to_string();
+        }
+        let e = match format.as_str() {
+            _ if tags.is_empty() || tags.iter().any(String::is_empty) => "missing tag".to_string(),
+            _ if inline && tags.len() > 1 => {
+                "inline rule-set does not support multiple tags".to_string()
+            }
+            _ if inline => continue,
+            "source" | "binary" => continue,
+            "" => "missing format".to_string(),
+            other => format!("unknown rule-set format: {other}"),
+        };
+        return Some(format!("route.rule_set[{i}]: {e}"));
+    }
+    None
+}
+
 pub fn outbound_version_decode_error(root: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
     let kind = |v: &Value| match v {
@@ -1813,8 +1867,9 @@ pub struct RouteRuleConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuleSetConfig {
+    #[serde(deserialize_with = "single_tag")]
     pub tag: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub source_type: String,
     #[serde(default)]
     pub format: String,
@@ -4247,6 +4302,52 @@ mod tests {
             ),
         ] {
             assert!(Config::from_json_str(&body).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn rule_sets_fail_decode_like_the_reference() {
+        let doc = |rs: &str| {
+            format!(r#"{{"route":{{"rule_set":[{{"tag":"ok","rules":[{{"port":[1]}}]}},{rs}]}}}}"#)
+        };
+        for (rs, want) in [
+            (
+                r#"{"type":"remote","url":"https://x/y.srs"}"#,
+                "missing tag",
+            ),
+            (r#"{"tag":[],"rules":[]}"#, "missing tag"),
+            (r#"{"tag":["a",""],"rules":[]}"#, "missing tag"),
+            (
+                r#"{"tag":["a","b"],"rules":[]}"#,
+                "inline rule-set does not support multiple tags",
+            ),
+            (
+                r#"{"type":"remote","tag":"a","url":"https://x/y"}"#,
+                "missing format",
+            ),
+            (
+                r#"{"type":"local","tag":"a","path":"/x.dat","url":"/y.srs"}"#,
+                "missing format",
+            ),
+            (
+                r#"{"type":"local","tag":"a","path":"/x.srs","format":"zz"}"#,
+                "unknown rule-set format: zz",
+            ),
+        ] {
+            let v = serde_json::from_str(&doc(rs)).unwrap();
+            let want = format!("route.rule_set[1]: {want}");
+            assert_eq!(rule_set_decode_error(&v), Some(want), "{rs}");
+        }
+        for rs in [
+            r#"{"type":"remote","tag":"a","url":"https://x/y.srs?z=1"}"#,
+            r#"{"type":"remote","tag":"a","url":"https://x/y","format":"source"}"#,
+            r#"{"type":"local","tag":["a"],"path":"/x.json"}"#,
+            r#"{"type":"","tag":["a"],"rules":[]}"#,
+        ] {
+            let v = serde_json::from_str(&doc(rs)).unwrap();
+            assert_eq!(rule_set_decode_error(&v), None, "{rs}");
+            let cfg: Config = serde_json::from_value(v).unwrap();
+            assert_eq!(cfg.route.unwrap().rule_set[1].tag, "a", "{rs}");
         }
     }
 

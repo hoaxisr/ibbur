@@ -323,3 +323,20 @@ fn an_untagged_dns_server_is_named_by_its_index() {
         "default DNS server not found: 0"
     );
 }
+
+#[test]
+fn a_rule_set_without_a_type_is_inline_and_a_file_needs_a_known_format() {
+    let cfg = |set: &str| {
+        format!(
+            r#"{{"outbounds":[{{"type":"direct","tag":"d"}}],"route":{{"rule_set":[{set}],"rules":[{{"rule_set":"a","outbound":"d"}}]}}}}"#
+        )
+    };
+    let inline = cfg(r#"{"tag":["a"],"rules":[{"domain":["x.test"]}]}"#);
+    assert_eq!(first_error("check", "set-inline", &inline), "");
+    let file = cfg(r#"{"type":"local","tag":"a","path":"/nope"}"#);
+    let err = first_error("check", "set-format", &file);
+    assert!(
+        err.ends_with("c.json: route.rule_set[0]: missing format"),
+        "{err}"
+    );
+}

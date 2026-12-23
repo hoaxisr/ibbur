@@ -335,7 +335,9 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
         if let Some(e) = ibbur_proto::keys::unknown_key(&raw) {
             bail!("decode config at {}: {e}", path.display());
         }
-        if let Some(e) = ibbur_proto::config::outbound_version_decode_error(&val) {
+        if let Some(e) = ibbur_proto::config::rule_set_decode_error(&val)
+            .or_else(|| ibbur_proto::config::outbound_version_decode_error(&val))
+        {
             bail!("decode config at {}: {e}", path.display());
         }
         if let Some(at) = val.as_object().and_then(empty_domain_resolver_at) {

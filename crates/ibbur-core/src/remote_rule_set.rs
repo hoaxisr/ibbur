@@ -65,17 +65,6 @@ fn decode(b: &[u8]) -> Option<Saved> {
     })
 }
 
-fn default_format(url: &str) -> &'static str {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    if path.ends_with(".srs") {
-        "binary"
-    } else if path.ends_with(".json") {
-        "source"
-    } else {
-        ""
-    }
-}
-
 fn detour_for(cfg: &Config, rs: &RuleSetConfig) -> Result<Option<String>> {
     let from_client = |tag: &str| -> Result<Option<String>> {
         cfg.http_clients
@@ -144,7 +133,7 @@ fn remotes(cfg: &Config, outbounds: &OutboundRegistry) -> Result<Vec<Remote>> {
         let wrap = |e: anyhow::Error| e.context(format!("initialize rule-set[{index}]"));
         let url = rs.url.clone().unwrap_or_default().replace("{}", &rs.tag);
         let format = if rs.format.is_empty() {
-            default_format(&url).to_string()
+            ibbur_proto::config::rule_set_format(&url).to_string()
         } else {
             rs.format.clone()
         };

@@ -110,6 +110,7 @@ impl Doc {
     fn equals(&self, c: &Konst) -> bool {
         match (self, c) {
             (Doc::Scalar(Value::String(a)), Konst::Str(b)) => a == b,
+            (Doc::Scalar(Value::Null), Konst::Str(b)) => b.is_empty(),
             (Doc::Scalar(Value::Number(a)), Konst::Int(b)) => a.as_f64() == Some(*b as f64),
             _ => false,
         }
@@ -227,7 +228,11 @@ fn check_node(
 ) -> Option<(String, String)> {
     if !n.alts.is_empty() {
         let mut first = None;
-        for b in pick(n, v) {
+        let picked = pick(n, v);
+        if picked.is_empty() {
+            return unknown_type(v, path).map(|e| (path.to_string(), e));
+        }
+        for b in picked {
             match check(b, v, path, fold) {
                 None => return None,
                 Some(e) => {
@@ -274,7 +279,10 @@ fn check_node(
         });
         let err = match (known, n.extra) {
             (Some(s), _) => check(s, x, &p, fold),
-            (None, _) if n.closed => Some((p, k.clone())),
+            (None, _) if n.closed && p == "dns.fakeip" => {
+                Some((path.to_string(), LEGACY_DNS_FAKEIP.to_string()))
+            }
+            (None, _) if n.closed => Some((p, format!("json: unknown field \"{k}\""))),
             (None, Some(s)) => check(s, x, &p, fold),
             (None, None) => None,
         };
@@ -283,6 +291,41 @@ fn check_node(
         }
     }
     None
+}
+
+const LEGACY_DNS_FAKEIP: &str = "legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/migration/#migrate-to-new-dns-server-formats";
+const LEGACY_DNS_SERVER: &str = "legacy DNS server formats are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/migration/#migrate-to-new-dns-server-formats";
+const REMOVED_DNS_OUTBOUND: &str = "dns outbound is deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, use rule actions instead";
+
+fn unknown_type(v: &Doc, path: &str) -> Option<String> {
+    let Doc::Obj(_) = v else {
+        return None;
+    };
+    let name = match v.get("type") {
+        None | Some(Doc::Scalar(Value::Null)) => "",
+        Some(Doc::Scalar(Value::String(t))) => t,
+        Some(_) => return None,
+    };
+    let list = path
+        .rsplit('.')
+        .next()
+        .and_then(|last| last.split('[').next())?;
+    let what = match (list, name) {
+        ("outbounds", "dns") => return Some(REMOVED_DNS_OUTBOUND.to_string()),
+        ("outbounds" | "endpoints", "wireguard" | "awg" | "masque") => return None,
+        ("servers", "" | "legacy") => return Some(LEGACY_DNS_SERVER.to_string()),
+        ("outbounds", _) => "outbound",
+        ("inbounds" | "services", _) => "inbound",
+        ("endpoints", _) => "endpoint",
+        ("servers" | "transport", _) => "transport",
+        ("rule_set", _) => "rule-set",
+        ("rules", _) => "rule",
+        ("obfs", _) => "obfs",
+        ("certificate_providers", _) => "certificate provider",
+        ("network_namespaces", _) => "network namespace",
+        _ => return None,
+    };
+    Some(format!("unknown {what} type: {name}"))
 }
 
 const UNION_ARRAYS: &[&str] = &[
@@ -557,7 +600,7 @@ pub fn unknown_key(raw: &str) -> Option<String> {
     }
     let mut doc: Doc = serde_json::from_str(raw).ok()?;
     doc.prune();
-    check(&table::N0, &doc, "", false).map(|(p, k)| format!("{p}: json: unknown field \"{k}\""))
+    check(&table::N0, &doc, "", false).map(|(p, e)| format!("{p}: {e}"))
 }
 
 #[cfg(test)]
@@ -617,6 +660,95 @@ mod tests {
 
     fn accepts(raw: &str) {
         assert_eq!(unknown_key(raw), None, "{raw}");
+    }
+
+    #[test]
+    fn unknown_and_removed_types_are_named_like_sing_box() {
+        let server = "legacy DNS server formats are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/migration/#migrate-to-new-dns-server-formats";
+        let vless = |transport: &str| {
+            format!(r#"{{"outbounds":[{{"type":"vless","transport":{transport}}}]}}"#)
+        };
+        for (raw, want) in [
+            (
+                r#"{"outbounds":[{"type":"direct"},{"type":"zz"}]}"#,
+                "outbounds[1]: unknown outbound type: zz",
+            ),
+            (
+                r#"{"outbounds":[{"tag":"a"}]}"#,
+                "outbounds[0]: unknown outbound type: ",
+            ),
+            (
+                r#"{"outbounds":[{"type":"dns","tag":"a"}]}"#,
+                "outbounds[0]: dns outbound is deprecated in sing-box 1.11.0 and removed in sing-box 1.13.0, use rule actions instead",
+            ),
+            (
+                r#"{"inbounds":[{"type":"zz"}]}"#,
+                "inbounds[0]: unknown inbound type: zz",
+            ),
+            (
+                r#"{"services":[{"type":"zz"}]}"#,
+                "services[0]: unknown inbound type: zz",
+            ),
+            (
+                r#"{"endpoints":[{"type":null,"tag":"a"}]}"#,
+                "endpoints[0]: unknown endpoint type: ",
+            ),
+            (
+                r#"{"dns":{"servers":[{"type":"rcode","tag":"a"}]}}"#,
+                "dns.servers[0]: unknown transport type: rcode",
+            ),
+            (
+                r#"{"dns":{"servers":[{"tag":"a","address":"1.1.1.1"}]}}"#,
+                &format!("dns.servers[0]: {server}"),
+            ),
+            (
+                r#"{"dns":{"servers":[{"type":"legacy"}]}}"#,
+                &format!("dns.servers[0]: {server}"),
+            ),
+            (
+                r#"{"dns":{"final":"a","fakeip":{"enabled":true}}}"#,
+                "dns: legacy DNS fakeip options are deprecated in sing-box 1.12.0 and removed in sing-box 1.14.0, checkout migration: https://sing-box.sagernet.org/migration/#migrate-to-new-dns-server-formats",
+            ),
+            (
+                r#"{"certificate_providers":[{"type":"zz"}]}"#,
+                "certificate_providers[0]: unknown certificate provider type: zz",
+            ),
+            (
+                r#"{"network_namespaces":[{"type":"zz"}]}"#,
+                "network_namespaces[0]: unknown network namespace type: zz",
+            ),
+            (
+                r#"{"outbounds":[{"type":"hysteria2","obfs":{"password":"p"}}]}"#,
+                "outbounds[0].obfs: unknown obfs type: ",
+            ),
+            (
+                &vless(r#"{"type":"zz"}"#),
+                "outbounds[0].transport: unknown transport type: zz",
+            ),
+            (
+                &vless(r#"{"path":"/"}"#),
+                "outbounds[0].transport: unknown transport type: ",
+            ),
+            (
+                r#"{"route":{"rule_set":[{"type":"zz","tag":"a"}]}}"#,
+                "route.rule_set[0]: unknown rule-set type: zz",
+            ),
+            (
+                r#"{"route":{"rules":[{"type":"zz"}]}}"#,
+                "route.rules[0]: unknown rule type: zz",
+            ),
+        ] {
+            rejects(raw, want);
+        }
+        for ok in [
+            r#"{"outbounds":[{"type":"wireguard","private_key":"k"}]}"#,
+            r#"{"outbounds":[{"type":5}]}"#,
+            r#"{"route":{"rules":[{"port":[53],"outbound":"a"}],"rule_set":[{"tag":"a","rules":[{"port":[1]}]}]}}"#,
+            r#"{"route":{"rule_set":[{"type":null,"tag":"a","rules":[]}],"rules":[{"type":null,"outbound":"a"}]}}"#,
+            &vless("{}"),
+        ] {
+            accepts(ok);
+        }
     }
 
     #[test]
@@ -739,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_types_are_left_to_the_type_check() {
+    fn a_masque_endpoint_is_accepted() {
         accepts(
             r#"{"endpoints":[{"type":"masque","tag":"warp-h3","endpoint_v4":"162.159.198.1","ipv4":"172.16.0.2","transport":"h3"}]}"#,
         );

@@ -491,7 +491,7 @@ impl RuleSetData {
     pub fn from_config(cfg: &RuleSetConfig) -> Result<Self> {
         let mut data = Self::default();
         match cfg.source_type.as_str() {
-            "inline" => {
+            "" | "inline" => {
                 if cfg.rules.iter().all(is_zero_json) {
                     bail!("empty inline rule-set");
                 }
