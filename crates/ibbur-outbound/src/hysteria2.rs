@@ -35,6 +35,7 @@ type UdpDemuxMap = Arc<RwLock<HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>>
 
 pub struct Hysteria2Outbound {
     tag: String,
+    bbr_profile: crate::bbr::Profile,
     server: TargetAddr,
     sni: String,
     password: String,
@@ -296,11 +297,10 @@ impl Hysteria2Outbound {
             .map(crate::hy2_socket::Obfs::from_config)
             .transpose()?;
         let down_bps = cfg.down_mbps.unwrap_or(0) * 125_000;
-        if let Some(p) = cfg.bbr_profile.as_deref().filter(|p| !p.is_empty())
-            && !matches!(p, "standard" | "conservative" | "aggressive")
-        {
-            bail!("unsupported BBR profile: {p}");
-        }
+        let name = cfg.bbr_profile.as_deref().unwrap_or_default();
+        let Some(bbr_profile) = crate::bbr::Profile::parse(name) else {
+            bail!("unsupported BBR profile: {name}");
+        };
         let quic = Hy2Quic::from_config(cfg)?;
         quic.transport()?;
         if let Some(r) = &cfg.realm {
@@ -315,6 +315,7 @@ impl Hysteria2Outbound {
 
         Ok(Self {
             tag: cfg.tag.clone(),
+            bbr_profile,
             server: TargetAddr::from_host_port(host, port),
             sni,
             password,
@@ -408,6 +409,7 @@ impl Hysteria2Outbound {
         let mut transport = self.quic.transport()?;
         transport.congestion_controller_factory(Arc::new(crate::hy2_cc::Hy2CcFactory {
             rate: Arc::clone(&rate),
+            profile: self.bbr_profile,
         }));
         client_cfg.transport_config(Arc::new(transport));
 
@@ -1872,6 +1874,194 @@ mod tests {
             Arc::new(quinn::TokioRuntime),
         )
         .unwrap()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Seen {
+        Sent(u64, quinn_proto::congestion::PacketInfo, bool),
+        AppLimited(u64),
+        Event(u64, u64, u64, u64),
+        Acked(quinn_proto::congestion::PacketInfo),
+        Lost(quinn_proto::congestion::PacketInfo),
+    }
+
+    #[derive(Clone, Default)]
+    struct Recorder(Arc<std::sync::Mutex<Vec<Seen>>>);
+
+    impl quinn::congestion::ControllerFactory for Recorder {
+        fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn quinn::congestion::Controller> {
+            Box::new((*self).clone())
+        }
+    }
+
+    impl quinn::congestion::Controller for Recorder {
+        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+        fn on_packet_sent(
+            &mut self,
+            _: Instant,
+            prior: u64,
+            packet: quinn_proto::congestion::PacketInfo,
+            counted: bool,
+        ) {
+            let mut log = self.0.lock().unwrap();
+            log.push(Seen::Sent(prior, packet, counted));
+        }
+        fn on_app_limited(&mut self, in_flight: u64) {
+            self.0.lock().unwrap().push(Seen::AppLimited(in_flight));
+        }
+        fn on_ack_event(&mut self, event: &quinn_proto::congestion::AckEvent<'_>) {
+            let mut log = self.0.lock().unwrap();
+            log.push(Seen::Event(
+                event.prior_in_flight,
+                event.least_unacked,
+                event.acked.len() as u64,
+                event.lost.len() as u64,
+            ));
+            log.extend(event.acked.iter().copied().map(Seen::Acked));
+            log.extend(event.lost.iter().copied().map(Seen::Lost));
+        }
+        fn pacing(&self) -> Option<quinn_proto::congestion::Pacing> {
+            Some(quinn_proto::congestion::Pacing {
+                bytes_per_second: 1_000_000,
+                burst_size: 12_000,
+            })
+        }
+        fn on_mtu_update(&mut self, _: u16) {}
+        fn window(&self) -> u64 {
+            1_000_000
+        }
+        fn clone_box(&self) -> Box<dyn quinn::congestion::Controller> {
+            Box::new(self.clone())
+        }
+        fn initial_window(&self) -> u64 {
+            1_000_000
+        }
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    async fn lossy_relay(server: SocketAddr) -> SocketAddr {
+        const DELAY: Duration = Duration::from_millis(10);
+        let near = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let far = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        far.connect(server).await.unwrap();
+        let addr = near.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut up, mut down) = (vec![0; 2048], vec![0; 2048]);
+            let (mut client, mut count) = (addr, 0);
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = near.recv_from(&mut up) => {
+                        client = from;
+                        count += 1;
+                        if count < 30 || count % 40 != 0 {
+                            let (far, data) = (Arc::clone(&far), up[..n].to_vec());
+                            tokio::spawn(async move {
+                                tokio::time::sleep(DELAY).await;
+                                let _ = far.send(&data).await;
+                            });
+                        }
+                    }
+                    Ok(n) = far.recv(&mut down) => {
+                        let (near, data) = (Arc::clone(&near), down[..n].to_vec());
+                        tokio::spawn(async move {
+                            tokio::time::sleep(DELAY).await;
+                            let _ = near.send_to(&data, client).await;
+                        });
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_controller_sees_every_packet_and_sets_the_rate() {
+        let server = quic_server();
+        let addr = lossy_relay(server.local_addr().unwrap()).await;
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            while let Ok(mut uni) = conn.accept_uni().await {
+                uni.read_to_end(1 << 20).await.unwrap();
+            }
+        });
+        let cfg: OutboundConfig = serde_json::from_value(serde_json::json!({
+            "type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443,
+            "disable_chrome_parrot": true, "tls": {"enabled": true, "insecure": true}
+        }))
+        .unwrap();
+        let out = Hysteria2Outbound::from_config(&cfg, DialOptions::default()).unwrap();
+        let recorder = Recorder::default();
+        let mut transport = quinn::TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(recorder.clone()));
+        transport.mtu_discovery_config(None);
+        let mut client = ClientConfig::new(out.quic_crypto.clone());
+        client.transport_config(Arc::new(transport));
+        let endpoint = Endpoint::new(
+            new_pure_endpoint_config().unwrap(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let conn = endpoint.connect_with(client, addr, "x").unwrap();
+        let conn = conn.await.unwrap();
+        let send = async |len: usize| {
+            let mut uni = conn.open_uni().await.unwrap();
+            uni.write_all(&vec![0; len]).await.unwrap();
+            uni.finish().unwrap();
+            uni.stopped().await.unwrap();
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        send(300_000).await;
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(280), "{took:?}");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = recorder.0.lock().unwrap().len();
+        send(5000).await;
+
+        let log = recorder.0.lock().unwrap().clone();
+        assert_eq!(log[before], Seen::AppLimited(0));
+        assert!(matches!(
+            log[before + 1..before + 3],
+            [Seen::Sent(..), Seen::Sent(..)]
+        ));
+        let mut outstanding = std::collections::BTreeMap::new();
+        let mut last = None;
+        let (mut events, mut floor) = (0, 0);
+        for (i, seen) in log.iter().enumerate() {
+            let in_flight = outstanding.values().sum::<u64>();
+            match *seen {
+                Seen::Sent(prior, packet, counted) => {
+                    assert!(last < Some(packet.number));
+                    assert!(outstanding.range(..floor).next().is_none());
+                    last = Some(packet.number);
+                    if i >= before {
+                        assert_eq!(prior, in_flight);
+                    }
+                    if counted {
+                        outstanding.insert(packet.number, packet.bytes);
+                    }
+                }
+                Seen::Acked(packet) | Seen::Lost(packet) => {
+                    assert_eq!(outstanding.remove(&packet.number), Some(packet.bytes));
+                }
+                Seen::Event(prior, least, acked, lost) => {
+                    events += 1;
+                    assert!(acked + lost > 0);
+                    floor = least;
+                    if i >= before {
+                        assert_eq!(prior, in_flight);
+                    }
+                }
+                Seen::AppLimited(_) => {}
+            }
+        }
+        assert!(events > 10);
+        assert!(log.iter().any(|seen| matches!(seen, Seen::Lost(_))));
     }
 
     async fn handshake_flight(extra: serde_json::Value, split: bool) -> Vec<(usize, Vec<u8>)> {

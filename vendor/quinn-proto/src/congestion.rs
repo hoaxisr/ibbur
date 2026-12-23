@@ -59,6 +59,30 @@ pub trait Controller: Send + Sync {
         lost_bytes: u64,
     );
 
+    /// A 1-RTT packet was sent
+    #[allow(unused_variables)]
+    fn on_packet_sent(
+        &mut self,
+        now: Instant,
+        prior_in_flight: u64,
+        packet: PacketInfo,
+        ack_eliciting: bool,
+    ) {
+    }
+
+    /// The sender ran out of data while the window still had room
+    #[allow(unused_variables)]
+    fn on_app_limited(&mut self, in_flight: u64) {}
+
+    /// One ACK frame or loss timer in the 1-RTT space was processed
+    #[allow(unused_variables)]
+    fn on_ack_event(&mut self, event: &AckEvent<'_>) {}
+
+    /// Send rate and burst that replace the pacing derived from the window
+    fn pacing(&self) -> Option<Pacing> {
+        None
+    }
+
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
 
@@ -82,6 +106,38 @@ pub trait Controller: Send + Sync {
 
     /// Returns Self for use in down-casting to extract implementation details
     fn into_any(self: Box<Self>) -> Box<dyn Any>;
+}
+
+/// Token bucket parameters requested by a controller
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Pacing {
+    /// Refill rate
+    pub bytes_per_second: u64,
+    /// Bucket size
+    pub burst_size: u64,
+}
+
+/// Number and size of a 1-RTT packet
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PacketInfo {
+    /// Packet number
+    pub number: u64,
+    /// Size counted as in flight
+    pub bytes: u64,
+}
+
+/// Ack-eliciting packets acknowledged and lost together
+pub struct AckEvent<'a> {
+    /// Time of the event
+    pub now: Instant,
+    /// Bytes in flight before the event
+    pub prior_in_flight: u64,
+    /// Newly acknowledged packets in ascending order
+    pub acked: &'a [PacketInfo],
+    /// Newly lost packets in ascending order
+    pub lost: &'a [PacketInfo],
+    /// Every packet below this number is acknowledged, lost or forgotten
+    pub least_unacked: u64,
 }
 
 /// Common congestion controller metrics

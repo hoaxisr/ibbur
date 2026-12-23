@@ -5,6 +5,7 @@ use tracing::{debug, trace, trace_span};
 use super::{Connection, SentFrames, spaces::SentPacket};
 use crate::{
     ConnectionId, Instant, TransportError, TransportErrorCode,
+    congestion::PacketInfo,
     connection::ConnectionSide,
     frame::{self, Close, FrameStruct},
     packet::{FIXED_BIT, Header, InitialHeader, LongType, PacketNumber, PartialEncode, SpaceId},
@@ -233,6 +234,13 @@ impl PacketBuilder {
             stream_frames: sent.stream_frames,
         };
 
+        if space_id == SpaceId::Data {
+            let info = PacketInfo {
+                number: exact_number,
+                bytes: size.into(),
+            };
+            conn.report_sent(now, info, ack_eliciting);
+        }
         conn.path
             .sent(exact_number, packet, &mut conn.spaces[space_id]);
         conn.stats.path.sent_packets += 1;

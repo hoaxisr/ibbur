@@ -15,6 +15,7 @@ use thiserror::Error;
 use tracing::{debug, error, trace, trace_span, warn};
 
 use crate::{
+    congestion::{AckEvent, PacketInfo},
     Dir, Duration, EndpointConfig, Frame, Instant, MAX_CID_SIZE, MAX_STREAM_COUNT,
     MIN_INITIAL_SIZE, Side, StreamId, TIMER_GRANULARITY, TokenStore, Transmit, TransportError,
     TransportErrorCode, VarInt,
@@ -235,6 +236,7 @@ pub struct Connection {
     /// Whether the last `poll_transmit` call yielded no data because there was
     /// no outgoing application data.
     app_limited: bool,
+    app_limited_since: Option<Instant>,
 
     streams: StreamsState,
     /// Surplus remote CIDs for future use on new paths
@@ -349,6 +351,7 @@ impl Connection {
             pto_count: 0,
 
             app_limited: false,
+            app_limited_since: None,
             receiving_ecn: false,
             total_authed_packets: 0,
 
@@ -631,13 +634,17 @@ impl Connection {
 
                     // Check whether the next datagram is blocked by pacing
                     let smoothed_rtt = self.path.rtt.get();
-                    if let Some(delay) = self.path.pacing.delay(
-                        smoothed_rtt,
-                        bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
-                        now,
-                    ) {
+                    let delay = match self.path.congestion.pacing() {
+                        Some(pacing) => self.path.pacing.delay_at_rate(bytes_to_send, pacing, now),
+                        None => self.path.pacing.delay(
+                            smoothed_rtt,
+                            bytes_to_send,
+                            self.path.current_mtu(),
+                            self.path.congestion.window(),
+                            now,
+                        ),
+                    };
+                    if let Some(delay) = delay {
                         self.timers.set(Timer::Pacing, delay);
                         congestion_blocked = true;
                         // Loss probes should be subject to pacing, even though
@@ -954,6 +961,9 @@ impl Connection {
         }
 
         self.app_limited = buf.is_empty() && !congestion_blocked;
+        if buf.is_empty() {
+            self.update_app_limited(now);
+        }
 
         // Send MTU probe if necessary
         if buf.is_empty() && self.state.is_established() {
@@ -1509,6 +1519,8 @@ impl Connection {
             return Ok(());
         }
 
+        let prior_in_flight = self.path.in_flight.bytes;
+        let mut acked = Vec::new();
         let mut ack_eliciting_acked = false;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
@@ -1521,6 +1533,12 @@ impl Connection {
                     self.spaces[space].pending_acks.subtract_below(acked);
                 }
                 ack_eliciting_acked |= info.ack_eliciting;
+                if info.ack_eliciting && self.path.challenge.is_none() {
+                    acked.push(PacketInfo {
+                        number: packet,
+                        bytes: info.size.into(),
+                    });
+                }
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
@@ -1562,7 +1580,8 @@ impl Connection {
         }
 
         // Must be called before crypto/pto_count are clobbered
-        self.detect_lost_packets(now, space, true);
+        let lost = self.detect_lost_packets(now, space, true);
+        self.report_ack_event(now, space, prior_in_flight, &acked, &lost);
 
         if self.peer_completed_address_validation() {
             self.pto_count = 0;
@@ -1664,7 +1683,9 @@ impl Connection {
     fn on_loss_detection_timeout(&mut self, now: Instant) {
         if let Some((_, pn_space)) = self.loss_time_and_space() {
             // Time threshold loss Detection
-            self.detect_lost_packets(now, pn_space, false);
+            let prior_in_flight = self.path.in_flight.bytes;
+            let lost = self.detect_lost_packets(now, pn_space, false);
+            self.report_ack_event(now, pn_space, prior_in_flight, &[], &lost);
             self.set_loss_detection_timer(now);
             return;
         }
@@ -1698,7 +1719,68 @@ impl Connection {
         self.set_loss_detection_timer(now);
     }
 
-    fn detect_lost_packets(&mut self, now: Instant, pn_space: SpaceId, due_to_ack: bool) {
+    fn report_sent(&mut self, now: Instant, packet: PacketInfo, ack_eliciting: bool) {
+        const APP_LIMITED_THRESHOLD: Duration = Duration::from_millis(2);
+        let prior = self.path.in_flight.bytes;
+        let idle = self
+            .app_limited_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= APP_LIMITED_THRESHOLD);
+        if idle && prior < self.path.congestion.window() {
+            self.path.congestion.on_app_limited(prior);
+            self.app_limited_since = None;
+        }
+        self.path
+            .congestion
+            .on_packet_sent(now, prior, packet, ack_eliciting);
+    }
+
+    fn update_app_limited(&mut self, now: Instant) {
+        let mtu = self.path.current_mtu().into();
+        let blocked = self.path.in_flight.bytes + mtu >= self.path.congestion.window()
+            || self
+                .path
+                .congestion
+                .pacing()
+                .is_some_and(|p| self.path.pacing.delay_at_rate(mtu, p, now).is_some());
+        if blocked {
+            self.app_limited_since = None;
+        } else {
+            self.app_limited_since.get_or_insert(now);
+        }
+    }
+
+    fn report_ack_event(
+        &mut self,
+        now: Instant,
+        space: SpaceId,
+        prior_in_flight: u64,
+        acked: &[PacketInfo],
+        lost: &[PacketInfo],
+    ) {
+        if space != SpaceId::Data || (acked.is_empty() && lost.is_empty()) {
+            return;
+        }
+        let packets = &self.spaces[space];
+        let least_unacked = match packets.sent_packets.first_key_value() {
+            Some((&number, _)) => number,
+            None => packets.next_packet_number,
+        };
+        self.path.congestion.on_ack_event(&AckEvent {
+            now,
+            prior_in_flight,
+            acked,
+            lost,
+            least_unacked,
+        });
+    }
+
+    fn detect_lost_packets(
+        &mut self,
+        now: Instant,
+        pn_space: SpaceId,
+        due_to_ack: bool,
+    ) -> Vec<PacketInfo> {
+        let mut lost_infos = Vec::new();
         let mut lost_packets = Vec::<u64>::new();
         let mut lost_mtu_probe = None;
         let in_flight_mtu_probe = self.path.mtud.in_flight_mtu_probe();
@@ -1793,6 +1875,12 @@ impl Connection {
                     self.orig_rem_cid,
                 );
                 self.remove_in_flight(&info);
+                if info.ack_eliciting {
+                    lost_infos.push(PacketInfo {
+                        number: packet,
+                        bytes: info.size.into(),
+                    });
+                }
                 for frame in info.stream_frames {
                     self.streams.retransmit(frame);
                 }
@@ -1829,6 +1917,7 @@ impl Connection {
             self.path.mtud.on_probe_lost();
             self.stats.path.lost_plpmtud_probes += 1;
         }
+        lost_infos
     }
 
     fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {

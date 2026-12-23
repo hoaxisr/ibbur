@@ -1,6 +1,6 @@
 //! Pacing of packet transmissions.
 
-use crate::{Duration, Instant};
+use crate::{Duration, Instant, congestion::Pacing};
 
 use tracing::warn;
 
@@ -36,6 +36,25 @@ impl Pacer {
     /// Record that a packet has been transmitted.
     pub(super) fn on_transmit(&mut self, packet_length: u16) {
         self.tokens = self.tokens.saturating_sub(packet_length.into())
+    }
+
+    pub(super) fn delay_at_rate(
+        &mut self,
+        bytes_to_send: u64,
+        pacing: Pacing,
+        now: Instant,
+    ) -> Option<Instant> {
+        let elapsed = now.saturating_duration_since(self.prev);
+        let nanos = elapsed.min(Duration::from_secs(1)).as_nanos() as u64;
+        let refill = nanos.saturating_mul(pacing.bytes_per_second) / 1_000_000_000;
+        self.tokens = (self.tokens.saturating_add(refill)).min(pacing.burst_size);
+        self.prev = now;
+        if self.tokens >= bytes_to_send {
+            return None;
+        }
+        let missing = (bytes_to_send - self.tokens).saturating_mul(1_000_000_000);
+        let wait = Duration::from_nanos(missing.div_ceil(pacing.bytes_per_second.max(1)));
+        Some(now + wait.max(MIN_CONTROLLER_DELAY))
     }
 
     /// Return how long we need to wait before sending `bytes_to_send`
@@ -136,6 +155,8 @@ fn optimal_capacity(smoothed_rtt: Duration, window: u64, mtu: u16) -> u64 {
     capacity.clamp(MIN_BURST_SIZE * mtu as u64, MAX_BURST_SIZE * mtu as u64)
 }
 
+const MIN_CONTROLLER_DELAY: Duration = Duration::from_millis(1);
+
 /// The burst interval
 ///
 /// The capacity will we refilled in 4/5 of that time.
@@ -153,6 +174,26 @@ const MAX_BURST_SIZE: u64 = 256;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn controller_rate_refills_the_bucket_up_to_the_burst() {
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let mut pacer = Pacer::new(Duration::from_millis(100), 30_000, 1000, start);
+        let pacing = Pacing {
+            bytes_per_second: 1_000_000,
+            burst_size: 10_000,
+        };
+        pacer.tokens = 0;
+        assert_eq!(pacer.delay_at_rate(1000, pacing, at(0)), Some(at(1000)));
+        assert_eq!(pacer.delay_at_rate(4000, pacing, at(1000)), Some(at(4000)));
+        assert_eq!(pacer.delay_at_rate(1200, pacing, at(1100)), Some(at(2100)));
+        assert_eq!(pacer.delay_at_rate(4000, pacing, at(4000)), None);
+        pacer.on_transmit(4000);
+        assert_eq!(pacer.tokens, 0);
+        assert_eq!(pacer.delay_at_rate(10_000, pacing, at(900_000)), None);
+        assert_eq!(pacer.tokens, 10_000);
+    }
 
     #[test]
     fn does_not_panic_on_bad_instant() {
