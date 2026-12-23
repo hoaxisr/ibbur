@@ -508,8 +508,10 @@ impl RuleSetData {
                     .path
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("local rule_set '{}' missing path", cfg.tag))?;
-                let bytes = fs::read(path).with_context(|| {
-                    format!("failed to read rule_set '{}' at '{}'", cfg.tag, path)
+                let bytes = fs::read(path).map_err(|e| {
+                    let text = e.to_string();
+                    let text = text.split(" (os error").next().unwrap_or(&text);
+                    anyhow::anyhow!("open {path}: {}", text.to_ascii_lowercase())
                 })?;
                 let format = if path.ends_with(".srs") {
                     "binary"

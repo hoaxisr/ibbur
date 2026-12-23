@@ -437,9 +437,40 @@ impl DnsServerConfig {
                 })
         }
     }
+
+    fn check_address(&self) -> Result<()> {
+        if self.is_fakeip_server() {
+            if trimmed(&self.inet4_range).is_none() && trimmed(&self.inet6_range).is_none() {
+                bail!("at least one of inet4_range or inet6_range must be set");
+            }
+            return Ok(());
+        }
+        let (port, needs_name) = match self.server_type.as_deref().unwrap_or("") {
+            "udp" | "tcp" => (53, false),
+            "tls" | "quic" => (853, true),
+            "https" | "h3" => (443, true),
+            _ => return Ok(()),
+        };
+        if trimmed(&self.server).is_some() {
+            return Ok(());
+        }
+        let named = self
+            .tls
+            .as_ref()
+            .is_some_and(|t| t.insecure || trimmed(&t.server_name).is_some());
+        if needs_name && !named {
+            bail!("missing server_name or insecure=true");
+        }
+        let port = self.server_port.filter(|p| *p != 0).unwrap_or(port);
+        bail!("invalid server address: :{port}")
+    }
 }
 
 impl DnsConfig {
+    fn final_tag(&self) -> Option<&str> {
+        self.final_server.as_deref().filter(|t| !t.is_empty())
+    }
+
     /// Resolves the effective FakeIP configuration across both legacy (`dns.fakeip.enabled: true`)
     /// and sing-box 1.12 typed servers (`{"type": "fakeip", "inet4_range": ..., "inet6_range": ...}`).
     pub fn effective_fakeip_config(&self) -> Option<FakeIpConfig> {
@@ -2318,7 +2349,18 @@ pub fn user_uuid(s: &str) -> uuid::Uuid {
         .unwrap_or_else(|_| uuid::Uuid::new_v5(&uuid::Uuid::nil(), s.as_bytes()))
 }
 
+fn trimmed(tag: &Option<String>) -> Option<&str> {
+    tag.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl OutboundConfig {
+    fn is_group(&self) -> bool {
+        matches!(
+            self.outbound_type.as_str(),
+            "selector" | "urltest" | "fallback"
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         let ob = self;
         if let Some(tr) = ob.transport.as_ref().and_then(TransportField::as_config)
@@ -2616,15 +2658,7 @@ impl OutboundConfig {
                     );
                 }
             }
-            "selector" | "urltest" | "fallback" => {
-                if ob.outbounds.is_empty() {
-                    bail!(
-                        "{} outbound '{}' has empty member list",
-                        ob.outbound_type,
-                        ob.tag
-                    );
-                }
-            }
+            "selector" | "urltest" | "fallback" => {}
             "wireguard" | "awg" | "masque" => {
                 if ob.outbound_type == "masque"
                     && let Some(tf) = &ob.transport
@@ -2834,6 +2868,8 @@ fn shared_client_dial(
     )
     .map_err(|e| format!("create shared http_client[{}]: {e}", c.tag))
 }
+
+const TUN_STACK_DEPRECATED: &str = "`stack` option in TUN is deprecated in sing-box 1.15.0 and will be removed in sing-box 1.17.0, checkout documentation for migration: https://sing-box.sagernet.org/migration/#migrate-tun-stack";
 
 fn deprecation(allowed: bool) -> Result<()> {
     if !allowed {
@@ -3093,187 +3129,51 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         check_http_clients(&self.http_clients)?;
+        self.check_items()?;
+        self.check_references()?;
+        self.check_rule_targets()
+    }
+
+    pub fn check_items(&self) -> Result<()> {
         let mut outbound_tags = HashSet::new();
         if self.uses_fallback_direct() {
             outbound_tags.insert("direct");
         }
-        for ob in &self.outbounds {
-            if !outbound_tags.insert(ob.tag.as_str()) {
-                bail!("duplicate outbound/endpoint tag: {}", ob.tag);
-            }
-            ob.validate()?;
-        }
-
-        for (i, ep) in self.endpoints.iter().enumerate() {
-            if !outbound_tags.insert(ep.tag.as_str()) {
-                bail!("duplicate outbound/endpoint tag: {}", ep.tag);
-            }
-            validate_endpoint_config(ep).with_context(|| format!("initialize endpoint[{i}]"))?;
-        }
-
-        // Verify group members, detour targets, unsupported QUIC/raw-UDP detours,
-        // and reject any cycles across the combined group + detour graph (H13).
-        let mut dep_edges: HashMap<&str, Vec<&str>> = HashMap::new();
-        for ob in &self.outbounds {
-            let mut edges = Vec::new();
-            if matches!(
-                ob.outbound_type.as_str(),
-                "selector" | "urltest" | "fallback"
-            ) {
-                for m in &ob.outbounds {
-                    if !outbound_tags.contains(m.as_str()) {
-                        bail!(
-                            "group outbound '{}' references unknown outbound '{}'",
-                            ob.tag,
-                            m
-                        );
-                    }
-                    edges.push(m.as_str());
-                }
-                if let Some(def) = &ob.default
-                    && !ob.outbounds.iter().any(|x| x == def)
-                {
-                    bail!("group '{}' default '{}' not in outbounds list", ob.tag, def);
-                }
-            }
-            if let Some(detour) = ob
-                .detour
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !outbound_tags.contains(detour) {
-                    bail!(
-                        "outbound '{}' detour references unknown outbound '{}'",
-                        ob.tag,
-                        detour
-                    );
-                }
-                let mieru_udp = ob.outbound_type == "mieru"
-                    && ob
-                        .transport
-                        .as_ref()
-                        .and_then(|t| t.as_name())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("udp"));
-                let masque_h3 =
-                    ob.outbound_type == "masque" && !ob.to_endpoint_config().masque_uses_h2();
-                if matches!(
-                    ob.outbound_type.as_str(),
-                    "hysteria2"
-                        | "tuic"
-                        | "wireguard"
-                        | "awg"
-                        | "desync"
-                        | "selector"
-                        | "urltest"
-                        | "fallback"
-                        | "block"
-                ) || (ob.outbound_type == "naive" && ob.quic)
-                    || mieru_udp
-                    || masque_h3
-                {
-                    bail!(
-                        "outbound '{}' ({}) does not support detour '{}'",
-                        ob.tag,
-                        ob.outbound_type,
-                        detour
-                    );
-                }
-                edges.push(detour);
-            }
-            if ob.outbound_type == "desync"
-                && let Some(fb) = ob
-                    .desync_fallback
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                if !outbound_tags.contains(fb) {
-                    bail!(
-                        "desync outbound '{}' desync_fallback references unknown outbound '{}'",
-                        ob.tag,
-                        fb
-                    );
-                }
-                if fb == ob.tag {
-                    bail!(
-                        "desync outbound '{}' cannot reference itself as desync_fallback",
-                        ob.tag
-                    );
-                }
-                edges.push(fb);
-            }
-            if !edges.is_empty() {
-                dep_edges.insert(ob.tag.as_str(), edges);
-            }
-        }
-        for ep in &self.endpoints {
-            if let Some(detour) = ep
-                .detour
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if !outbound_tags.contains(detour) {
-                    bail!(
-                        "endpoint '{}' detour references unknown outbound '{}'",
-                        ep.tag,
-                        detour
-                    );
-                }
-                if ep.endpoint_type == "masque" && !ep.masque_uses_h2() {
-                    bail!(
-                        "endpoint '{}' ({}) does not support detour '{}' (only MASQUE HTTP/2 supports detour)",
-                        ep.tag,
-                        ep.endpoint_type,
-                        detour
-                    );
-                }
-                dep_edges.insert(ep.tag.as_str(), vec![detour]);
-            }
-        }
-        // DFS cycle check over combined group + detour graph (0=unvisited, 1=visiting, 2=done)
-        let mut color: HashMap<&str, u8> = HashMap::new();
-        for &start in dep_edges.keys() {
-            if color.get(start).copied().unwrap_or(0) != 0 {
-                continue;
-            }
-            let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
-            color.insert(start, 1);
-            while let Some((node, idx)) = stack.last_mut() {
-                let members = dep_edges.get(*node).map(Vec::as_slice).unwrap_or(&[]);
-                if *idx < members.len() {
-                    let next = members[*idx];
-                    *idx += 1;
-                    if dep_edges.contains_key(next) {
-                        match color.get(next).copied().unwrap_or(0) {
-                            1 => bail!("outbound dependency cycle detected involving '{next}'"),
-                            0 => {
-                                color.insert(next, 1);
-                                stack.push((next, 0));
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    color.insert(*node, 2);
-                    stack.pop();
-                }
+        for tag in self
+            .outbounds
+            .iter()
+            .map(|o| &o.tag)
+            .chain(self.endpoints.iter().map(|e| &e.tag))
+        {
+            if !outbound_tags.insert(tag.as_str()) {
+                bail!("duplicate outbound/endpoint tag: {tag}");
             }
         }
 
         let mut dns_server_tags: HashSet<&str> = HashSet::new();
         let mut forwarding_dns_tags: HashSet<&str> = HashSet::new();
         if let Some(dns) = &self.dns {
-            for srv in &dns.servers {
-                let tag = srv.tag.trim();
-                if !tag.is_empty() {
-                    if !dns_server_tags.insert(tag) {
-                        bail!("duplicate dns server tag '{tag}'");
+            let default_tag = dns.final_tag();
+            let mut has_fakeip = false;
+            for (i, srv) in dns.servers.iter().enumerate() {
+                srv.check_address()
+                    .with_context(|| format!("initialize DNS server[{i}]"))?;
+                let tag = srv.tag.as_str();
+                if !tag.is_empty() && !dns_server_tags.insert(tag) {
+                    bail!("initialize DNS server[{i}]: duplicate DNS server tag: {tag}");
+                }
+                if srv.is_fakeip_server() {
+                    if default_tag.map_or(i == 0, |t| t == tag) {
+                        bail!("initialize DNS server[{i}]: default server cannot be fakeip");
                     }
-                    if !srv.is_fakeip_server() && !srv.is_rcode_server() {
-                        forwarding_dns_tags.insert(tag);
+                    if has_fakeip {
+                        bail!(
+                            "initialize DNS server[{i}]: multiple fakeip server are not supported"
+                        );
                     }
+                    has_fakeip = true;
+                } else if !tag.is_empty() && !srv.is_rcode_server() {
+                    forwarding_dns_tags.insert(tag);
                 }
                 if let Some(cs) = srv
                     .client_subnet
@@ -3310,42 +3210,10 @@ impl Config {
                     })?;
                 }
             }
-            if let Some(fin) = dns
-                .final_server
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                && !dns_server_tags.contains(fin)
-            {
-                bail!("dns.final references unknown dns server '{}'", fin);
-            }
-            for rule in &dns.rules {
-                if let Some(srv) = rule
-                    .server
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && !dns_server_tags.contains(srv)
-                    && !(dns.servers.is_empty() && rule.server.as_deref() == Some("local"))
-                {
-                    bail!("dns rule references unknown dns server '{}'", srv);
-                }
-            }
         }
 
-        for (i, ob) in self.outbounds.iter().enumerate() {
-            if let Some(dr_tag) = ob.domain_resolver.as_ref().and_then(|r| r.server()) {
-                if !dns_server_tags.contains(dr_tag) {
-                    bail!("initialize outbound[{i}]: domain resolver not found: {dr_tag}");
-                }
-                if !forwarding_dns_tags.contains(dr_tag) {
-                    bail!(
-                        "outbound '{}' domain_resolver '{}' must reference a forwarding DNS server (not fakeip/rcode)",
-                        ob.tag,
-                        dr_tag
-                    );
-                }
-            }
+        for (i, ep) in self.endpoints.iter().enumerate() {
+            validate_endpoint_config(ep).with_context(|| format!("initialize endpoint[{i}]"))?;
         }
         for (i, ep) in self.endpoints.iter().enumerate() {
             if let Some(dr_tag) = ep.domain_resolver.as_ref().and_then(|r| r.server()) {
@@ -3356,6 +3224,42 @@ impl Config {
                     bail!(
                         "endpoint '{}' domain_resolver '{}' must reference a forwarding DNS server (not fakeip/rcode)",
                         ep.tag,
+                        dr_tag
+                    );
+                }
+            }
+        }
+        let mut inbound_tags = HashSet::new();
+        for (i, ib) in self.inbounds.iter().enumerate() {
+            ib.refuse_legacy()
+                .with_context(|| format!("inbounds[{i}]"))?;
+            if !ib.tag.is_empty() && !inbound_tags.insert(ib.tag.as_str()) {
+                bail!("duplicate inbound tag '{}'", ib.tag);
+            }
+            match ib.inbound_type.as_str() {
+                "socks" | "socks5" | "http" | "mixed" | "tproxy" | "redirect" | "tun" => {}
+                other => {
+                    bail!("unsupported inbound type '{}' (tag '{}')", other, ib.tag);
+                }
+            }
+            if ib.inbound_type == "tun" && ib.stack.as_deref().is_some_and(|s| !s.is_empty()) {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| eprintln!("WARN[0000] {TUN_STACK_DEPRECATED}"));
+            }
+        }
+
+        for ob in &self.outbounds {
+            ob.validate()?;
+        }
+        for (i, ob) in self.outbounds.iter().enumerate() {
+            if let Some(dr_tag) = ob.domain_resolver.as_ref().and_then(|r| r.server()) {
+                if !dns_server_tags.contains(dr_tag) {
+                    bail!("initialize outbound[{i}]: domain resolver not found: {dr_tag}");
+                }
+                if !forwarding_dns_tags.contains(dr_tag) {
+                    bail!(
+                        "outbound '{}' domain_resolver '{}' must reference a forwarding DNS server (not fakeip/rcode)",
+                        ob.tag,
                         dr_tag
                     );
                 }
@@ -3398,36 +3302,131 @@ impl Config {
         }
         self.check_domain_resolvers(deprecated_feature_enabled("MISSING_DOMAIN_RESOLVER"))?;
 
-        let mut inbound_tags = HashSet::new();
-        for (i, ib) in self.inbounds.iter().enumerate() {
-            ib.refuse_legacy()
-                .with_context(|| format!("inbounds[{i}]"))?;
-            if !ib.tag.is_empty() && !inbound_tags.insert(ib.tag.as_str()) {
-                bail!("duplicate inbound tag '{}'", ib.tag);
-            }
-            match ib.inbound_type.as_str() {
-                "socks" | "socks5" | "http" | "mixed" | "tproxy" | "redirect" | "tun" => {}
-                other => {
-                    bail!("unsupported inbound type '{}' (tag '{}')", other, ib.tag);
-                }
-            }
-        }
+        Ok(())
+    }
 
-        if let Some(route) = &self.route {
-            if let Some(fin) = self.route_final()
-                && !outbound_tags.contains(fin)
-            {
-                bail!("route.final references unknown outbound '{}'", fin);
-            }
-            for rule in &route.rules {
-                if let Some(ob) = &rule.outbound
-                    && !outbound_tags.contains(ob.as_str())
+    pub fn check_references(&self) -> Result<()> {
+        if let Some(fin) = self.route_final()
+            && !self.has_outbound(fin)
+        {
+            bail!("default outbound not found: {fin}");
+        }
+        self.check_dependencies()?;
+        if let Some(fin) = self.dns.as_ref().and_then(DnsConfig::final_tag)
+            && !self.dns_tags().contains(fin)
+        {
+            bail!("default DNS server not found: {fin}");
+        }
+        if let Some(dns) = &self.dns {
+            let tags = self.dns_tags();
+            for (i, rule) in dns.rules.iter().enumerate() {
+                if let Some(tag) = rule.server.as_deref().filter(|t| !t.trim().is_empty())
+                    && !tags.contains(tag.trim())
+                    && !(tags.is_empty() && tag == "local")
                 {
-                    bail!("route rule references unknown outbound '{}'", ob);
+                    bail!("initialize dns router: dns rule[{i}]: server not found: {tag}");
                 }
             }
         }
+        Ok(())
+    }
 
+    fn has_outbound(&self, tag: &str) -> bool {
+        self.outbounds.iter().any(|o| o.tag == tag)
+            || self.endpoints.iter().any(|e| e.tag == tag)
+            || (tag == "direct" && self.uses_fallback_direct())
+    }
+
+    fn check_dependencies(&self) -> Result<()> {
+        let mut nodes: Vec<(&str, Vec<&str>)> = Vec::new();
+        for ob in &self.outbounds {
+            let mut deps: Vec<&str> = Vec::new();
+            if ob.is_group() {
+                deps.extend(ob.outbounds.iter().map(String::as_str));
+            }
+            deps.extend(trimmed(&ob.detour));
+            nodes.push((&ob.tag, deps));
+        }
+        if self.uses_fallback_direct() {
+            nodes.push(("direct", Vec::new()));
+        }
+        for ep in &self.endpoints {
+            nodes.push((&ep.tag, trimmed(&ep.detour).into_iter().collect()));
+        }
+
+        let mut sorted: HashSet<&str> = HashSet::new();
+        loop {
+            let before = sorted.len();
+            for (tag, deps) in &nodes {
+                if deps.iter().all(|d| sorted.contains(d)) {
+                    sorted.insert(tag);
+                }
+            }
+            if sorted.len() == before {
+                break;
+            }
+        }
+        let Some(mut node) = nodes.iter().find(|(tag, _)| !sorted.contains(tag)) else {
+            return Ok(());
+        };
+        let mut tree = vec![node.0];
+        while let Some(&next) = node.1.iter().find(|d| !sorted.contains(*d)) {
+            if tree.contains(&next) {
+                bail!(
+                    "circular outbound dependency: {} -> {next}",
+                    tree.join(" -> ")
+                );
+            }
+            let Some(found) = nodes.iter().find(|(tag, _)| *tag == next) else {
+                bail!("dependency[{next}] not found for outbound[{}]", node.0);
+            };
+            tree.push(next);
+            node = found;
+        }
+        Ok(())
+    }
+
+    pub fn check_rule_targets(&self) -> Result<()> {
+        let dns_tags = self.dns_tags();
+        for (i, rule) in self.route.iter().flat_map(|r| &r.rules).enumerate() {
+            if let Some(tag) = rule.outbound.as_deref().filter(|t| !t.is_empty())
+                && !self.has_outbound(tag)
+            {
+                bail!("initialize router: rule[{i}]: outbound not found: {tag}");
+            }
+            if rule.action.as_deref() == Some("resolve")
+                && let Some(tag) = rule.server.as_deref().filter(|t| !t.is_empty())
+                && !dns_tags.contains(tag)
+                && !(dns_tags.is_empty() && tag == "local")
+            {
+                bail!("initialize router: rule[{i}]: DNS server not found: {tag}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_start(&self) -> Result<()> {
+        let sets: HashSet<&str> = self
+            .route
+            .iter()
+            .flat_map(|r| &r.rule_set)
+            .map(|s| s.tag.as_str())
+            .collect();
+        fn missing<'a>(r: &'a RouteRuleConfig, sets: &HashSet<&str>) -> Option<&'a str> {
+            r.rule_set
+                .0
+                .iter()
+                .map(String::as_str)
+                .find(|t| !sets.contains(t))
+                .or_else(|| r.rules.iter().find_map(|c| missing(c, sets)))
+        }
+        for (i, rule) in self.route.iter().flat_map(|r| &r.rules).enumerate() {
+            if let Some(tag) = missing(rule, &sets) {
+                bail!(
+                    "start service: start router: initialize rule[{i}]: rule-set not found: {tag}"
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -3496,7 +3495,7 @@ mod tests {
             ]
         }"#;
         let err = Config::from_json_str(raw).unwrap_err().to_string();
-        assert!(err.contains("cycle"), "expected cycle error, got: {err}");
+        assert_eq!(err, "circular outbound dependency: g1 -> g2 -> g1");
     }
 
     #[test]
@@ -3833,6 +3832,133 @@ mod tests {
             Config::from_json_str(&dr).unwrap_err().to_string(),
             "create direct outbound for fallback: default domain resolver not found: zz"
         );
+    }
+
+    #[test]
+    fn the_final_dns_server_is_compared_as_written() {
+        let err = |tag: &str, fin: &str| {
+            let cfg = format!(
+                r#"{{"dns":{{"servers":[{{"type":"local","tag":"{tag}"}}],"final":"{fin}"}}}}"#
+            );
+            Config::from_json_str(&cfg).map_or_else(|e| format!("{e:#}"), |_| String::new())
+        };
+        assert_eq!(err(" l ", " l "), "");
+        assert_eq!(err("l", ""), "");
+        assert_eq!(err("l", " l"), "default DNS server not found:  l");
+        assert_eq!(err("l", " "), "default DNS server not found:  ");
+    }
+
+    #[test]
+    fn endpoint_detours_are_checked_against_the_fallback_direct_too() {
+        let err = |detour: &str| {
+            let cfg = format!(
+                r#"{{"endpoints":[{{"type":"wireguard","tag":"w","private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=","detour":"{detour}"}}]}}"#
+            );
+            Config::from_json_str(&cfg).map_or_else(|e| format!("{e:#}"), |_| String::new())
+        };
+        assert_eq!(err("direct"), "");
+        assert_eq!(err("q"), "dependency[q] not found for outbound[w]");
+        assert_eq!(err("w"), "circular outbound dependency: w -> w");
+    }
+
+    #[test]
+    fn a_resolve_rule_may_name_the_fallback_local_server_only_without_servers() {
+        let rule = r#"{"route":{"rules":[{"action":"resolve","server":"local"}]}}"#;
+        assert!(Config::from_json_str(rule).is_ok());
+        assert_eq!(
+            Config::from_json_str(&rule.replace("local", "other"))
+                .unwrap_err()
+                .to_string(),
+            "initialize router: rule[0]: DNS server not found: other"
+        );
+        assert_eq!(
+            Config::from_json_str(&rule.replace(
+                r#"{"route""#,
+                r#"{"dns":{"servers":[{"type":"local","tag":"x"}]},"route""#
+            ))
+            .unwrap_err()
+            .to_string(),
+            "initialize router: rule[0]: DNS server not found: local"
+        );
+    }
+
+    #[test]
+    fn a_rule_set_named_in_a_nested_rule_must_exist_at_start() {
+        let cfg = |inner: &str| {
+            Config::from_json_str(&format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"d"}}],"route":{{
+                    "rule_set":[{{"type":"inline","tag":"known","rules":[{{"domain":["a.test"]}}]}}],
+                    "rules":[{{"action":"sniff"}},{{"type":"logical","mode":"or","outbound":"d","rules":[{{"rule_set":["known"]}},{{"rule_set":["{inner}"]}}]}}]}}}}"#
+            ))
+            .unwrap()
+        };
+        assert!(cfg("known").check_start().is_ok());
+        assert_eq!(
+            cfg("typo").check_start().unwrap_err().to_string(),
+            "start service: start router: initialize rule[1]: rule-set not found: typo"
+        );
+    }
+
+    #[test]
+    fn dns_servers_that_cannot_work_are_blamed_by_index() {
+        let err = |servers: &str| {
+            let cfg = format!(
+                r#"{{"dns":{{"servers":[{servers}]}},"route":{{"default_domain_resolver":"l"}}}}"#
+            );
+            Config::from_json_str(&cfg).map_or_else(|e| format!("{e:#}"), |_| String::new())
+        };
+        let local = r#"{"type":"local","tag":"l"}"#;
+        let fake =
+            |tag: &str| format!(r#"{{"type":"fakeip","tag":"{tag}","inet6_range":"fc00::/18"}}"#);
+        assert_eq!(err(&format!("{local},{}", fake("f"))), "");
+        assert_eq!(
+            err(&format!("{},{local}", fake("f"))),
+            "initialize DNS server[0]: default server cannot be fakeip"
+        );
+        let last = format!(
+            r#"{{"dns":{{"servers":[{},{local}],"final":"l"}},"route":{{"default_domain_resolver":"l"}}}}"#,
+            fake("f")
+        );
+        assert!(Config::from_json_str(&last).is_ok());
+        assert_eq!(
+            Config::from_json_str(&last.replace(r#""final":"l""#, r#""final":"f""#))
+                .map_or_else(|e| format!("{e:#}"), |_| String::new()),
+            "initialize DNS server[0]: default server cannot be fakeip"
+        );
+        assert_eq!(
+            err(&format!("{local},{},{}", fake("f"), fake("g"))),
+            "initialize DNS server[2]: multiple fakeip server are not supported"
+        );
+        assert_eq!(
+            err(&format!(r#"{local},{{"type":"fakeip","tag":"f"}}"#)),
+            "initialize DNS server[1]: at least one of inet4_range or inet6_range must be set"
+        );
+        for (kind, port) in [
+            ("udp", 53),
+            ("tcp", 53),
+            ("tls", 853),
+            ("quic", 853),
+            ("https", 443),
+            ("h3", 443),
+        ] {
+            let server =
+                |extra: &str| err(&format!(r#"{local},{{"type":"{kind}","tag":"x"{extra}}}"#));
+            assert_eq!(server(r#","server":"192.0.2.53""#), "");
+            assert_eq!(
+                server(r#","tls":{"server_name":"a.test"}"#),
+                format!("initialize DNS server[1]: invalid server address: :{port}")
+            );
+            assert_eq!(
+                server(r#","server_port":5353,"tls":{"insecure":true}"#),
+                "initialize DNS server[1]: invalid server address: :5353"
+            );
+            if port != 53 {
+                assert_eq!(
+                    server(""),
+                    "initialize DNS server[1]: missing server_name or insecure=true"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4261,7 +4387,7 @@ mod tests {
             "dns": {
                 "servers": [
                     {"tag": "cf", "type": "https", "server": "1.1.1.1", "detour": "proxy"},
-                    {"tag": "fip", "type": "fakeip"}
+                    {"tag": "fip", "type": "fakeip", "inet4_range": "198.18.0.0/15"}
                 ],
                 "rules": [
                     {"query_type": ["A", 28], "server": "fip"}
@@ -4301,15 +4427,6 @@ mod tests {
             ]
         }"#;
         assert!(Config::from_json_str(mixed_cycle).is_err());
-
-        // QUIC outbound with detour must be rejected rather than silently leaking direct
-        let hy2_detour = r#"{
-            "outbounds": [
-                {"type": "direct", "tag": "direct"},
-                {"type": "hysteria2", "tag": "hy2", "server": "example.com", "server_port": 443, "detour": "direct"}
-            ]
-        }"#;
-        assert!(Config::from_json_str(hy2_detour).is_err());
     }
 
     #[test]
@@ -4430,13 +4547,6 @@ mod tests {
         }}"#
         );
         assert!(Config::from_json_str(&overlap_h).is_err());
-
-        // MASQUE H3 with detour must be rejected
-        let bad_masque_detour = r#"{
-            "outbounds": [{"type": "direct", "tag": "direct"}],
-            "endpoints": [{"type": "masque", "tag": "m-h3", "server": "162.159.198.1", "transport": "h3", "detour": "direct"}]
-        }"#;
-        assert!(Config::from_json_str(bad_masque_detour).is_err());
     }
 
     fn with_inbound(ib: &str) -> Result<Config> {

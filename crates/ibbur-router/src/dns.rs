@@ -1015,7 +1015,7 @@ impl DnsServer {
             }
             let trimmed_tag = srv_cfg.tag.trim();
             let tag = if trimmed_tag.is_empty() {
-                format!("server-{idx}")
+                idx.to_string()
             } else {
                 trimmed_tag.to_string()
             };
@@ -1070,7 +1070,7 @@ impl DnsServer {
         let known_sets = rule_sets.snapshot();
         for (i, r) in cfg.rules.iter().enumerate() {
             if let Some(tag) = r.rule_set.0.iter().find(|t| !known_sets.contains_key(*t)) {
-                bail!("dns rule[{i}]: rule-set not found: {tag}");
+                bail!("initialize dns router: dns rule[{i}]: rule-set not found: {tag}");
             }
         }
         for (rule_index, r) in cfg.rules.iter().enumerate() {
@@ -1099,7 +1099,9 @@ impl DnsServer {
                 outbound_any_server_idx = Some(idx);
             }
             rules.push(
-                CompiledDnsRule::compile(r).with_context(|| format!("dns.rules[{rule_index}]"))?,
+                CompiledDnsRule::compile(r).with_context(|| {
+                    format!("initialize dns router: parse dns rule[{rule_index}]")
+                })?,
             );
         }
         if has_explicit_fakeip_server && fakeip.is_none() {
@@ -6664,7 +6666,7 @@ mod tests {
         };
         assert!(
             err(serde_json::json!({"action": "predefined", "answer": ["bogus"]}))
-                .contains("dns.rules[0]")
+                .starts_with("initialize dns router: parse dns rule[0]: ")
         );
         assert!(
             err(serde_json::json!({"action": "reject", "method": "nope"}))
@@ -8184,7 +8186,7 @@ mod tests {
         .map(|e| format!("{e:#}"));
         assert_eq!(
             err.as_deref(),
-            Some("dns rule[1]: rule-set not found: typo")
+            Some("initialize dns router: dns rule[1]: rule-set not found: typo")
         );
     }
 }

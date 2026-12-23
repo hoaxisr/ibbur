@@ -112,3 +112,214 @@ fn desync2_portable_strategy_passes_check() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+fn first_error(command: &str, name: &str, body: &str) -> String {
+    let dir = std::env::temp_dir().join(format!("ibbur-order-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("c.json"), body).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ibbur"))
+        .args([command, "-c"])
+        .arg(dir.join("c.json"))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.success(), err.is_empty(), "{name}: {err}");
+    err.trim_end()
+        .rsplit("FATAL[0000] ")
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn faults_are_reported_in_the_order_the_reference_builds_the_service() {
+    let mut cfg = serde_json::json!({
+        "dns": {
+            "servers": [
+                {"type": "local", "tag": "l"},
+                {"type": "udp", "tag": "u"},
+                {"type": "local", "tag": "l"}
+            ],
+            "rules": [
+                {"domain": ["a.test"], "server": "l"},
+                {"domain": ["b.test"], "server": "nodns"}
+            ],
+            "final": "nofinal"
+        },
+        "endpoints": [{"type": "wireguard", "tag": "w"}],
+        "outbounds": [
+            {"type": "direct", "tag": "d", "detour": "h"},
+            {"type": "selector", "tag": "g", "outbounds": ["d", "d"], "default": "q"},
+            {"type": "fallback", "tag": "t", "outbounds": ["d", "d", "h"]},
+            {"type": "socks", "tag": "h", "server": "192.0.2.1", "server_port": 1, "detour": "t"}
+        ],
+        "route": {
+            "rules": [
+                {"action": "sniff"},
+                {"domain": ["a.test"]},
+                {"rule_set": ["noset"], "outbound": "noout"},
+                {"action": "resolve", "server": "nores"}
+            ],
+            "rule_set": [
+                {"type": "inline", "tag": "s", "rules": [{"domain": ["a.test"]}]},
+                {"type": "inline", "tag": "s", "rules": [{"domain": ["a.test"]}]},
+                {"type": "local", "tag": "f", "path": "/nonexistent.json"}
+            ],
+            "final": "nofin",
+            "default_domain_resolver": "l"
+        }
+    });
+    let mut n = 0;
+    let mut next = |cfg: &serde_json::Value, command: &str, want: &str| {
+        n += 1;
+        assert_eq!(first_error(command, &n.to_string(), &cfg.to_string()), want);
+    };
+    let steps: [(&str, serde_json::Value, &str); 18] = [
+        (
+            "",
+            serde_json::Value::Null,
+            "initialize router: parse rule[1]: missing outbound field",
+        ),
+        (
+            "/route/rules/1/outbound",
+            "d".into(),
+            "initialize router: duplicate rule-set tag: s",
+        ),
+        (
+            "/route/rule_set/1/tag",
+            "s2".into(),
+            "initialize router: parse rule-set[2]: open /nonexistent.json: no such file or directory",
+        ),
+        (
+            "/route/rule_set/2",
+            serde_json::json!({"type": "inline", "tag": "f", "rules": [{"domain": ["f.test"]}]}),
+            "initialize DNS server[1]: invalid server address: :53",
+        ),
+        (
+            "/dns/servers/1/server",
+            "192.0.2.53".into(),
+            "initialize DNS server[2]: duplicate DNS server tag: l",
+        ),
+        (
+            "/dns/servers/2/tag",
+            "l2".into(),
+            "initialize endpoint[0]: missing private key",
+        ),
+        (
+            "/endpoints/0/private_key",
+            "YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=".into(),
+            "initialize outbound[0]: `detour` is not supported in direct context",
+        ),
+        (
+            "/outbounds/0/detour",
+            "".into(),
+            "initialize outbound[1]: duplicate tag: d",
+        ),
+        (
+            "/outbounds/1/outbounds",
+            serde_json::json!([]),
+            "initialize outbound[1]: missing tags",
+        ),
+        (
+            "/outbounds/1/outbounds",
+            serde_json::json!(["d", "nomember"]),
+            "default outbound not found: nofin",
+        ),
+        (
+            "/route/final",
+            "d".into(),
+            "dependency[nomember] not found for outbound[g]",
+        ),
+        (
+            "/outbounds/1/outbounds",
+            serde_json::json!(["d"]),
+            "circular outbound dependency: t -> h -> t",
+        ),
+        (
+            "/outbounds/3/detour",
+            "d".into(),
+            "default DNS server not found: nofinal",
+        ),
+        (
+            "/dns/final",
+            "l".into(),
+            "initialize dns router: dns rule[1]: server not found: nodns",
+        ),
+        (
+            "/dns/rules/1/server",
+            "l".into(),
+            "initialize router: rule[2]: outbound not found: noout",
+        ),
+        (
+            "/route/rules/2/outbound",
+            "w".into(),
+            "initialize router: rule[3]: DNS server not found: nores",
+        ),
+        ("/route/rules/3/server", "l".into(), ""),
+        ("/log", serde_json::json!({"disabled": true}), ""),
+    ];
+    for (at, value, want) in steps {
+        if let Some((parent, key)) = at.rsplit_once('/') {
+            let slot = cfg.pointer_mut(parent).unwrap();
+            match key.parse::<usize>() {
+                Ok(i) if slot.is_array() => slot[i] = value,
+                _ => slot[key] = value,
+            }
+        }
+        next(&cfg, "check", want);
+        if !want.is_empty() {
+            next(&cfg, "run", &format!("create service: {want}"));
+        }
+    }
+    next(
+        &cfg,
+        "run",
+        "start service: start outbound: start outbound/selector[g]: default outbound not found: q",
+    );
+    cfg["outbounds"][1]["default"] = "d".into();
+    next(
+        &cfg,
+        "run",
+        "start service: start router: initialize rule[2]: rule-set not found: noset",
+    );
+}
+
+#[test]
+fn the_deprecated_tun_stack_option_is_reported_once() {
+    let tun = |n: u8, stack: &str| {
+        format!(
+            r#"{{"type":"tun","tag":"t{n}","interface_name":"t{n}","address":["10.9.{n}.1/30"]{stack}}}"#
+        )
+    };
+    let cfg = |stack: &str| {
+        format!(
+            r#"{{"inbounds":[{},{}],"outbounds":[{{"type":"direct","tag":"d"}}]}}"#,
+            tun(1, stack),
+            tun(2, stack)
+        )
+    };
+    let silent = check("no-stack", &cfg(""));
+    assert!(silent.status.success() && silent.stderr.is_empty());
+    let out = check("stack", &cfg(r#","stack":"gvisor""#));
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        "WARN[0000] `stack` option in TUN is deprecated in sing-box 1.15.0 and will be removed in sing-box 1.17.0, checkout documentation for migration: https://sing-box.sagernet.org/migration/#migrate-tun-stack\n"
+    );
+}
+
+#[test]
+fn an_untagged_dns_server_is_named_by_its_index() {
+    let cfg = |tag: &str| {
+        format!(
+            r#"{{"dns":{{"servers":[{{"type":"local","tag":"l"}},{{"type":"local"}}],"final":"{tag}"}},"route":{{"default_domain_resolver":"l"}}}}"#
+        )
+    };
+    assert_eq!(first_error("check", "dns-index", &cfg("1")), "");
+    assert_eq!(
+        first_error("check", "dns-index", &cfg("0")),
+        "default DNS server not found: 0"
+    );
+}

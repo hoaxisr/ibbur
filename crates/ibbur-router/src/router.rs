@@ -591,44 +591,26 @@ impl Router {
         let fallback_outbound = cfg.default_outbound_tag();
 
         let route_cfg: RouteConfig = cfg.route.clone().unwrap_or_default();
-        let mut rule_sets = HashMap::new();
-        for (i, rs_cfg) in route_cfg.rule_set.iter().enumerate() {
-            let data = RuleSetData::from_config(rs_cfg)
-                .with_context(|| format!("initialize router: parse rule-set[{i}]"))?;
-            rule_sets.insert(rs_cfg.tag.clone(), Arc::new(data));
-        }
-
-        fn missing_set<'a>(
-            r: &'a RouteRuleConfig,
-            sets: &HashMap<String, Arc<RuleSetData>>,
-        ) -> Option<&'a str> {
-            r.rule_set
-                .0
-                .iter()
-                .find(|t| !sets.contains_key(*t))
-                .map(String::as_str)
-                .or_else(|| r.rules.iter().find_map(|c| missing_set(c, sets)))
-        }
-        for (i, r) in route_cfg.rules.iter().enumerate() {
-            if let Some(tag) = missing_set(r, &rule_sets) {
-                bail!("initialize rule[{i}]: rule-set not found: {tag}");
-            }
-        }
         let mut rules = Vec::with_capacity(route_cfg.rules.len());
         for (i, r) in route_cfg.rules.iter().enumerate() {
+            if matches!(r.action.as_deref().unwrap_or(""), "" | "route")
+                && r.outbound.as_deref().unwrap_or("").is_empty()
+            {
+                bail!("initialize router: parse rule[{i}]: missing outbound field");
+            }
             rules.push(
                 CompiledRule::compile(r, &fallback_outbound, 0)
                     .with_context(|| format!("initialize router: parse rule[{i}]"))?,
             );
         }
-        let dns_servers = cfg.dns.as_ref().map_or(&[][..], |d| &d.servers);
-        for (i, rule) in rules.iter().enumerate() {
-            if let Some(tag) = rule.resolve.as_ref().and_then(|o| o.server.as_deref())
-                && !dns_servers.iter().any(|s| s.tag == tag)
-                && !(dns_servers.is_empty() && tag == "local")
-            {
-                bail!("initialize router: rule[{i}]: DNS server not found: {tag}");
+        let mut rule_sets = HashMap::new();
+        for (i, rs_cfg) in route_cfg.rule_set.iter().enumerate() {
+            if rule_sets.contains_key(&rs_cfg.tag) {
+                bail!("initialize router: duplicate rule-set tag: {}", rs_cfg.tag);
             }
+            let data = RuleSetData::from_config(rs_cfg)
+                .with_context(|| format!("initialize router: parse rule-set[{i}]"))?;
+            rule_sets.insert(rs_cfg.tag.clone(), Arc::new(data));
         }
 
         let block_outbounds: HashSet<String> = cfg
@@ -1599,32 +1581,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_rule_set_tags_fail_the_config() {
-        let err = |rules: &str| {
-            let cfg = Config::from_json_str(&format!(
-                r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{
-                    "rule_set":[{{"type":"inline","tag":"known","rules":[{{"domain":["a.test"]}}]}}],
-                    "rules":{rules}}}}}"#
-            ))
-            .unwrap();
-            Router::from_config(&cfg, None)
-                .err()
-                .map(|e| format!("{e:#}"))
-        };
-        assert_eq!(err(r#"[{"rule_set":["known"],"outbound":"direct"}]"#), None);
-        assert_eq!(
-            err(r#"[{"domain":["x"],"outbound":"direct"},{"rule_set":["typo"],"invert":true,"outbound":"direct"}]"#)
-                .as_deref(),
-            Some("initialize rule[1]: rule-set not found: typo")
-        );
-        assert_eq!(
-            err(r#"[{"type":"logical","mode":"or","rules":[{"rule_set":["known"]},{"rule_set":["nested"]}],"outbound":"direct"}]"#)
-                .as_deref(),
-            Some("initialize rule[0]: rule-set not found: nested")
-        );
-    }
-
-    #[test]
     fn routes_logical_regex_private_ip_version_and_skips_modifiers() {
         let raw = r#"{
             "outbounds": [
@@ -2291,23 +2247,6 @@ mod tests {
             "route":{{"rules":{rules},"final":"direct"}}}}"#
         );
         Router::from_config(&Config::from_json_str(&raw).unwrap(), None)
-    }
-
-    #[test]
-    fn a_resolve_rule_must_name_a_known_dns_server() {
-        let rules = |tag: &str| {
-            format!(r#"[{{"action":"sniff"}},{{"action":"resolve","server":"{tag}"}}]"#)
-        };
-        let err = |r: Result<Router>| r.err().map(|e| format!("{e:#}"));
-        let missing = |tag| {
-            Some(format!(
-                "initialize router: rule[1]: DNS server not found: {tag}"
-            ))
-        };
-        assert_eq!(err(resolve_router(&rules("d"))), None);
-        assert_eq!(err(resolve_router(&rules("local"))), missing("local"));
-        assert_eq!(err(sniff_router(&rules("local"))), None);
-        assert_eq!(err(sniff_router(&rules("d"))), missing("d"));
     }
 
     fn domain_ctx(host: &str) -> MatchContext {

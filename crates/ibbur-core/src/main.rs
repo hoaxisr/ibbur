@@ -387,10 +387,7 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
     }
     check_tags(&merged).map_err(|e| anyhow::anyhow!("unmarshal merged config: {e}"))?;
     name_untagged(&mut merged);
-    let cfg: Config =
-        serde_json::from_value(Value::Object(merged)).context("failed to deserialize config")?;
-    cfg.validate()?;
-    Ok(cfg)
+    serde_json::from_value(Value::Object(merged)).context("failed to deserialize config")
 }
 
 fn check_tags(obj: &Map<String, Value>) -> Result<()> {
@@ -424,8 +421,8 @@ fn check_tags(obj: &Map<String, Value>) -> Result<()> {
 }
 
 fn name_untagged(obj: &mut Map<String, Value>) {
-    for key in ["inbounds", "outbounds", "endpoints"] {
-        let items = obj.get_mut(key).and_then(Value::as_array_mut);
+    let name = |items: Option<&mut Value>| {
+        let items = items.and_then(Value::as_array_mut);
         for (i, v) in items.into_iter().flatten().enumerate() {
             if let Value::Object(o) = v
                 && o.get("tag")
@@ -434,7 +431,11 @@ fn name_untagged(obj: &mut Map<String, Value>) {
                 o.insert("tag".into(), i.to_string().into());
             }
         }
+    };
+    for key in ["inbounds", "outbounds", "endpoints"] {
+        name(obj.get_mut(key));
     }
+    name(obj.get_mut("dns").and_then(|d| d.get_mut("servers")));
 }
 
 fn empty_domain_resolver_at(obj: &Map<String, Value>) -> Option<String> {
@@ -1073,13 +1074,15 @@ async fn start_instance(
         init_logger("info", false);
     }
 
-    let router = Arc::new(Router::from_config(&cfg, fakeip.clone())?);
-    let outbounds = OutboundRegistry::from_config(&cfg)?;
+    let (router, outbounds, dns) =
+        create(&cfg, fakeip.clone()).map_err(|e| anyhow::anyhow!("create service: {e:#}"))?;
 
+    outbounds.check_selector_defaults(&cfg)?;
     start_dns_detours(&cfg, &outbounds)?;
     cfg.start_http_clients(ibbur_proto::config::deprecated_feature_enabled(
         "MISSING_DOMAIN_RESOLVER",
     ))?;
+    cfg.check_start()?;
     let stats = outbounds.stats();
 
     let mut bg_tasks = Vec::new();
@@ -1102,17 +1105,10 @@ async fn start_instance(
             })
         })
     });
-    let dns: Option<Arc<DnsServer>> = if let Some(dns_cfg) = &cfg.dns {
-        let ob_lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
-        let srv = DnsServer::from_config_with_deps(
-            dns_cfg,
-            fakeip,
-            default_mark,
-            router.rule_sets(),
-            Some(Arc::downgrade(&ob_lookup)),
-        )?
-        .with_default_interface(default_interface.clone())
-        .shared();
+    let dns: Option<Arc<DnsServer>> = if let Some(srv) = dns {
+        let srv = srv
+            .with_default_interface(default_interface.clone())
+            .shared();
         // Attach pure-Rust DomainResolver BEFORE starting background probes so `urltest`/`fallback`
         // and all outbounds honor `domain_resolver` / `default_domain_resolver` from the first probe.
         outbounds.set_domain_resolver(Arc::clone(&srv) as Arc<dyn DomainResolver>);
@@ -1250,23 +1246,32 @@ impl RunSignals {
     }
 }
 
-fn check_config(cfg: &Config) -> Result<()> {
-    let fakeip = build_fakeip_pool(cfg)?;
-    let router = Router::from_config(cfg, fakeip.clone())?;
+type Built = (Arc<Router>, Arc<OutboundRegistry>, Option<DnsServer>);
+
+fn create(cfg: &Config, fakeip: Option<Arc<FakeIpPool>>) -> Result<Built> {
+    let router = Arc::new(Router::from_config(cfg, fakeip.clone())?);
+    cfg.check_items()?;
     let outbounds = OutboundRegistry::from_config(cfg)?;
-    if let Some(dns_cfg) = &cfg.dns {
-        let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
-        let ob_lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as Arc<dyn OutboundLookup>;
-        let srv = Arc::new(DnsServer::from_config_with_deps(
-            dns_cfg,
-            fakeip,
-            default_mark,
-            router.rule_sets(),
-            Some(Arc::downgrade(&ob_lookup)),
-        )?);
-        outbounds.set_domain_resolver(srv as Arc<dyn DomainResolver>);
-    }
-    Ok(())
+    cfg.check_references()?;
+    let dns = match &cfg.dns {
+        Some(dns_cfg) => {
+            let lookup: Arc<dyn OutboundLookup> = Arc::clone(&outbounds) as _;
+            Some(DnsServer::from_config_with_deps(
+                dns_cfg,
+                fakeip,
+                cfg.route.as_ref().and_then(|r| r.default_mark),
+                router.rule_sets(),
+                Some(Arc::downgrade(&lookup)),
+            )?)
+        }
+        None => None,
+    };
+    cfg.check_rule_targets()?;
+    Ok((router, outbounds, dns))
+}
+
+fn check_config(cfg: &Config) -> Result<()> {
+    create(cfg, build_fakeip_pool(cfg)?).map(|_| ())
 }
 
 #[cfg(unix)]
@@ -1457,8 +1462,8 @@ mod tests {
 
     fn fakeip_cfg(path: &std::path::Path, store: bool) -> Config {
         Config::from_json_str(&format!(
-            r#"{{"dns":{{"servers":[{{"type":"fakeip","tag":"f","inet4_range":"198.18.0.0/15"}}]}},
-              "experimental":{{"cache_file":{{"enabled":true,"path":"{}","store_fakeip":{store}}}}}}}"#,
+            r#"{{"dns":{{"servers":[{{"type":"local","tag":"l"}},{{"type":"fakeip","tag":"f","inet4_range":"198.18.0.0/15"}}]}},
+              "experimental":{{"cache_file":{{"enabled":true,"path":"{}","store_fakeip":{store}}}}},"route":{{"default_domain_resolver":"l"}}}}"#,
             path.display()
         ))
         .unwrap()
@@ -1530,7 +1535,12 @@ mod tests {
             std::fs::write(dir.join(f), body).unwrap();
             paths.push(dir.join(f));
         }
-        let err = format!("{:#}", load_config_files(&paths).unwrap_err());
+        let err = format!(
+            "{:#}",
+            load_config_files(&paths)
+                .and_then(|c| check_config(&c))
+                .unwrap_err()
+        );
         (dir, err)
     }
 

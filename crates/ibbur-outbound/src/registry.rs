@@ -115,6 +115,30 @@ impl OutboundRegistry {
         })
     }
 
+    pub fn check_selector_defaults(&self, cfg: &Config) -> Result<()> {
+        for ob in cfg
+            .outbounds
+            .iter()
+            .filter(|o| o.outbound_type == "selector")
+        {
+            let known = |tag: &str| ob.outbounds.iter().any(|m| m == tag);
+            let cached = self
+                .cache
+                .as_ref()
+                .and_then(|c| c.get(SELECTED_BUCKET, &ob.tag))
+                .and_then(|m| String::from_utf8(m).ok());
+            if let Some(default) = ob.default.as_deref().filter(|d| !d.is_empty() && !known(d))
+                && !cached.is_some_and(|m| known(&m))
+            {
+                bail!(
+                    "start service: start outbound: start outbound/selector[{}]: default outbound not found: {default}",
+                    ob.tag
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn build(cfg: &Config, map: Arc<RwLock<HashMap<String, OutboundRef>>>) -> Result<Arc<Self>> {
         let default_mark = cfg.route.as_ref().and_then(|r| r.default_mark);
         let default_interface = cfg.route.as_ref().and_then(|r| r.default_bind_interface());
@@ -699,11 +723,45 @@ const UTLS_FINGERPRINTS: &[&str] = &[
 ];
 
 fn check_like_reference(ob: &OutboundConfig) -> Result<()> {
-    if ob.outbound_type == "direct" && ob.detour.as_deref().is_some_and(|d| !d.is_empty()) {
-        bail!("`detour` is not supported in direct context");
+    if ob.detour.as_deref().is_some_and(|d| !d.is_empty()) {
+        match ob.outbound_type.as_str() {
+            "direct" => bail!("`detour` is not supported in direct context"),
+            "desync" => bail!("desync detour is unsupported: requires an owned direct socket"),
+            _ => {}
+        }
+    }
+    if matches!(
+        ob.outbound_type.as_str(),
+        "selector" | "urltest" | "fallback"
+    ) {
+        if ob.outbounds.is_empty() {
+            bail!("missing tags");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for tag in &ob.outbounds {
+            if !seen.insert(tag) && ob.outbound_type != "fallback" {
+                bail!("duplicate tag: {tag}");
+            }
+        }
+    }
+    if ob.outbound_type == "mieru"
+        && !ob
+            .transport
+            .as_ref()
+            .and_then(|t| t.as_name())
+            .is_some_and(|t| matches!(t, "TCP" | "UDP"))
+    {
+        bail!(
+            "failed to build mieru client config: failed to validate mieru options: transport must be TCP or UDP"
+        );
     }
     let tls = ob.tls.as_ref().filter(|t| t.enabled);
-    if tls.is_none() && matches!(ob.outbound_type.as_str(), "hysteria2" | "tuic" | "anytls") {
+    if tls.is_none()
+        && matches!(
+            ob.outbound_type.as_str(),
+            "hysteria2" | "tuic" | "anytls" | "trusttunnel"
+        )
+    {
         bail!("TLS required");
     }
     if ob.outbound_type == "vless"
@@ -1366,14 +1424,85 @@ mod tests {
     }
 
     #[test]
-    fn a_direct_outbound_refuses_a_detour_like_the_reference() {
-        let cfg: Config = serde_json::from_str(
-            r#"{"outbounds":[{"type":"block","tag":"b"},{"type":"direct","tag":"d","detour":"b"}]}"#,
-        )
+    fn a_remembered_choice_excuses_an_unknown_selector_default() {
+        let path = std::env::temp_dir().join(format!("ibbur-default-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "outbounds": [
+                {"type": "direct", "tag": "a"},
+                {"type": "block", "tag": "b"},
+                {"type": "selector", "tag": "g", "outbounds": ["a", "b"], "default": "gone"}
+            ],
+            "experimental": {"cache_file": {"enabled": true, "path": path}}
+        }))
         .unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
         assert_eq!(
-            format!("{:#}", OutboundRegistry::from_config(&cfg).err().unwrap()),
+            reg.check_selector_defaults(&cfg).unwrap_err().to_string(),
+            "start service: start outbound: start outbound/selector[g]: default outbound not found: gone"
+        );
+        reg.select("g", "b").unwrap();
+        assert!(reg.check_selector_defaults(&cfg).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn outbounds_that_cannot_work_as_written_fail_the_config() {
+        let err = |ob: serde_json::Value| {
+            let cfg = serde_json::json!({"outbounds": [{"type": "block", "tag": "b"}, ob]});
+            let cfg: Config = serde_json::from_value(cfg).unwrap();
+            OutboundRegistry::from_config(&cfg)
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+        };
+        let detour = |kind: &str| {
+            err(serde_json::json!({
+                "type": kind, "tag": "x", "server": "192.0.2.1", "server_port": 1, "detour": "b",
+                "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811", "password": "p",
+                "private_key": "YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=",
+                "tls": {"enabled": true}
+            }))
+        };
+        assert_eq!(
+            detour("direct"),
             "initialize outbound[1]: `detour` is not supported in direct context"
+        );
+        assert_eq!(
+            detour("desync"),
+            "initialize outbound[1]: desync detour is unsupported: requires an owned direct socket"
+        );
+        assert_eq!(
+            detour("hysteria2"),
+            "initialize outbound[1]: hysteria2 'x' does not support detour"
+        );
+        assert_eq!(
+            detour("tuic"),
+            "initialize outbound[1]: tuic 'x' does not support detour"
+        );
+        assert_eq!(
+            detour("masque"),
+            "initialize outbound[1]: masque 'x' (HTTP/3) does not support detour"
+        );
+        assert_eq!(detour("trojan"), "");
+
+        let mieru = |transport: serde_json::Value| {
+            err(serde_json::json!({
+                "type": "mieru", "tag": "m", "server": "192.0.2.1", "server_port": 1,
+                "username": "u", "password": "p", "transport": transport
+            }))
+        };
+        let no_transport = "initialize outbound[1]: failed to build mieru client config: failed to validate mieru options: transport must be TCP or UDP";
+        assert_eq!(mieru(serde_json::Value::Null), no_transport);
+        assert_eq!(mieru("tcp".into()), no_transport);
+        assert_eq!(mieru("TCP".into()), "");
+        assert_eq!(mieru("UDP".into()), "");
+        assert_eq!(
+            err(serde_json::json!({
+                "type": "trusttunnel", "tag": "t", "server": "192.0.2.1", "server_port": 1,
+                "username": "u", "password": "p"
+            })),
+            "initialize outbound[1]: TLS required"
         );
     }
 
