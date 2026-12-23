@@ -8,8 +8,10 @@ use std::sync::{Arc, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
+use futures_util::FutureExt;
+use futures_util::future::Shared;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
@@ -33,7 +35,50 @@ const MAX_UDP_REASSEMBLED_LEN: usize = 65_535;
 
 type UdpDemuxMap = Arc<RwLock<HashMap<u32, mpsc::Sender<(Vec<u8>, TargetAddr)>>>>;
 
-pub struct Hysteria2Outbound {
+pub struct Hysteria2Outbound(Arc<Client>);
+
+impl std::ops::Deref for Hysteria2Outbound {
+    type Target = Arc<Client>;
+
+    fn deref(&self) -> &Arc<Client> {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DialError(Arc<anyhow::Error>);
+
+impl std::fmt::Display for DialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for DialError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+impl From<anyhow::Error> for DialError {
+    fn from(e: anyhow::Error) -> Self {
+        let e = match e.source() {
+            Some(_) => e,
+            None => e.context("hysteria2 dial failed"),
+        };
+        Self(Arc::new(e))
+    }
+}
+
+type Offer = Shared<BoxFuture<'static, Result<Arc<Hy2Session>, DialError>>>;
+
+#[derive(Default)]
+struct Sessions {
+    live: Option<Arc<Hy2Session>>,
+    pending: Option<(u32, Offer)>,
+}
+
+pub struct Client {
     tag: String,
     bbr_profile: crate::bbr::Profile,
     server: TargetAddr,
@@ -48,7 +93,7 @@ pub struct Hysteria2Outbound {
     send_bps: u64,
     ports: Arc<[u16]>,
     hop: (Duration, Duration),
-    conn: Mutex<Option<Arc<Hy2Session>>>,
+    sessions: std::sync::Mutex<Sessions>,
     next_udp_sid: AtomicU32,
     net_epoch: AtomicU32,
     realm: Option<Arc<crate::hy2_realm::Realm>>,
@@ -81,7 +126,6 @@ fn realm_host<'a>(
 }
 
 struct Hy2Session {
-    epoch: u32,
     _endpoint: Endpoint,
     _ctrl: SendStream,
     conn: Connection,
@@ -303,17 +347,24 @@ impl Hysteria2Outbound {
         };
         let quic = Hy2Quic::from_config(cfg)?;
         quic.transport()?;
+        let port_mapping = cfg
+            .realm
+            .as_ref()
+            .and_then(|r| r.port_mapping.as_ref())
+            .map(|m| anyhow::Ok((m.enabled, crate::portmap::Options::from_config(m)?)))
+            .transpose()?
+            .and_then(|(enabled, options)| enabled.then_some(options));
         if let Some(r) = &cfg.realm {
             if !matches!(r.ip_version, 0 | 4 | 6) {
                 bail!("invalid IP version: {}", r.ip_version);
             }
-            if r.ip_version == 6 && r.port_mapping.as_ref().is_some_and(|m| m.enabled) {
+            if r.ip_version == 6 && port_mapping.is_some() {
                 bail!("port mapping requires IPv4");
             }
         }
         let send_bps = cfg.up_mbps.unwrap_or(0) * 125_000;
 
-        Ok(Self {
+        Ok(Self(Arc::new(Client {
             tag: cfg.tag.clone(),
             bbr_profile,
             server: TargetAddr::from_host_port(host, port),
@@ -328,7 +379,7 @@ impl Hysteria2Outbound {
             send_bps,
             ports,
             hop,
-            conn: Mutex::new(None),
+            sessions: std::sync::Mutex::default(),
             next_udp_sid: AtomicU32::new(1),
             net_epoch: AtomicU32::new(0),
             realm: cfg.realm.as_ref().map(|r| {
@@ -338,30 +389,65 @@ impl Hysteria2Outbound {
                     realm_id: r.realm_id.clone(),
                     stun_servers: r.stun_servers.0.clone(),
                     ip_version: r.ip_version,
-                    port_mapping: r.port_mapping.as_ref().is_some_and(|m| m.enabled),
+                    port_mapping,
                 })
             }),
-        })
+        })))
     }
+}
 
-    async fn get_or_connect(&self) -> Result<Arc<Hy2Session>> {
-        let dial_epoch = self.net_epoch.load(Ordering::Acquire);
-        {
-            let mut guard = self.conn.lock().await;
-            if let Some(sess) = guard.as_ref() {
-                if sess.epoch == dial_epoch && sess.conn.close_reason().is_none() {
+impl Client {
+    async fn get_or_connect(self: &Arc<Self>) -> Result<Arc<Hy2Session>> {
+        let offer = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let epoch = self.net_epoch.load(Ordering::Acquire);
+            if let Some(sess) = &sessions.live {
+                if sess.conn.close_reason().is_none() {
                     return Ok(Arc::clone(sess));
                 }
-                *guard = None;
+                sessions.live = None;
             }
+            match &sessions.pending {
+                Some((at, offer)) if *at == epoch => offer.clone(),
+                _ => {
+                    let task = tokio::spawn(Arc::clone(self).offer(epoch));
+                    let offer =
+                        async move { task.await.unwrap_or_else(|e| Err(anyhow!(e).into())) }
+                            .boxed()
+                            .shared();
+                    sessions.pending = Some((epoch, offer.clone()));
+                    offer
+                }
+            }
+        };
+        Ok(offer.await?)
+    }
+
+    async fn offer(self: Arc<Self>, epoch: u32) -> Result<Arc<Hy2Session>, DialError> {
+        let got = self.connect().await.map(Arc::new).map_err(DialError::from);
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .pending
+            .as_ref()
+            .is_some_and(|(at, _)| *at == epoch)
+        {
+            sessions.pending = None;
         }
-        // Resolve outside `self.conn` mutex so DNS domain_resolver detours can never self-deadlock.
-        let (addrs, mut punched) = match &self.realm {
+        if let Ok(sess) = &got
+            && self.net_epoch.load(Ordering::Acquire) == epoch
+        {
+            sessions.live = Some(Arc::clone(sess));
+        }
+        got
+    }
+
+    async fn connect(&self) -> Result<Hy2Session> {
+        let (addrs, punched, mapping) = match &self.realm {
             Some(r) => {
-                let (sock, peer) = r.establish(&self.dial_opts).await?;
-                (vec![peer], Some(sock))
+                let got = r.establish(&self.dial_opts).await?;
+                (vec![got.peer], Some(got.sock), got.mapping)
             }
-            None => (quic_peers(&self.server, &self.dial_opts).await?, None),
+            None => (quic_peers(&self.server, &self.dial_opts).await?, None, None),
         };
         let quic_crypto = resolve_dynamic_quic_crypto(
             &self.quic_crypto,
@@ -369,33 +455,16 @@ impl Hysteria2Outbound {
             &self.dial_opts,
         )
         .await?;
-        let mut guard = self.conn.lock().await;
-        let cur_epoch = self.net_epoch.load(Ordering::Acquire);
-        if let Some(sess) = guard.as_ref() {
-            if sess.epoch == cur_epoch && sess.conn.close_reason().is_none() {
-                return Ok(Arc::clone(sess));
-            }
-            *guard = None;
-        }
-        let sess = Arc::new(
-            self.connect_fresh_addrs(&addrs, quic_crypto, dial_epoch, punched.take())
-                .await?,
-        );
-        let now_epoch = self.net_epoch.load(Ordering::Acquire);
-        if now_epoch == dial_epoch {
-            *guard = Some(Arc::clone(&sess));
-        } else if guard.as_ref().is_some_and(|s| s.epoch != now_epoch) {
-            *guard = None;
-        }
-        Ok(sess)
+        self.connect_fresh_addrs(&addrs, quic_crypto, punched, mapping)
+            .await
     }
 
     async fn connect_fresh_addrs(
         &self,
         addrs: &[SocketAddr],
         quic_crypto: Arc<dyn quinn::crypto::ClientConfig>,
-        epoch: u32,
         mut punched: Option<std::net::UdpSocket>,
+        mapping: Option<crate::portmap::Mapping>,
     ) -> Result<Hy2Session> {
         let mut client_cfg = ClientConfig::new(quic_crypto);
         if self.quic.parrot {
@@ -522,10 +591,10 @@ impl Hysteria2Outbound {
 
         // H6 + M3: Single per-session UDP datagram demux + fragment reassembly task
         let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(HashMap::new()));
-        let demux_task = spawn_hy2_udp_demux(conn.clone(), Arc::clone(&udp_demux), hopping);
+        let demux_task =
+            spawn_hy2_udp_demux(conn.clone(), Arc::clone(&udp_demux), hopping, mapping);
 
         Ok(Hy2Session {
-            epoch,
             _endpoint: endpoint,
             _ctrl: ctrl,
             conn,
@@ -549,6 +618,7 @@ fn spawn_hy2_udp_demux(
     conn: Connection,
     demux: UdpDemuxMap,
     hopping: Option<AbortHandle>,
+    mapping: Option<crate::portmap::Mapping>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rasm: HashMap<(u32, u16), RasmEntry> = HashMap::new();
@@ -641,6 +711,7 @@ fn spawn_hy2_udp_demux(
         if let Some(h) = hopping {
             h.abort();
         }
+        drop(mapping);
         // H4: Clear demux map when QUIC connection ends so all blocked recv_from() callers wake immediately.
         if let Ok(mut map) = demux.write() {
             map.clear();
@@ -741,9 +812,8 @@ impl Outbound for Hysteria2Outbound {
 
     fn on_network_change(&self) {
         self.net_epoch.fetch_add(1, Ordering::AcqRel);
-        if let Ok(mut guard) = self.conn.try_lock()
-            && let Some(sess) = guard.take()
-        {
+        let live = self.sessions.lock().unwrap().live.take();
+        if let Some(sess) = live {
             sess.conn.close(0u32.into(), b"network changed");
         }
     }
@@ -1507,15 +1577,21 @@ mod tests {
         );
         r["ip_version"] = 6.into();
         assert!(with(serde_json::json!({"realm": r})).is_ok());
+        let mapped = |r: &serde_json::Value| {
+            let ob = with(serde_json::json!({"realm": r})).unwrap();
+            ob.realm.as_ref().unwrap().port_mapping.is_some()
+        };
+        r["port_mapping"] = serde_json::json!({"enabled": false, "timeout": "x"});
+        assert!(with(serde_json::json!({"realm": r})).is_err());
         r["port_mapping"] = serde_json::json!({"enabled": false});
-        assert!(with(serde_json::json!({"realm": r})).is_ok());
+        assert!(!mapped(&r));
         r["port_mapping"] = serde_json::json!({"enabled": true});
         assert_eq!(
             err(serde_json::json!({"realm": r})),
             "port mapping requires IPv4"
         );
         r["ip_version"] = 4.into();
-        assert!(with(serde_json::json!({"realm": r})).is_ok());
+        assert!(mapped(&r));
     }
 
     #[tokio::test]
@@ -2274,6 +2350,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn callers_share_one_dial_that_outlives_them() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = Arc::new(over(&det, serde_json::json!({"server_port": 8443})));
+        let caller = tokio::spawn({
+            let ob = Arc::clone(&ob);
+            async move { ob.get_or_connect().await.map(|_| ()) }
+        });
+        tokio::task::yield_now().await;
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        let (a, b) = soon(async { tokio::join!(ob.get_or_connect(), ob.get_or_connect()) }).await;
+        assert!(Arc::ptr_eq(&a.unwrap(), &b.unwrap()));
+        soon(ob.get_or_connect()).await.unwrap();
+        assert_eq!(det.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dial_begun_before_a_network_change_is_not_reused() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_port": 8443}));
+        let (old, new) = soon(async {
+            tokio::join!(ob.get_or_connect(), async {
+                ob.on_network_change();
+                ob.get_or_connect().await
+            })
+        })
+        .await;
+        let new = new.unwrap();
+        assert!(!Arc::ptr_eq(&old.unwrap(), &new));
+        assert!(Arc::ptr_eq(&new, &soon(ob.get_or_connect()).await.unwrap()));
+        assert_eq!(det.seen().len(), 2);
+        ob.on_network_change();
+        soon(new.conn.closed()).await;
+        soon(async {
+            tokio::join!(ob.get_or_connect(), async { ob.on_network_change() })
+                .0
+                .unwrap()
+        })
+        .await;
+        assert!(ob.sessions.lock().unwrap().live.is_none());
+        let later = std::future::pending().boxed().shared();
+        ob.sessions.lock().unwrap().pending = Some((9, later));
+        assert!(soon(Arc::clone(&ob).offer(8)).await.is_ok());
+        assert!(ob.sessions.lock().unwrap().pending.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_is_told_to_every_caller_and_then_tried_again() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(
+            &det,
+            serde_json::json!({"server_ports": ["7001:7003"], "hop_interval": "1s"}),
+        );
+        let (a, b) = soon(async { tokio::join!(ob.get_or_connect(), ob.get_or_connect()) }).await;
+        let text = |r: Result<Arc<Hy2Session>>| r.err().unwrap().to_string();
+        let first = text(a);
+        assert_eq!(text(b), first);
+        assert!(ob.sessions.lock().unwrap().pending.is_none());
+        assert_eq!(text(soon(ob.get_or_connect()).await), first);
+    }
+
+    #[tokio::test]
+    async fn a_shared_dial_keeps_the_os_error() {
+        let ob = build(serde_json::json!({"type": "hysteria2", "tag": "h", "server": "255.255.255.255", "server_port": 443})).unwrap();
+        let err = soon(ob.get_or_connect()).await.err().unwrap();
+        let codes: Vec<i32> = err
+            .chain()
+            .filter_map(|e| e.downcast_ref::<io::Error>()?.raw_os_error())
+            .collect();
+        assert!(matches!(codes[..], [libc::EACCES | libc::ENETUNREACH]));
+        let os = io::Error::from_raw_os_error(codes[0]);
+        assert_eq!(format!("{err:#}"), format!("hysteria2 dial failed: {os}"));
+        let deep = DialError::from(anyhow!("root").context("top"));
+        assert_eq!(format!("{:#}", anyhow!(deep)), "top: root");
+    }
+
+    #[tokio::test]
+    async fn a_port_mapping_is_released_with_its_session() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_port": 8443}));
+        let sess = soon(ob.get_or_connect()).await.unwrap();
+        let demux = Arc::new(RwLock::new(HashMap::new()));
+        let (mapping, mut closed) = crate::portmap::tests::held(addr);
+        spawn_hy2_udp_demux(sess.conn.clone(), Arc::clone(&demux), None, Some(mapping));
+        let (mapping, dropped) = crate::portmap::tests::held(addr);
+        spawn_hy2_udp_demux(sess.conn.clone(), demux, None, Some(mapping)).abort();
+        assert!(soon(dropped).await.is_err());
+        assert!(
+            closed
+                .try_recv()
+                .is_err_and(|e| e == tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+        det.cut_streams();
+        assert!(soon(closed).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_closed_session_stops_hopping() {
         let (addr, _conns) = hy2_server().await;
         let det = crate::test_detour::RelayDetour::new(addr);
@@ -2281,7 +2458,8 @@ mod tests {
         let sess = soon(ob.get_or_connect()).await.unwrap();
         let hopping = tokio::spawn(std::future::pending::<()>());
         let demux = Arc::new(RwLock::new(HashMap::new()));
-        let _task = spawn_hy2_udp_demux(sess.conn.clone(), demux, Some(hopping.abort_handle()));
+        let _task =
+            spawn_hy2_udp_demux(sess.conn.clone(), demux, Some(hopping.abort_handle()), None);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!hopping.is_finished());
         det.cut_streams();

@@ -10,6 +10,7 @@ use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::direct::DialOptions;
+use crate::portmap;
 
 pub(crate) const HELLO: u8 = 0x01;
 pub(crate) const ACK: u8 = 0x02;
@@ -19,6 +20,7 @@ const MAGIC: [u8; 8] = *b"HYRLMv1\0";
 const SALT: usize = 8;
 const MIN_BODY: usize = 8 + 1 + 16;
 const MAX_PADDING: usize = 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const PUNCH_TIMEOUT: Duration = Duration::from_secs(10);
 const PUNCH_INTERVAL: Duration = Duration::from_millis(100);
 const STUN_ATTEMPTS: [Duration; 3] = [
@@ -52,7 +54,14 @@ pub(crate) struct Realm {
     pub(crate) realm_id: String,
     pub(crate) stun_servers: Vec<String>,
     pub(crate) ip_version: i64,
-    pub(crate) port_mapping: bool,
+    pub(crate) port_mapping: Option<portmap::Options>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Punched {
+    pub(crate) sock: std::net::UdpSocket,
+    pub(crate) peer: SocketAddr,
+    pub(crate) mapping: Option<portmap::Mapping>,
 }
 
 fn joined(errs: Vec<String>) -> String {
@@ -424,10 +433,7 @@ impl Realm {
         Ok((w.addresses.unwrap_or_default(), meta))
     }
 
-    pub(crate) async fn establish(
-        &self,
-        opts: &DialOptions,
-    ) -> Result<(std::net::UdpSocket, SocketAddr)> {
+    pub(crate) async fn establish(&self, opts: &DialOptions) -> Result<Punched> {
         let wanted: &[(&str, bool)] = match self.ip_version {
             4 => &[("v4", true)],
             6 => &[("v6", false)],
@@ -444,10 +450,16 @@ impl Realm {
         if families.is_empty() {
             bail!("listen UDP for realm: {}", joined(errs));
         }
-        if self.port_mapping && families.iter().any(|f| f.1) {
-            log::warn!(
-                "port mapping unavailable; continuing without it: discover gateway: not supported by this build"
-            );
+        let mut mapping = None;
+        if let Some(options) = self.port_mapping.clone()
+            && let Some((_, _, sock)) = families.iter().find(|f| f.1)
+        {
+            match portmap::open(sock.local_addr()?.port(), options).await {
+                Ok(m) => mapping = Some(m),
+                Err(e) => {
+                    log::warn!("port mapping unavailable; continuing without it: {e}");
+                }
+            }
         }
         let need4 = families.iter().any(|f| f.1);
         let need6 = families.iter().any(|f| !f.1);
@@ -478,10 +490,17 @@ impl Realm {
         if surviving.is_empty() {
             bail!("realm STUN discovery: {}", joined(errs));
         }
+        if let Some(m) = &mapping
+            && surviving.iter().any(|f| f.1)
+            && !local.contains(&m.external)
+        {
+            local.push(m.external);
+        }
         let mine = Meta::random()?;
-        let (peers, theirs) = self
-            .connect(opts, &local, &mine)
+        let answer = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(opts, &local, &mine));
+        let (peers, theirs) = answer
             .await
+            .unwrap_or_else(|_| Err(anyhow!("context deadline exceeded")))
             .map_err(|e| anyhow!("realm connect: {e}"))?;
         let mut race: FuturesUnordered<_> = surviving
             .into_iter()
@@ -493,17 +512,21 @@ impl Realm {
                     .collect();
                 async move {
                     let got = punch(&sock, &peers, &theirs).await;
-                    (name, sock, got)
+                    (name, v4, sock, got)
                 }
             })
             .collect();
         let mut errs = Vec::new();
-        while let Some((name, sock, got)) = race.next().await {
+        while let Some((name, v4, sock, got)) = race.next().await {
             match got {
                 Ok(peer) => {
-                    let std = sock.into_std()?;
-                    std.connect(peer)?;
-                    return Ok((std, peer));
+                    let sock = sock.into_std()?;
+                    sock.connect(peer)?;
+                    return Ok(Punched {
+                        sock,
+                        peer,
+                        mapping: mapping.filter(|_| v4),
+                    });
                 }
                 Err(e) => errs.push(format!("{name}: {e}")),
             }
@@ -961,7 +984,7 @@ pub(crate) mod tests {
             realm_id: "r/id 1".into(),
             stun_servers: vec![],
             ip_version: 0,
-            port_mapping: false,
+            port_mapping: None,
         }
     }
 
@@ -1070,14 +1093,15 @@ pub(crate) mod tests {
             peer.send_to(b"after", from).await.unwrap();
             from
         });
-        let (sock, got_peer) = tokio::time::timeout(
+        let got = tokio::time::timeout(
             Duration::from_secs(10),
             r.establish(&DialOptions::default()),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(got_peer, peer_addr);
+        assert_eq!(got.peer, peer_addr);
+        let sock = got.sock;
         let from = tokio::time::timeout(Duration::from_secs(5), side)
             .await
             .unwrap()
@@ -1145,6 +1169,173 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string(),
             "realm punch: v4: no compatible peer addresses"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_control_server_fails_the_dial() {
+        let (stun, _stun) = stun_server().await;
+        let control = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut r = realm(&format!("http://{}", control.local_addr().unwrap()));
+        r.stun_servers = vec![stun.to_string()];
+        r.ip_version = 4;
+        let start = tokio::time::Instant::now();
+        let e = r.establish(&DialOptions::default()).await.unwrap_err();
+        assert_eq!(e.to_string(), "realm connect: context deadline exceeded");
+        assert_eq!(start.elapsed().as_secs(), 30);
+    }
+
+    async fn mapped_realm(
+        reply: String,
+    ) -> (Realm, portmap::tests::Igd, impl Future<Output = String>) {
+        let (igd, net) = portmap::tests::Igd::start(
+            &["urn:schemas-upnp-org:device:WANConnectionDevice:1"],
+            "urn:schemas-upnp-org:service:WANIPConnection:1",
+        )
+        .await;
+        let (url, control) = control_server(vec![reply]).await;
+        let mut r = realm(&url);
+        r.ip_version = 4;
+        r.port_mapping = Some(portmap::tests::options(net));
+        (r, igd, async move { control.await.unwrap().remove(0) })
+    }
+
+    async fn answering_peer() -> (String, tokio::task::JoinHandle<()>) {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let meta = ref_meta();
+        let answer = http_reply(
+            "200 OK",
+            &format!(
+                r#"{{"addresses":["{}"],"nonce":"{}","obfs":"{}"}}"#,
+                peer.local_addr().unwrap(),
+                hex::encode(meta.nonce),
+                hex::encode(meta.obfs)
+            ),
+        );
+        let side = tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            while let Ok((_, from)) = peer.recv_from(&mut b).await {
+                let _ = peer.send_to(&encode_punch(HELLO, &meta), from).await;
+            }
+        });
+        (answer, side)
+    }
+
+    fn offered(request: &str) -> Vec<String> {
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        serde_json::from_value(body["addresses"].clone()).unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_mapped_address_joins_the_offer_and_lives_with_the_socket() {
+        let (stun, _stun) = stun_server().await;
+        let (answer, _peer) = answering_peer().await;
+        let (mut r, igd, offer) = mapped_realm(answer).await;
+        r.stun_servers = vec![stun.to_string()];
+        let got = r.establish(&DialOptions::default()).await.unwrap();
+        let port = got.sock.local_addr().unwrap().port();
+        assert_eq!(igd.arg(0, "NewInternalPort"), port.to_string());
+        let mapped = format!("203.0.113.7:{}", igd.arg(0, "NewExternalPort"));
+        assert_eq!(
+            offered(&offer.await),
+            [format!("127.0.0.1:{port}"), mapped.clone()]
+        );
+        assert_eq!(got.mapping.as_ref().unwrap().external, sa(&mapped));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(igd.calls.lock().unwrap().len(), 1);
+        drop(got);
+        igd.called(2).await;
+        assert!(igd.calls.lock().unwrap()[1].contains("#DeletePortMapping"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mapped_address_that_stun_also_saw_is_offered_once() {
+        let (answer, _peer) = answering_peer().await;
+        let (mut r, igd, offer) = mapped_realm(answer).await;
+        let stun = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        r.stun_servers = vec![stun.local_addr().unwrap().to_string()];
+        let seen = igd.clone();
+        tokio::spawn(async move {
+            let mut b = [0u8; 64];
+            let (_, from) = stun.recv_from(&mut b).await.unwrap();
+            let port: u16 = seen.arg(0, "NewExternalPort").parse().unwrap();
+            let tid: [u8; 12] = b[8..20].try_into().unwrap();
+            let mut attr = vec![0x00, 0x20, 0x00, 0x08, 0x00, 0x01];
+            attr.extend_from_slice(&(port ^ 0x2112).to_be_bytes());
+            attr.extend([203, 0, 113, 7].iter().zip(COOKIE).map(|(a, c)| a ^ c));
+            stun.send_to(&response(&tid, &[&attr]), from).await.unwrap();
+        });
+        r.establish(&DialOptions::default()).await.unwrap();
+        assert_eq!(
+            offered(&offer.await),
+            [format!("203.0.113.7:{}", igd.arg(0, "NewExternalPort"))]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_mapping_is_dropped_when_only_ipv6_works() {
+        let Ok(peer) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let stun = UdpSocket::bind("[::1]:0").await.unwrap();
+        let meta = ref_meta();
+        let answer = http_reply(
+            "200 OK",
+            &format!(
+                r#"{{"addresses":["{}"],"nonce":"{}","obfs":"{}"}}"#,
+                peer.local_addr().unwrap(),
+                hex::encode(meta.nonce),
+                hex::encode(meta.obfs)
+            ),
+        );
+        let (mut r, igd, offer) = mapped_realm(answer).await;
+        r.ip_version = 0;
+        r.stun_servers = vec![stun.local_addr().unwrap().to_string()];
+        tokio::spawn(async move {
+            let mut b = [0u8; 2048];
+            let (_, from) = stun.recv_from(&mut b).await.unwrap();
+            let tid: [u8; 12] = b[8..20].try_into().unwrap();
+            let reply = response(&tid, &[MAPPED_V4]);
+            stun.send_to(&reply, from).await.unwrap();
+            let (_, from) = peer.recv_from(&mut b).await.unwrap();
+            let _ = peer.send_to(&encode_punch(HELLO, &meta), from).await;
+        });
+        let got = r.establish(&DialOptions::default()).await.unwrap();
+        assert!(got.peer.is_ipv6());
+        assert!(got.mapping.is_none());
+        assert_eq!(offered(&offer.await).len(), 1);
+        igd.called(2).await;
+        assert!(igd.calls.lock().unwrap()[1].contains("#DeletePortMapping"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_offer_removes_the_mapping() {
+        let (stun, _stun) = stun_server().await;
+        let refusal = http_reply("403 Forbidden", r#"{"error":"forbidden"}"#);
+        let (mut r, igd, _offer) = mapped_realm(refusal).await;
+        r.stun_servers = vec![stun.to_string()];
+        let e = r.establish(&DialOptions::default()).await.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "realm connect: connect: control 403/forbidden"
+        );
+        igd.called(2).await;
+        assert!(igd.calls.lock().unwrap()[1].contains("#DeletePortMapping"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_mapping_does_not_stop_the_dial() {
+        let (stun, _stun) = stun_server().await;
+        let (answer, _peer) = answering_peer().await;
+        let (mut r, igd, offer) = mapped_realm(answer).await;
+        r.stun_servers = vec![stun.to_string()];
+        *igd.refused.lock().unwrap() = 3;
+        let got = r.establish(&DialOptions::default()).await.unwrap();
+        assert!(got.mapping.is_none());
+        assert_eq!(
+            offered(&offer.await),
+            [got.sock.local_addr().unwrap().to_string()]
         );
     }
 }

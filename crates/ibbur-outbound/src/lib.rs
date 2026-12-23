@@ -21,6 +21,7 @@ pub mod mieru;
 pub mod mieru_tp;
 pub mod multiplex;
 pub mod naive;
+pub mod portmap;
 pub mod registry;
 pub mod shadowsocks;
 mod sip003;

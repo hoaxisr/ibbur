@@ -116,6 +116,21 @@ impl Head {
     }
 }
 
+const MAX_HEAD: usize = 32768;
+
+async fn read_short_line<R: AsyncBufReadExt + Unpin>(
+    r: &mut R,
+    line: &mut String,
+    max: usize,
+) -> Result<usize> {
+    line.clear();
+    let n = r.take(max as u64 + 1).read_line(line).await?;
+    if n > max {
+        bail!("response headers too large");
+    }
+    Ok(n)
+}
+
 async fn read_head<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Result<Head> {
     let mut head = Head {
         status: 0,
@@ -126,13 +141,9 @@ async fn read_head<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Result<Head> {
     let mut size = 0usize;
     let mut line = String::new();
     loop {
-        line.clear();
-        match r.read_line(&mut line).await? {
+        match read_short_line(r, &mut line, MAX_HEAD - size).await? {
             0 => bail!("unexpected EOF"),
             n => size += n,
-        }
-        if size > 32768 {
-            bail!("response headers too large");
         }
         let l = line.trim_end();
         if head.status == 0 {
@@ -190,8 +201,7 @@ async fn read_payload<R: AsyncBufReadExt + Unpin>(
         return Ok(got);
     }
     while got < want {
-        line.clear();
-        r.read_line(&mut line).await?;
+        read_short_line(r, &mut line, MAX_HEAD).await?;
         let size = line.trim_end().split(';').next().unwrap_or_default();
         let Ok(mut left) = u64::from_str_radix(size.trim(), 16) else {
             bail!("malformed chunk");
@@ -211,8 +221,7 @@ async fn read_payload<R: AsyncBufReadExt + Unpin>(
             }
         }
         if left == 0 {
-            line.clear();
-            r.read_line(&mut line).await?;
+            read_short_line(r, &mut line, MAX_HEAD).await?;
         }
     }
     Ok(got)
@@ -222,6 +231,22 @@ pub(crate) async fn post_json(
     ob: &dyn Outbound,
     url: &str,
     token: &str,
+    body: &str,
+    max: usize,
+) -> Result<(u16, Vec<u8>)> {
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("Authorization: Bearer {token}\r\n")
+    };
+    let headers = format!("{auth}Content-Type: application/json\r\n");
+    post(ob, url, &headers, body, max).await
+}
+
+pub(crate) async fn post(
+    ob: &dyn Outbound,
+    url: &str,
+    headers: &str,
     body: &str,
     max: usize,
 ) -> Result<(u16, Vec<u8>)> {
@@ -236,13 +261,8 @@ pub(crate) async fn post_json(
     } else {
         format!("{bracketed}:{port}")
     };
-    let auth = if token.is_empty() {
-        String::new()
-    } else {
-        format!("Authorization: Bearer {token}\r\n")
-    };
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: {}\r\n{auth}Content-Type: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Go-http-client/1.1\r\nContent-Length: {}\r\n{headers}Accept-Encoding: identity\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let conn = ob
@@ -471,6 +491,33 @@ mod tests {
             .map(|r| r.split(' ').nth(1).unwrap().to_string())
             .collect();
         assert_eq!(paths, ["/dir/start", "/next", "/final.srs"]);
+    }
+
+    #[tokio::test]
+    async fn header_and_chunk_lines_without_an_end_are_cut_off() {
+        let endless = |head: &str| {
+            let head = head.as_bytes().to_vec();
+            BufReader::new(tokio::io::AsyncReadExt::chain(
+                std::io::Cursor::new(head),
+                tokio::io::repeat(b'1').take(1 << 20),
+            ))
+        };
+        let mut r = endless("HTTP/1.1 200 OK\r\nX: ");
+        let err = read_head(&mut r).await.err().unwrap();
+        assert_eq!(err.to_string(), "response headers too large");
+        assert!(r.get_ref().get_ref().1.limit() > 900_000);
+        let mut r = endless("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let head = read_head(&mut r).await.unwrap();
+        let err = read_payload(&mut r, &head, 10, |_| Ok(())).await;
+        assert_eq!(err.unwrap_err().to_string(), "response headers too large");
+        assert!(r.get_ref().get_ref().1.limit() > 900_000);
+        let fits = |n: usize| {
+            let head = "HTTP/1.1 200 OK\r\n";
+            let pad = "a".repeat(n - head.len() - 7);
+            BufReader::new(std::io::Cursor::new(format!("{head}X: {pad}\r\n\r\n")))
+        };
+        assert!(read_head(&mut fits(MAX_HEAD)).await.is_ok());
+        assert!(read_head(&mut fits(MAX_HEAD + 1)).await.is_err());
     }
 
     #[tokio::test]

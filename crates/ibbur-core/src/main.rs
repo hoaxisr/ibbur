@@ -1304,6 +1304,7 @@ fn run_with_reload(args: &[String]) -> Result<()> {
                 }
             }
         };
+        instance.block_on(ibbur_outbound::portmap::release_all());
         instance.shutdown_timeout(std::time::Duration::from_secs(5));
         save_fakeip(store.as_deref(), fakeip.as_deref());
         match next {
