@@ -301,6 +301,7 @@ mod tests {
         let sock = tokio::net::TcpSocket::new_v4().unwrap();
         if let Some(n) = rcvbuf {
             sock.set_recv_buffer_size(n).unwrap();
+            socket2::SockRef::from(&sock).set_mss(1000).unwrap();
         }
         sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let origin = sock.listen(64).unwrap();
