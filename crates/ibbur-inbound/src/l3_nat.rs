@@ -236,9 +236,10 @@ impl L3NatTable {
                 && !(proto == IPPROTO_ICMP && total_len > ihl && pkt[ihl] != 8)
             {
                 let sender = if dst_ip != src_ip { dst_ip } else { local_v4 };
-                return OutboundNatAction::SendIcmpBack(build_icmpv4_frag_needed(
+                return OutboundNatAction::SendIcmpBack(build_icmpv4_unreachable(
                     sender,
                     src_ip,
+                    4,
                     self.info.mtu.min(u16::MAX as usize) as u16,
                     pkt,
                     ihl,
@@ -403,9 +404,10 @@ impl L3NatTable {
                 && !(next_hdr == IPPROTO_ICMPV6 && total_len > 40 && pkt[40] < 128)
             {
                 let sender = if dst_ip != src_ip { dst_ip } else { local_v6 };
-                return OutboundNatAction::SendIcmpBack(build_icmpv6_packet_too_big(
+                return OutboundNatAction::SendIcmpBack(build_icmpv6_error(
                     sender,
                     src_ip,
+                    [2, 0],
                     self.info.mtu as u32,
                     pkt,
                 ));
@@ -1053,9 +1055,27 @@ fn clamp_tcp_mss(tcp: &mut [u8], max_mss: u16) {
     }
 }
 
-fn build_icmpv4_frag_needed(
+pub(crate) fn port_unreachable(pkt: &[u8]) -> Option<Vec<u8>> {
+    if pkt.first()? >> 4 == 4 {
+        let src = Ipv4Addr::from(<[u8; 4]>::try_from(pkt.get(12..16)?).ok()?);
+        let dst = Ipv4Addr::from(<[u8; 4]>::try_from(pkt.get(16..20)?).ok()?);
+        if src.is_unspecified() || src.is_multicast() || dst.is_multicast() || dst.is_broadcast() {
+            return None;
+        }
+        return Some(build_icmpv4_unreachable(dst, src, 3, 0, pkt, 20));
+    }
+    let src = Ipv6Addr::from(<[u8; 16]>::try_from(pkt.get(8..24)?).ok()?);
+    let dst = Ipv6Addr::from(<[u8; 16]>::try_from(pkt.get(24..40)?).ok()?);
+    if src.is_unspecified() || src.is_multicast() || dst.is_multicast() {
+        return None;
+    }
+    Some(build_icmpv6_error(dst, src, [1, 4], 0, pkt))
+}
+
+fn build_icmpv4_unreachable(
     src_ip: Ipv4Addr,
     dst_ip: Ipv4Addr,
+    code: u8,
     next_hop_mtu: u16,
     orig_pkt: &[u8],
     orig_ihl: usize,
@@ -1074,7 +1094,7 @@ fn build_icmpv4_frag_needed(
     out[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
     out[20] = 3; // Destination Unreachable
-    out[21] = 4; // Fragmentation Needed and DF set
+    out[21] = code;
     out[26..28].copy_from_slice(&next_hop_mtu.to_be_bytes());
     out[28..28 + quote_len].copy_from_slice(&orig_pkt[..quote_len]);
     let icmp_csum = fold_checksum(checksum_sum(&out[20..]));
@@ -1082,13 +1102,14 @@ fn build_icmpv4_frag_needed(
     out
 }
 
-fn build_icmpv6_packet_too_big(
+fn build_icmpv6_error(
     src_ip: Ipv6Addr,
     dst_ip: Ipv6Addr,
+    kind: [u8; 2],
     mtu: u32,
     orig_pkt: &[u8],
 ) -> Vec<u8> {
-    // RFC 4443 §3.2: resulting ICMPv6 Packet Too Big must not exceed minimum IPv6 MTU (1280)
+    // RFC 4443 §3.2: a resulting ICMPv6 error must not exceed minimum IPv6 MTU (1280)
     let quote_len = orig_pkt.len().min(1280 - 48);
     let icmp_len = 8 + quote_len;
     let mut out = vec![0u8; 40 + icmp_len];
@@ -1099,8 +1120,7 @@ fn build_icmpv6_packet_too_big(
     out[8..24].copy_from_slice(&src_ip.octets());
     out[24..40].copy_from_slice(&dst_ip.octets());
 
-    out[40] = 2; // Packet Too Big
-    out[41] = 0;
+    out[40..42].copy_from_slice(&kind);
     out[44..48].copy_from_slice(&mtu.to_be_bytes());
     out[48..48 + quote_len].copy_from_slice(&orig_pkt[..quote_len]);
     let sum = checksum_sum(&src_ip.octets())

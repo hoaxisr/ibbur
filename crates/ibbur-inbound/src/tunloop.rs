@@ -80,6 +80,8 @@ struct Flow {
     log: LogId,
     key: Key,
     conn: Conn,
+    held: bool,
+    early: Option<Pin<Box<tokio::time::Sleep>>>,
     waker: Waker,
     rcv_nxt: u32,
     iss: u32,
@@ -472,6 +474,9 @@ impl Engine {
             self.flows.remove(&id);
             return;
         }
+        if f.held {
+            return;
+        }
         f.live.heard(Instant::now());
         on_segment(f, s);
         self.touched.push(id);
@@ -523,6 +528,8 @@ impl Engine {
                     log,
                     key: s.key,
                     conn: Conn::Waiting(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT))),
+                    held: true,
+                    early: None,
                     sniff_from: Instant::now(),
                     sniff_until: None,
                     answers: Answers::default(),
@@ -726,13 +733,25 @@ fn on_segment(f: &mut Flow, s: &Seg<'_>) {
 enum Dial {
     Go(Conn),
     Wait(Duration),
-    Drop,
+    Refuse,
+    Silence,
 }
 
 fn sleep_until(at: Instant, cx: &mut Context<'_>) -> Conn {
     let mut s = Box::pin(tokio::time::sleep_until(at.into()));
     let _ = s.as_mut().poll(cx);
     Conn::Waiting(s)
+}
+
+fn send_synack(f: &mut Flow, tx: &mut Tx, mss: usize) {
+    if f.rto_at.is_some() {
+        return;
+    }
+    let mss_opt = (mss as u16).to_be_bytes();
+    let opts = [2, 4, mss_opt[0], mss_opt[1], 1, 3, 3, 0];
+    let win = UP_CAP as u16;
+    tx.send(&f.key, f.iss, f.rcv_nxt, SYN | ACK, win, &opts, &[], mss);
+    f.rto_at = Some(Instant::now() + f.rto);
 }
 
 fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial {
@@ -748,14 +767,15 @@ fn dial(f: &mut Flow, rt: &Arc<InboundRuntime>, o: &Opts, expired: bool) -> Dial
     match plan {
         Err(e) => {
             log::debug!("tun tcp {} -> {} error: {e:#}", f.key.0, f.key.1);
-            Dial::Drop
+            Dial::Refuse
         }
         Ok(Planned::Wait(limit)) => Dial::Wait(limit),
         Ok(Planned::Resolve(req)) => {
             let found = log.sync_scope(|| resolve(rt, &req, peer.ip(), Network::Tcp));
             Dial::Go(Conn::Resolving(req, Box::pin(log.scope(found))))
         }
-        Ok(Planned::Ready(TcpPlan::Reject)) => Dial::Drop,
+        Ok(Planned::Ready(TcpPlan::Drop)) if f.held => Dial::Silence,
+        Ok(Planned::Ready(TcpPlan::Reject | TcpPlan::Drop)) => Dial::Refuse,
         Ok(Planned::Ready(TcpPlan::Dns(dns))) => {
             let (ours, theirs) = tokio::io::duplex(UP_CAP);
             tokio::spawn(log.scope(async move {
@@ -786,22 +806,8 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
         tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
         return;
     }
-    if !f.synack_acked {
-        if f.rto_at.is_none() {
-            let mss_opt = (mss as u16).to_be_bytes();
-            let opts = [2, 4, mss_opt[0], mss_opt[1], 1, 3, 3, 0];
-            tx.send(
-                &f.key,
-                f.iss,
-                f.rcv_nxt,
-                SYN | ACK,
-                UP_CAP as u16,
-                &opts,
-                &[],
-                mss,
-            );
-            f.rto_at = Some(Instant::now() + f.rto);
-        }
+    if !f.held && !f.synack_acked {
+        send_synack(f, tx, mss);
         return;
     }
     let waker = f.waker.clone();
@@ -809,7 +815,9 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
     loop {
         if let Conn::Resolving(req, found) = &mut f.conn {
             let Poll::Ready(ips) = found.as_mut().poll(&mut cx) else {
-                send_ack(f, tx, mss);
+                if !f.held {
+                    send_ack(f, tx, mss);
+                }
                 return;
             };
             f.answers.add(req, ips);
@@ -819,15 +827,24 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
         let Conn::Waiting(sleep) = &mut f.conn else {
             break;
         };
-        let fired = sleep.as_mut().poll(&mut cx).is_ready();
-        if f.up.is_empty() && !f.client_fin && !fired {
-            return;
+        if !f.held {
+            let fired = sleep.as_mut().poll(&mut cx).is_ready();
+            if f.up.is_empty() && !f.client_fin && !fired {
+                return;
+            }
         }
         let now = Instant::now();
         let expired =
             f.client_fin || f.up.len() >= UP_CAP || f.sniff_until.is_some_and(|t| now >= t);
         match dial(f, rt, o, expired) {
             Dial::Go(c) => f.conn = c,
+            Dial::Wait(_) if f.held => {
+                f.held = false;
+                f.sniff_from = Instant::now();
+                f.conn = sleep_until(f.sniff_from + EARLY_DATA_WAIT, &mut cx);
+                send_synack(f, tx, mss);
+                return;
+            }
             Dial::Wait(limit) => {
                 let until = f.sniff_from + limit;
                 if f.sniff_until != Some(until) {
@@ -838,7 +855,11 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
                 send_ack(f, tx, mss);
                 return;
             }
-            Dial::Drop => {
+            Dial::Silence => {
+                f.dead = true;
+                return;
+            }
+            Dial::Refuse => {
                 f.dead = true;
                 tx.send(&f.key, f.snd_nxt, f.rcv_nxt, RST | ACK, 0, &[], &[], mss);
                 return;
@@ -848,7 +869,9 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
     if let Conn::Dialing(fut) = &mut f.conn {
         match fut.as_mut().poll(&mut cx) {
             Poll::Pending => {
-                send_ack(f, tx, mss);
+                if !f.held {
+                    send_ack(f, tx, mss);
+                }
                 return;
             }
             Poll::Ready(Err(e)) => {
@@ -859,6 +882,19 @@ fn drive(f: &mut Flow, tx: &mut Tx, mss: usize, rt: &Arc<InboundRuntime>, o: &Op
             }
             Poll::Ready(Ok(st)) => f.conn = Conn::Open(st),
         }
+        if f.held {
+            f.held = false;
+            f.early = Some(Box::pin(tokio::time::sleep(EARLY_DATA_WAIT)));
+            send_synack(f, tx, mss);
+            return;
+        }
+    }
+    if let Some(wait) = &mut f.early {
+        let fired = wait.as_mut().poll(&mut cx).is_ready();
+        if f.up.is_empty() && !f.client_fin && !fired {
+            return;
+        }
+        f.early = None;
     }
     let Conn::Open(st) = &mut f.conn else { return };
     while !f.up.is_empty() && f.broken.is_none() {
@@ -1717,6 +1753,230 @@ pub(crate) mod tests {
         assert!(waited >= Duration::from_millis(350), "{waited:?}");
     }
 
+    async fn refused(peer: &Peer) {
+        peer.send(1000, 0, SYN, 65535, &[2, 4, 0x05, 0xb4], &[])
+            .await;
+        let g = within(peer.recv(Duration::from_secs(5))).await.unwrap();
+        assert_eq!((g.flags & (SYN | RST | ACK), g.ack), (RST | ACK, 1001));
+    }
+
+    #[tokio::test]
+    async fn a_client_is_refused_before_the_handshake_by_a_rule_or_a_closed_port() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = l.local_addr().unwrap();
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"ip_cidr":["127.0.0.0/8"],"action":"reject"}],"final":"direct"}}"#;
+        refused(&start_with(cfg, to).await.0).await;
+        let (rt, fake) = fake_rt("gone.test", r#"[{"action":"resolve"}]"#);
+        refused(&spawn(rt, SocketAddr::new(fake, to.port()))).await;
+        drop(l);
+        refused(&start(to).await).await;
+    }
+
+    async fn refused_udp(peer: &Peer, to: SocketAddr, data: &[u8]) -> Option<Vec<u8>> {
+        send_udp(peer, peer.key.0, to, data);
+        let mut b = vec![0u8; 2000];
+        let n = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n > 0 {
+                    return n as usize;
+                }
+                g.clear_ready();
+            }
+        })
+        .await
+        .ok()?;
+        Some(b[VNET_LEN..n].to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_rejected_datagram_is_answered_with_port_unreachable_and_a_dropped_one_is_not() {
+        let rules = r#"[{"network":"udp","port":[7],"action":"reject","method":"drop"},{"network":"udp","action":"reject"}]"#;
+        let v4 = spawn(udp_rt(rules), "192.0.2.9:9".parse().unwrap());
+        for _ in 0..2 {
+            let r = refused_udp(&v4, v4.key.1, b"ping").await.unwrap();
+            assert_eq!(
+                (r[9], &r[12..16], &r[16..20]),
+                (1, &[192, 0, 2, 9][..], &[192, 0, 2, 1][..])
+            );
+            assert_eq!(&r[20..22], &[3, 3]);
+            assert_eq!(fold(sum(&r[..20], 0)), 0);
+            assert_eq!(fold(sum(&r[20..], 0)), 0);
+            let quoted = &r[28..];
+            assert_eq!(
+                (quoted[9], &quoted[12..16], &quoted[16..20]),
+                (17, &[192, 0, 2, 1][..], &[192, 0, 2, 9][..])
+            );
+            assert_eq!(&quoted[20..24], &[0x9c, 0x40, 0, 9]);
+        }
+        assert!(
+            refused_udp(&v4, "192.0.2.9:7".parse().unwrap(), b"ping")
+                .await
+                .is_none()
+        );
+        assert!(
+            refused_udp(&v4, "224.0.0.251:5353".parse().unwrap(), b"ping")
+                .await
+                .is_none()
+        );
+        assert!(
+            refused_udp(&v4, "255.255.255.255:9".parse().unwrap(), b"ping")
+                .await
+                .is_none()
+        );
+
+        let v6 = spawn(udp_rt(rules), "[2001:db8::9]:9".parse().unwrap());
+        let r = refused_udp(&v6, v6.key.1, b"ping").await.unwrap();
+        assert_eq!((r[6], &r[40..42]), (58, &[1, 4][..]));
+        assert_eq!((&r[8..24], &r[24..40]), (&r[72..88], &r[56..72]));
+        let pseudo = (58 + r.len() as u16 - 40).to_be();
+        assert_eq!(fold(sum(&r[8..], u64::from(pseudo))), 0);
+        assert_eq!(&r[88..92], &[0x9c, 0x40, 0, 9]);
+        assert!(
+            refused_udp(&v6, "[ff02::fb]:5353".parse().unwrap(), b"ping")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_client_gets_no_answer_to_its_syn() {
+        let cfg = r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"port":[9],"action":"reject","method":"drop"}],"final":"direct"}}"#;
+        let (peer, _rt) = start_with(cfg, "127.0.0.1:9".parse().unwrap()).await;
+        for _ in 0..2 {
+            peer.send(1000, 0, SYN, 65535, &[2, 4, 0x05, 0xb4], &[])
+                .await;
+            assert!(peer.recv(Duration::from_millis(200)).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drop_rule_behind_a_matched_sniff_rule_resets_the_client() {
+        for (sniff, port) in [
+            (r#"{"action":"sniff"}"#, 25),
+            (r#"{"action":"sniff","sniffer":["quic"]}"#, 9),
+        ] {
+            let cfg = format!(
+                r#"{{"outbounds":[{{"type":"direct","tag":"direct"}}],
+                "route":{{"rules":[{sniff},{{"port":[{port}],"action":"reject","method":"drop"}}],
+                "final":"direct"}}}}"#
+            );
+            let (peer, _rt) = start_with(&cfg, SocketAddr::from(([127, 0, 0, 1], port))).await;
+            refused(&peer).await;
+        }
+    }
+
+    struct Gated {
+        dials: Mutex<Vec<tokio::sync::oneshot::Receiver<ProxyStream>>>,
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ibbur_proto::Outbound for Gated {
+        fn tag(&self) -> &str {
+            "gated"
+        }
+        fn kind(&self) -> &'static str {
+            "gated"
+        }
+        fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let gate = self.dials.lock().unwrap().pop();
+            Box::pin(async move { Ok(gate.expect("a second dial").await?) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_handshake_waits_for_the_server_and_a_repeated_syn_does_not_dial_again() {
+        let (open_gate, gate) = tokio::sync::oneshot::channel();
+        let ob = Arc::new(Gated {
+            dials: Mutex::new(vec![gate]),
+            started: Default::default(),
+        });
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"gated"}],"route":{"final":"gated"}}"#,
+        )
+        .unwrap();
+        let entry: ibbur_proto::OutboundRef = ob.clone();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_entries(vec![(
+                "gated".into(),
+                entry,
+            )]),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let peer = spawn(rt, "192.0.2.9:80".parse().unwrap());
+        for _ in 0..2 {
+            peer.send(1000, 0, SYN, 65535, &[2, 4, 0x05, 0xb4], &[])
+                .await;
+            assert!(peer.recv(Duration::from_millis(150)).await.is_none());
+        }
+        assert_eq!(ob.started.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let (ours, mut origin) = tokio::io::duplex(1024);
+        assert!(open_gate.send(Box::new(ours) as ProxyStream).is_ok());
+        let sa = peer.until(|_| true).await;
+        assert_eq!((sa.flags & (SYN | ACK | RST), sa.ack), (SYN | ACK, 1001));
+        let seq = sa.seq.wrapping_add(1);
+        peer.send(1001, seq, ACK | PSH, 65535, &[], b"abc").await;
+        let mut b = [0u8; 3];
+        within(origin.read_exact(&mut b)).await.unwrap();
+        assert_eq!(&b, b"abc");
+    }
+
+    struct Ops(Arc<Mutex<Vec<&'static str>>>);
+
+    impl tokio::io::AsyncRead for Ops {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push("read");
+            Poll::Pending
+        }
+    }
+
+    impl tokio::io::AsyncWrite for Ops {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.0.lock().unwrap().push("write");
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            self.0.lock().unwrap().push("flush");
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_client_bytes_go_out_before_the_first_flush() {
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let peer = prepared_peer(Box::new(Ops(Arc::clone(&ops))));
+        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(ops.lock().unwrap().is_empty());
+        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"abc").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ops.lock().unwrap().first(), Some(&"write"));
+
+        let ops = Arc::new(Mutex::new(Vec::new()));
+        let peer = prepared_peer(Box::new(Ops(Arc::clone(&ops))));
+        open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ops.lock().unwrap().first(), Some(&"flush"));
+    }
+
     #[tokio::test]
     async fn a_failed_tun_dial_is_logged_as_an_error_naming_the_outbound() {
         crate::relay::tests::captured_logs();
@@ -1726,7 +1986,7 @@ pub(crate) mod tests {
         let cfg = r#"{"outbounds":[{"type":"direct","tag":"tun-dial-probe"}],
             "route":{"final":"tun-dial-probe"}}"#;
         let (peer, _rt) = start_with(cfg, to).await;
-        open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
+        refused(&peer).await;
         let want =
             format!("connection: open connection to {to} using outbound/direct[tun-dial-probe]: ");
         let id = within(async {
@@ -2110,10 +2370,7 @@ pub(crate) mod tests {
         assert_eq!(&b, b"hello");
 
         let (rt, fake) = fake_rt("gone.test", RESOLVED_ONLY);
-        let peer = spawn(rt, SocketAddr::new(fake, port));
-        let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
-        peer.send(cseq, sseq, ACK | PSH, 65535, &[], b"hello").await;
-        peer.until(|g| g.flags & RST != 0).await;
+        refused(&spawn(rt, SocketAddr::new(fake, port))).await;
     }
 
     #[tokio::test]
@@ -2162,7 +2419,7 @@ pub(crate) mod tests {
         });
         let peer = spawn(rt, SocketAddr::new(fake, port));
         let (cseq, sseq) = open(&peer, &[2, 4, 0x05, 0xb4], 65535).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         let req = b"GET / HTTP/1.1\r\nHost: slow.test\r\n\r\n";
         peer.send(cseq, sseq, ACK | PSH, 65535, &[], req).await;
         peer.until(|g| g.flags & RST != 0).await;

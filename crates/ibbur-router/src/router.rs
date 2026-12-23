@@ -50,6 +50,7 @@ pub struct RouteDecision {
     pub addresses: Vec<IpAddr>,
     pub trace: Vec<String>,
     pub udp_timeout: Option<Duration>,
+    pub drop: bool,
 }
 
 impl RouteDecision {
@@ -63,6 +64,7 @@ impl RouteDecision {
             addresses: Vec::new(),
             trace,
             udp_timeout: None,
+            drop: false,
         }
     }
 }
@@ -182,6 +184,7 @@ struct CompiledRule {
     options: bool,
     udp_timeout: Option<Duration>,
     action: RouteAction,
+    drop: bool,
     outbound: String,
 }
 
@@ -452,6 +455,7 @@ impl CompiledRule {
             options,
             udp_timeout,
             action,
+            drop: r.method.as_deref().is_some_and(|m| m.trim() == "drop"),
             outbound,
         })
     }
@@ -836,6 +840,7 @@ impl Router {
                         addresses,
                         trace,
                         udp_timeout: rule.udp_timeout.or(udp_timeout),
+                        drop: rule.drop,
                     });
                 }
                 static_decision = Some(RouteDecision {
@@ -847,6 +852,7 @@ impl Router {
                     addresses: addresses.clone(),
                     trace: Vec::new(),
                     udp_timeout: rule.udp_timeout.or(udp_timeout),
+                    drop: false,
                 });
                 break;
             }
@@ -872,6 +878,7 @@ impl Router {
                     addresses,
                     trace,
                     udp_timeout,
+                    drop: false,
                 }
             }
             (None, Some(dec)) => RouteDecision { trace, ..dec },
@@ -884,6 +891,7 @@ impl Router {
                 addresses,
                 trace,
                 udp_timeout,
+                drop: false,
             },
         })
     }

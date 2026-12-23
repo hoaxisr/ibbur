@@ -100,6 +100,7 @@ impl Drop for Tracked {
 
 pub(crate) enum TcpPlan {
     Reject,
+    Drop,
     Dns(Arc<DnsServer>),
     Dial(Box<TcpDial>),
 }
@@ -385,6 +386,7 @@ pub(crate) fn plan_tcp(
         auth_user: auth_user.map(str::to_string),
     };
     let mut start = ibbur_router::Resume::default();
+    let mut sniff_rule = false;
     let decision = loop {
         match rt.router.route_from(&ctx, std::mem::take(&mut start)) {
             RouteStep::Done(d) => break d,
@@ -395,6 +397,7 @@ pub(crate) fn plan_tcp(
             },
             RouteStep::Sniff(req) => {
                 start = req.resume;
+                sniff_rule = true;
                 if sniff::skip(target.port()) || !sniff::has_stream(&req.sniffers) {
                     continue;
                 }
@@ -422,6 +425,7 @@ pub(crate) fn plan_tcp(
 
     log_decision(&decision);
     match decision.action {
+        RouteAction::Reject if decision.drop && !sniff_rule => Ok(Planned::Ready(TcpPlan::Drop)),
         RouteAction::Reject => Ok(Planned::Ready(TcpPlan::Reject)),
         RouteAction::HijackDns => match &rt.dns {
             Some(dns) => Ok(Planned::Ready(TcpPlan::Dns(Arc::clone(dns)))),
@@ -777,7 +781,7 @@ where
         }
     };
     match plan {
-        TcpPlan::Reject => {
+        TcpPlan::Reject | TcpPlan::Drop => {
             reset_transparent(&client, inbound_type);
             answer_socks(&mut client, &mut unanswered, Err(SOCKS_FAILURE)).await?;
             Ok(())

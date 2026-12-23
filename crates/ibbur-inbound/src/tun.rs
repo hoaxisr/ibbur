@@ -1142,6 +1142,14 @@ fn handle_incoming_ip_packet(
                     .as_ref()
                     .is_some_and(|d| d.action == RouteAction::Reject)
                 {
+                    if !dec.is_some_and(|d| d.drop)
+                        && let Some(data) = rx.recv().await
+                        && let Some(asked) =
+                            build_ip_udp_packet(src_ip, src_port, dst_ip, dst_port, &data)
+                        && let Some(answer) = crate::l3_nat::port_unreachable(&asked)
+                    {
+                        let _ = reply_tx.send(answer).await;
+                    }
                     return;
                 }
                 let Some(dec) = dec.filter(|d| d.action != RouteAction::HijackDns) else {
