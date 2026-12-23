@@ -28,8 +28,8 @@ use ibbur_proto::{
 use crate::autolist::unwrap_v4_mapped;
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
-    DESTINATION_ADDRESS, Flow, Groups, RuleSetMap, RuleSets, SOURCE_ADDRESS, any_contains,
-    matches_suffix_set, normalize_host, suffix_key,
+    DESTINATION_ADDRESS, Flow, Groups, RuleSetMap, RuleSets, SOURCE_ADDRESS, matches_suffix_set,
+    normalize_host, suffix_key,
 };
 
 const QTYPE_A: u16 = 1;
@@ -688,11 +688,11 @@ struct CompiledDnsRule {
     domain_suffixes: HashSet<String>,
     domain_keywords: Vec<String>,
     domain_regexes: Vec<regex_lite::Regex>,
-    source_ip_cidrs: Vec<ipnet::IpNet>,
+    source_ip_cidrs: crate::ruleset::IpNets,
     rule_sets: Vec<String>,
     match_source: bool,
     match_response: Option<Option<String>>,
-    ip_cidrs: Vec<ipnet::IpNet>,
+    ip_cidrs: crate::ruleset::IpNets,
     response_rcode: Option<u8>,
     race: bool,
     query_types: HashSet<u16>,
@@ -784,12 +784,7 @@ impl CompiledDnsRule {
                 .iter()
                 .map(|p| crate::ruleset::compile_domain_regex(p))
                 .collect::<Result<_>>()?,
-            source_ip_cidrs: r
-                .source_ip_cidr
-                .0
-                .iter()
-                .map(|c| crate::ruleset::parse_ip_or_cidr(c))
-                .collect::<Result<_>>()?,
+            source_ip_cidrs: crate::ruleset::parse_cidrs(&r.source_ip_cidr)?,
             rule_sets: r.rule_set.0.clone(),
             match_source: r.rule_set_ip_cidr_match_source,
             match_response: match &r.match_response {
@@ -801,12 +796,7 @@ impl CompiledDnsRule {
                 Some(serde_json::Value::String(t)) => Some(Some(t.clone())),
                 Some(_) => bail!("invalid match_response value"),
             },
-            ip_cidrs: r
-                .ip_cidr
-                .0
-                .iter()
-                .map(|c| crate::ruleset::parse_ip_or_cidr(c))
-                .collect::<Result<_>>()?,
+            ip_cidrs: crate::ruleset::parse_cidrs(&r.ip_cidr)?,
             response_rcode: r
                 .response_rcode
                 .as_ref()
@@ -847,7 +837,7 @@ impl CompiledDnsRule {
             .unwrap_or_default();
         let mut groups = Groups::default();
         if !self.source_ip_cidrs.is_empty() {
-            let hit = any_contains(&self.source_ip_cidrs, c.client.as_slice());
+            let hit = self.source_ip_cidrs.contains_any(c.client.as_slice());
             groups.require(SOURCE_ADDRESS, hit);
         }
         if !self.domains.is_empty()
@@ -865,7 +855,7 @@ impl CompiledDnsRule {
             groups.require(DESTINATION_ADDRESS, hit);
         }
         if !self.ip_cidrs.is_empty() {
-            groups.require(DESTINATION_ADDRESS, any_contains(&self.ip_cidrs, &answer));
+            groups.require(DESTINATION_ADDRESS, self.ip_cidrs.contains_any(&answer));
         }
         if self.rule_sets.is_empty() {
             return groups.done();

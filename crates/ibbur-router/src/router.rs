@@ -4,7 +4,6 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use ipnet::IpNet;
 use regex_lite::Regex;
 use serde::Serialize;
 
@@ -16,9 +15,8 @@ use crate::dns::{LookupOptions, parse_edns_client_subnet};
 use crate::fakeip::FakeIpPool;
 use crate::neighbor::{Mac, mac_of, parse_mac};
 use crate::ruleset::{
-    DESTINATION_ADDRESS, DESTINATION_PORT, Flow, Groups, RuleSetData, RuleSetMap, RuleSets,
-    SOURCE_ADDRESS, any_contains, matches_suffix_set, normalize_host, parse_ip_or_cidr,
-    parse_port_range, suffix_key,
+    DESTINATION_ADDRESS, DESTINATION_PORT, Flow, Groups, IpNets, RuleSetData, RuleSetMap, RuleSets,
+    SOURCE_ADDRESS, matches_suffix_set, normalize_host, parse_cidrs, parse_port_range, suffix_key,
 };
 
 #[derive(Debug, Clone)]
@@ -164,8 +162,8 @@ struct SimplePredicate {
     domain_suffixes: HashSet<String>,
     domain_keywords: Vec<String>,
     domain_regexes: Vec<Regex>,
-    ip_cidrs: Vec<IpNet>,
-    source_ip_cidrs: Vec<IpNet>,
+    ip_cidrs: IpNets,
+    source_ip_cidrs: IpNets,
     source_macs: HashSet<Option<Mac>>,
     ip_is_private: bool,
     ip_version: Option<u8>,
@@ -382,14 +380,8 @@ impl CompiledRule {
                 .map(|p| crate::ruleset::compile_domain_regex(p))
                 .collect::<Result<Vec<_>>>()?;
 
-            let mut ip_cidrs = Vec::new();
-            for c in &r.ip_cidr.0 {
-                ip_cidrs.push(parse_ip_or_cidr(c)?);
-            }
-            let mut source_ip_cidrs = Vec::new();
-            for c in &r.source_ip_cidr.0 {
-                source_ip_cidrs.push(parse_ip_or_cidr(c)?);
-            }
+            let ip_cidrs = parse_cidrs(&r.ip_cidr)?;
+            let source_ip_cidrs = parse_cidrs(&r.source_ip_cidr)?;
             if let Some(ver) = r.ip_version
                 && ver != 4
                 && ver != 6
@@ -511,7 +503,7 @@ impl SimplePredicate {
 
         let mut groups = Groups::default();
         if !self.source_ip_cidrs.is_empty() {
-            let hit = any_contains(&self.source_ip_cidrs, flow.source.as_slice());
+            let hit = self.source_ip_cidrs.contains_any(flow.source.as_slice());
             groups.require(SOURCE_ADDRESS, hit);
         }
         if !self.domains.is_empty()
@@ -531,7 +523,7 @@ impl SimplePredicate {
             groups.require(DESTINATION_ADDRESS, hit);
         }
         if !self.ip_cidrs.is_empty() {
-            groups.require(DESTINATION_ADDRESS, any_contains(&self.ip_cidrs, flow.ips));
+            groups.require(DESTINATION_ADDRESS, self.ip_cidrs.contains_any(flow.ips));
         }
         if self.ip_is_private {
             let hit = flow.ips.iter().any(|ip| is_private_ip(*ip));

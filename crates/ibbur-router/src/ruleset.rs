@@ -60,8 +60,36 @@ impl Groups {
     }
 }
 
-pub(crate) fn any_contains(nets: &[IpNet], ips: &[IpAddr]) -> bool {
-    ips.iter().any(|ip| nets.iter().any(|n| n.contains(ip)))
+#[derive(Debug, Clone, Default)]
+pub struct IpNets(Vec<IpNet>);
+
+impl IpNets {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, IpNet> {
+        self.0.iter()
+    }
+
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        let next = self.0.partition_point(|n| n.network() <= *ip);
+        next > 0 && self.0[next - 1].contains(ip)
+    }
+
+    pub fn contains_any(&self, ips: &[IpAddr]) -> bool {
+        ips.iter().any(|ip| self.contains(ip))
+    }
+}
+
+impl FromIterator<IpNet> for IpNets {
+    fn from_iter<I: IntoIterator<Item = IpNet>>(nets: I) -> Self {
+        let mut nets: Vec<IpNet> = nets.into_iter().map(|n| n.trunc()).collect();
+        nets.sort_unstable();
+        nets.dedup_by(|n, wider| wider.contains(&*n));
+        nets.shrink_to_fit();
+        Self(nets)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,11 +102,11 @@ pub struct DefaultRuleSet {
     pub domain_keywords: Vec<String>,
     pub domain_regexes: Vec<String>,
     compiled_regexes: Vec<regex_lite::Regex>,
-    pub ip_cidrs: Vec<IpNet>,
+    pub ip_cidrs: IpNets,
     pub ports: HashSet<u16>,
     pub port_ranges: Vec<(u16, u16)>,
     networks: Vec<String>,
-    source_ip_cidrs: Vec<IpNet>,
+    source_ip_cidrs: IpNets,
     pub invert: bool,
     /// Set when a non-inverted SRS default rule contained an unsupported AND-constraint
     /// (e.g., `source_port`, `process_name`) so it fails closed instead of widening.
@@ -146,7 +174,7 @@ impl DefaultRuleSet {
         }
         let mut groups = Groups::default();
         if !self.source_ip_cidrs.is_empty() {
-            let hit = any_contains(&self.source_ip_cidrs, flow.source.as_slice());
+            let hit = self.source_ip_cidrs.contains_any(flow.source.as_slice());
             groups.require(SOURCE_ADDRESS, hit);
         }
         if self.has_domain_rules() {
@@ -159,7 +187,7 @@ impl DefaultRuleSet {
             } else {
                 (DESTINATION_ADDRESS, flow.ips)
             };
-            groups.require(group, any_contains(&self.ip_cidrs, ips));
+            groups.require(group, self.ip_cidrs.contains_any(ips));
         }
         if !self.ports.is_empty() || !self.port_ranges.is_empty() {
             groups.require(DESTINATION_PORT, self.matches_port(flow.port));
@@ -347,9 +375,7 @@ impl SourceRuleEntry {
         let mut had_skipped_and = false;
         let mut had_skipped_or = false;
         rule.networks = self.network.0.clone();
-        for c in &self.source_ip_cidr.0 {
-            rule.source_ip_cidrs.push(parse_ip_or_cidr(c)?);
-        }
+        rule.source_ip_cidrs = parse_cidrs(&self.source_ip_cidr)?;
         if self.has_unsupported_runtime_and_constraints() {
             had_skipped_and = true;
             if !self.source_port.0.is_empty() {
@@ -421,9 +447,7 @@ impl SourceRuleEntry {
                 }
             }
         }
-        for c in &self.ip_cidr.0 {
-            rule.ip_cidrs.push(parse_ip_or_cidr(c)?);
-        }
+        rule.ip_cidrs = parse_cidrs(&self.ip_cidr)?;
         for &p in &self.port.0 {
             rule.ports.insert(p);
         }
@@ -802,16 +826,18 @@ fn parse_srs_default_rule(
                     .ok_or_else(|| {
                         anyhow::anyhow!("SRS ipset range count {ranges} out of bounds")
                     })?;
-                let cidrs = if item == 0x06 {
+                let mut cidrs = Vec::new();
+                for _ in 0..ranges_n {
+                    let from = cur.read_ip_bytes()?;
+                    let to = cur.read_ip_bytes()?;
+                    push_ip_range_as_cidrs(from, to, &mut cidrs, total_cidrs)?;
+                }
+                let set = if item == 0x06 {
                     &mut rule.ip_cidrs
                 } else {
                     &mut rule.source_ip_cidrs
                 };
-                for _ in 0..ranges_n {
-                    let from = cur.read_ip_bytes()?;
-                    let to = cur.read_ip_bytes()?;
-                    push_ip_range_as_cidrs(from, to, cidrs, total_cidrs)?;
-                }
+                *set = cidrs.into_iter().collect();
             }
             0x07 | 0x09 => {
                 if item == 0x07 {
@@ -1483,6 +1509,10 @@ pub fn compile_domain_regex(pat: &str) -> Result<regex_lite::Regex> {
     regex_lite::Regex::new(pat).with_context(|| format!("invalid domain_regex '{pat}'"))
 }
 
+pub(crate) fn parse_cidrs(list: &StringOrVec) -> Result<IpNets> {
+    list.0.iter().map(|c| parse_ip_or_cidr(c)).collect()
+}
+
 pub fn parse_ip_or_cidr(s: &str) -> Result<IpNet> {
     let trimmed = s.trim();
     if let Ok(net) = trimmed.parse::<IpNet>() {
@@ -1914,6 +1944,83 @@ fn encode_srs_entry(out: &mut Vec<u8>, entry: &SourceRuleEntry, depth: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nets(list: &[&str]) -> IpNets {
+        list.iter().map(|c| parse_ip_or_cidr(c).unwrap()).collect()
+    }
+
+    #[test]
+    fn a_wide_subnet_still_matches_past_the_narrow_ones_inside_it() {
+        let set = nets(&[
+            "10.200.0.0/16",
+            "10.1.2.3/8",
+            "10.0.0.0/24",
+            "10.0.5.0/24",
+            "10.0.6.0/24",
+            "10.0.7.0/24",
+            "10.0.0.7",
+            "192.0.2.128/25",
+            "2001:db8::/32",
+            "2001:db8:1::/48",
+        ]);
+        for ip in [
+            "10.0.0.0",
+            "10.0.0.7",
+            "10.0.0.8",
+            "10.0.1.0",
+            "10.201.0.1",
+            "10.255.255.255",
+            "192.0.2.128",
+            "192.0.2.255",
+            "2001:db8::1",
+            "2001:db8:2::1",
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(set.contains(&ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "9.255.255.255",
+            "11.0.0.0",
+            "192.0.2.127",
+            "192.0.3.0",
+            "255.255.255.255",
+            "::",
+            "2001:db7:ffff::1",
+            "2001:db9::",
+        ] {
+            assert!(!set.contains(&ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_srs_address_list_replaces_the_first_one() {
+        use std::io::Write;
+        let mut payload = vec![1, 0];
+        for net in ["192.0.2.0/24", "198.51.100.0/24"] {
+            write_srs_ipset(&mut payload, 0x06, &[net.to_string()]).unwrap();
+        }
+        payload.extend_from_slice(&[0xFF, 0]);
+        let mut enc =
+            flate2::write::ZlibEncoder::new(b"SRS\x01".to_vec(), flate2::Compression::default());
+        enc.write_all(&payload).unwrap();
+        let mut set = RuleSetData::default();
+        set.parse_srs(&enc.finish().unwrap()).unwrap();
+        assert!(set.matches_ip("198.51.100.1".parse().unwrap()));
+        assert!(!set.matches_ip("192.0.2.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn subnet_families_do_not_match_each_other() {
+        assert!(nets(&["0.0.0.0/0"]).contains(&"203.0.113.9".parse().unwrap()));
+        assert!(!nets(&["0.0.0.0/0"]).contains(&"::1".parse().unwrap()));
+        assert!(!nets(&["::/0"]).contains(&"1.2.3.4".parse().unwrap()));
+        assert!(!nets(&[]).contains(&"1.2.3.4".parse().unwrap()));
+        let both = nets(&["::/0", "192.0.2.0/24"]);
+        assert!(both.contains_any(&["1.2.3.4".parse().unwrap(), "::1".parse().unwrap()]));
+        assert!(!both.contains_any(&["1.2.3.4".parse().unwrap()]));
+        assert!(!both.contains_any(&[]));
+    }
 
     #[test]
     fn malformed_rules_fail_like_sing_box() {
