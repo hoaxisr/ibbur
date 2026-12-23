@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
@@ -225,6 +225,8 @@ impl Reassembly {
 struct Socks {
     current: Arc<UdpSocket>,
     prev: Option<Arc<UdpSocket>>,
+    reader: Waker,
+    writer: Waker,
 }
 
 pub(crate) struct Hy2Socket {
@@ -259,6 +261,8 @@ impl Hy2Socket {
             socks: Mutex::new(Socks {
                 current: tokio_socket(sock)?,
                 prev: None,
+                reader: Waker::noop().clone(),
+                writer: Waker::noop().clone(),
             }),
             peer,
             obfs,
@@ -273,6 +277,9 @@ impl Hy2Socket {
         let mut s = self.socks.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::replace(&mut s.current, fresh);
         s.prev = Some(old);
+        let wakers = [s.reader.clone(), s.writer.clone()];
+        drop(s);
+        wakers.iter().for_each(Waker::wake_by_ref);
         Ok(())
     }
 
@@ -291,7 +298,12 @@ impl fmt::Debug for Hy2Poller {
 
 impl UdpPoller for Hy2Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.0.current().poll_send_ready(cx)
+        let sock = {
+            let mut s = self.0.socks.lock().unwrap_or_else(|e| e.into_inner());
+            s.writer.clone_from(cx.waker());
+            Arc::clone(&s.current)
+        };
+        sock.poll_send_ready(cx)
     }
 }
 
@@ -332,7 +344,8 @@ impl AsyncUdpSocket for Hy2Socket {
             return Poll::Ready(Ok(0));
         }
         let (cur, prev) = {
-            let s = self.socks.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = self.socks.lock().unwrap_or_else(|e| e.into_inner());
+            s.reader.clone_from(cx.waker());
             (Arc::clone(&s.current), s.prev.clone())
         };
         let mut raw = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -519,6 +532,23 @@ mod tests {
         assert_eq!(recv(&sock).await, (b"late".to_vec(), pa));
         b.send_to(b"new", second_local).unwrap();
         assert_eq!(recv(&sock).await, (b"new".to_vec(), pa));
+    }
+
+    #[tokio::test]
+    async fn a_hop_while_idle_wakes_the_reader_for_the_new_socket() {
+        let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let pa = a.local_addr().unwrap();
+        let sock = Arc::new(Hy2Socket::new(connected(pa), pa, None).unwrap());
+        let reader = Arc::clone(&sock);
+        let got = tokio::spawn(async move { recv(&reader).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = connected(pa);
+        let local = second.local_addr().unwrap();
+        sock.hop_to(second).unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        a.send_to(b"reply", local).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), got).await;
+        assert_eq!(got.unwrap().unwrap().0, b"reply");
     }
 
     #[tokio::test]
