@@ -16,6 +16,7 @@ use tokio::net::{TcpSocket, UdpSocket, lookup_host};
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 
+use ibbur_crypto::quic_detour::DetourUdp;
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config};
 use ibbur_proto::config::{
@@ -3300,7 +3301,7 @@ async fn get_or_connect_quic_dns(
     }
 
     let addrs = match detour {
-        Some(_) => vec![crate::quic_detour::detour_peer(target)],
+        Some(_) => vec![DetourUdp::PEER],
         None => resolve_dns_target(target, default_mark, listen_addr).await?,
     };
     let sni_clean = server_name.trim_start_matches('[').trim_end_matches(']');
@@ -3315,7 +3316,8 @@ async fn get_or_connect_quic_dns(
     let mut last_err = None;
     for sa in addrs {
         let endpoint = if let Some((ob, _)) = detour {
-            match crate::quic_detour::detour_endpoint(ob, target, sa).await {
+            let dialed = ob.dial_udp(target).await;
+            match dialed.and_then(|s| ibbur_crypto::quic_detour::endpoint(s, target.clone())) {
                 Ok(ep) => ep,
                 Err(e) => {
                     last_err = Some(e);

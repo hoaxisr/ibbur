@@ -1472,14 +1472,8 @@ mod tests {
             detour("desync"),
             "initialize outbound[1]: desync detour is unsupported: requires an owned direct socket"
         );
-        assert_eq!(
-            detour("hysteria2"),
-            "initialize outbound[1]: hysteria2 'x' does not support detour"
-        );
-        assert_eq!(
-            detour("tuic"),
-            "initialize outbound[1]: tuic 'x' does not support detour"
-        );
+        assert_eq!(detour("hysteria2"), "");
+        assert_eq!(detour("tuic"), "");
         assert_eq!(
             detour("masque"),
             "initialize outbound[1]: masque 'x' (HTTP/3) does not support detour"

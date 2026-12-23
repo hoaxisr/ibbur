@@ -4,12 +4,13 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use blake2::digest::consts::U32;
 use blake2::{Blake2b, Digest};
+use ibbur_crypto::quic_detour::DetourUdp;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
 use tokio::io::ReadBuf;
@@ -222,9 +223,46 @@ impl Reassembly {
     }
 }
 
+pub(crate) enum Link {
+    Udp(UdpSocket),
+    Detour(DetourUdp),
+}
+
+impl Link {
+    pub(crate) fn udp(sock: std::net::UdpSocket) -> io::Result<Self> {
+        sock.set_nonblocking(true)?;
+        Ok(Self::Udp(UdpSocket::from_std(sock)?))
+    }
+
+    fn try_send(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Udp(s) => s.try_send(data).map(|_| ()),
+            Self::Detour(d) => d.send(data),
+        }
+    }
+
+    fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Self::Udp(s) => s.poll_send_ready(cx),
+            Self::Detour(d) => d.poll_send_ready(cx),
+        }
+    }
+
+    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        match self {
+            Self::Udp(s) => {
+                let mut buf = ReadBuf::new(buf);
+                ready!(s.poll_recv(cx, &mut buf))?;
+                Poll::Ready(Ok(buf.filled().len()))
+            }
+            Self::Detour(d) => d.poll_packet(cx, buf),
+        }
+    }
+}
+
 struct Socks {
-    current: Arc<UdpSocket>,
-    prev: Option<Arc<UdpSocket>>,
+    current: Arc<Link>,
+    prev: Option<Arc<Link>>,
     reader: Waker,
     writer: Waker,
 }
@@ -246,20 +284,11 @@ impl fmt::Debug for Hy2Socket {
     }
 }
 
-fn tokio_socket(sock: std::net::UdpSocket) -> io::Result<Arc<UdpSocket>> {
-    sock.set_nonblocking(true)?;
-    Ok(Arc::new(UdpSocket::from_std(sock)?))
-}
-
 impl Hy2Socket {
-    pub(crate) fn new(
-        sock: std::net::UdpSocket,
-        peer: SocketAddr,
-        obfs: Option<Obfs>,
-    ) -> io::Result<Self> {
-        Ok(Self {
+    pub(crate) fn new(link: Link, peer: SocketAddr, obfs: Option<Obfs>) -> Self {
+        Self {
             socks: Mutex::new(Socks {
-                current: tokio_socket(sock)?,
+                current: Arc::new(link),
                 prev: None,
                 reader: Waker::noop().clone(),
                 writer: Waker::noop().clone(),
@@ -269,21 +298,19 @@ impl Hy2Socket {
             msg_id: AtomicU32::new(0),
             reassembly: Mutex::default(),
             rx_scratch: Mutex::new(vec![0u8; 65_535]),
-        })
+        }
     }
 
-    pub(crate) fn hop_to(&self, sock: std::net::UdpSocket) -> io::Result<()> {
-        let fresh = tokio_socket(sock)?;
+    pub(crate) fn hop_to(&self, link: Link) {
         let mut s = self.socks.lock().unwrap_or_else(|e| e.into_inner());
-        let old = std::mem::replace(&mut s.current, fresh);
+        let old = std::mem::replace(&mut s.current, Arc::new(link));
         s.prev = Some(old);
         let wakers = [s.reader.clone(), s.writer.clone()];
         drop(s);
         wakers.iter().for_each(Waker::wake_by_ref);
-        Ok(())
     }
 
-    fn current(&self) -> Arc<UdpSocket> {
+    fn current(&self) -> Arc<Link> {
         Arc::clone(&self.socks.lock().unwrap_or_else(|e| e.into_inner()).current)
     }
 }
@@ -298,12 +325,12 @@ impl fmt::Debug for Hy2Poller {
 
 impl UdpPoller for Hy2Poller {
     fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let sock = {
+        let link = {
             let mut s = self.0.socks.lock().unwrap_or_else(|e| e.into_inner());
             s.writer.clone_from(cx.waker());
             Arc::clone(&s.current)
         };
-        sock.poll_send_ready(cx)
+        link.poll_send_ready(cx)
     }
 }
 
@@ -319,7 +346,7 @@ impl AsyncUdpSocket for Hy2Socket {
             Some(o) => {
                 let id = self.msg_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u8;
                 let mut frames = o.frames(transmit.contents, id).into_iter();
-                let first = frames.next().map_or(Ok(0), |f| cur.try_send(&f));
+                let first = frames.next().map_or(Ok(()), |f| cur.try_send(&f));
                 if first.is_ok() {
                     for f in frames {
                         let _ = cur.try_send(&f);
@@ -349,17 +376,17 @@ impl AsyncUdpSocket for Hy2Socket {
             (Arc::clone(&s.current), s.prev.clone())
         };
         let mut raw = self.rx_scratch.lock().unwrap_or_else(|e| e.into_inner());
-        for sock in std::iter::once(cur).chain(prev) {
+        for (sock, is_prev) in std::iter::once((cur, false)).chain(prev.map(|p| (p, true))) {
             loop {
-                let mut rbuf = ReadBuf::new(&mut raw);
-                match sock.poll_recv(cx, &mut rbuf) {
+                match sock.poll_recv(cx, &mut raw) {
                     Poll::Pending => break,
                     Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
                         continue;
                     }
+                    Poll::Ready(Err(_)) if is_prev => break,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {
-                        let filled = rbuf.filled();
+                    Poll::Ready(Ok(n)) => {
+                        let filled = &raw[..n];
                         let len = match &self.obfs {
                             None => {
                                 let n = filled.len().min(bufs[0].len());
@@ -404,7 +431,10 @@ impl AsyncUdpSocket for Hy2Socket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.current().local_addr()
+        match &*self.current() {
+            Link::Udp(s) => s.local_addr(),
+            Link::Detour(d) => d.local_addr(),
+        }
     }
 }
 
@@ -489,7 +519,9 @@ mod tests {
     }
 
     async fn send(sock: &Hy2Socket, data: &[u8]) {
-        sock.current().writable().await.unwrap();
+        std::future::poll_fn(|cx| sock.current().poll_send_ready(cx))
+            .await
+            .unwrap();
         sock.try_send(&Transmit {
             destination: sock.peer,
             ecn: None,
@@ -513,7 +545,7 @@ mod tests {
         let (pa, pb) = (a.local_addr().unwrap(), b.local_addr().unwrap());
         let first = connected(pa);
         let first_local = first.local_addr().unwrap();
-        let sock = Hy2Socket::new(first, pa, None).unwrap();
+        let sock = Hy2Socket::new(Link::udp(first).unwrap(), pa, None);
         let mut buf = [0u8; 64];
 
         send(&sock, b"one").await;
@@ -522,7 +554,7 @@ mod tests {
 
         let second = connected(pb);
         let second_local = second.local_addr().unwrap();
-        sock.hop_to(second).unwrap();
+        sock.hop_to(Link::udp(second).unwrap());
         assert_ne!(second_local, first_local);
         send(&sock, b"two").await;
         let (n, from) = b.recv_from(&mut buf).unwrap();
@@ -538,17 +570,61 @@ mod tests {
     async fn a_hop_while_idle_wakes_the_reader_for_the_new_socket() {
         let a = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let pa = a.local_addr().unwrap();
-        let sock = Arc::new(Hy2Socket::new(connected(pa), pa, None).unwrap());
+        let sock = Arc::new(Hy2Socket::new(Link::udp(connected(pa)).unwrap(), pa, None));
         let reader = Arc::clone(&sock);
         let got = tokio::spawn(async move { recv(&reader).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let second = connected(pa);
         let local = second.local_addr().unwrap();
-        sock.hop_to(second).unwrap();
+        sock.hop_to(Link::udp(second).unwrap());
         tokio::time::sleep(Duration::from_millis(20)).await;
         a.send_to(b"reply", local).unwrap();
         let got = tokio::time::timeout(Duration::from_secs(1), got).await;
         assert_eq!(got.unwrap().unwrap().0, b"reply");
+    }
+
+    struct Stalled;
+
+    impl ibbur_proto::PacketStream for Stalled {
+        fn send_to<'a>(
+            &'a self,
+            _: &'a [u8],
+            _: &'a ibbur_proto::TargetAddr,
+        ) -> ibbur_proto::BoxFuture<'a, io::Result<usize>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn recv_from<'a>(
+            &'a self,
+            _: &'a mut [u8],
+        ) -> ibbur_proto::BoxFuture<'a, io::Result<(usize, ibbur_proto::TargetAddr)>> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hop_wakes_a_sender_stuck_on_a_stalled_detour() {
+        let stalled = || {
+            let dst = ibbur_proto::TargetAddr::Domain("a.test".into(), 1);
+            Link::Detour(DetourUdp::new(Box::new(Stalled), dst))
+        };
+        let sock = Arc::new(Hy2Socket::new(stalled(), DetourUdp::PEER, None));
+        for _ in 0..2 {
+            while sock.current().try_send(b"x").is_ok() {}
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut poller = Arc::clone(&sock).create_io_poller();
+        let ready = tokio::spawn(async move {
+            std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ready.is_finished());
+        sock.hop_to(stalled());
+        tokio::time::timeout(Duration::from_secs(2), ready)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
@@ -557,9 +633,9 @@ mod tests {
         let pa = a.local_addr().unwrap();
         let first = connected(pa);
         let first_local = first.local_addr().unwrap();
-        let sock = Hy2Socket::new(first, pa, None).unwrap();
-        sock.hop_to(connected(pa)).unwrap();
-        sock.hop_to(connected(pa)).unwrap();
+        let sock = Hy2Socket::new(Link::udp(first).unwrap(), pa, None);
+        sock.hop_to(Link::udp(connected(pa)).unwrap());
+        sock.hop_to(Link::udp(connected(pa)).unwrap());
         assert!(std::net::UdpSocket::bind(first_local).is_ok());
     }
 
@@ -569,8 +645,10 @@ mod tests {
         let pa = a.local_addr().unwrap();
         let huge = vec![0u8; 70_000];
         for psk in [None, Some(salamander("pw"))] {
-            let sock = Hy2Socket::new(connected(pa), pa, psk).unwrap();
-            sock.current().writable().await.unwrap();
+            let sock = Hy2Socket::new(Link::udp(connected(pa)).unwrap(), pa, psk);
+            std::future::poll_fn(|cx| sock.current().poll_send_ready(cx))
+                .await
+                .unwrap();
             let res = sock.try_send(&Transmit {
                 destination: pa,
                 ecn: None,
@@ -659,7 +737,7 @@ mod tests {
         let pa = a.local_addr().unwrap();
         let mut obfs = salamander("pw");
         obfs.gecko = Some((600, 900));
-        let sock = Hy2Socket::new(connected(pa), pa, Some(obfs)).unwrap();
+        let sock = Hy2Socket::new(Link::udp(connected(pa)).unwrap(), pa, Some(obfs));
         let mut counts = std::collections::HashSet::new();
         for round in 1..=100u8 {
             let packet: Vec<u8> = std::iter::once(0xc3)
@@ -695,7 +773,7 @@ mod tests {
         assert_eq!(counts.len(), 7, "{counts:?}");
         let mut tight = salamander("pw");
         tight.gecko = Some((600, 601));
-        let tight = Hy2Socket::new(connected(pa), pa, Some(tight)).unwrap();
+        let tight = Hy2Socket::new(Link::udp(connected(pa)).unwrap(), pa, Some(tight));
         let mut sizes = std::collections::HashSet::new();
         for _ in 0..10 {
             send(&tight, &[0xc1; 200]).await;
@@ -704,7 +782,7 @@ mod tests {
         assert_eq!(sizes, [600, 601].into());
         let mut exact = salamander("pw");
         exact.gecko = Some((600, 600));
-        let exact = Hy2Socket::new(connected(pa), pa, Some(exact)).unwrap();
+        let exact = Hy2Socket::new(Link::udp(connected(pa)).unwrap(), pa, Some(exact));
         send(&exact, &[0xc1; 200]).await;
         assert!(drain(&a).iter().all(|w| w.len() == 600));
         let short = [0x41u8; 300];
@@ -730,7 +808,7 @@ mod tests {
         let local = first.local_addr().unwrap();
         let mut obfs = salamander("pw");
         obfs.gecko = Some((512, 1200));
-        let sock = Hy2Socket::new(first, pa, Some(obfs)).unwrap();
+        let sock = Hy2Socket::new(Link::udp(first).unwrap(), pa, Some(obfs));
         let packet: Vec<u8> = std::iter::once(0xc0)
             .chain((1..1000).map(|i| i as u8))
             .collect();
@@ -789,7 +867,7 @@ mod tests {
         let pa = a.local_addr().unwrap();
         let first = connected(pa);
         let local = first.local_addr().unwrap();
-        let sock = Hy2Socket::new(first, pa, Some(salamander("pw"))).unwrap();
+        let sock = Hy2Socket::new(Link::udp(first).unwrap(), pa, Some(salamander("pw")));
         send(&sock, b"hello").await;
         let mut buf = [0u8; 64];
         let (n, _) = a.recv_from(&mut buf).unwrap();

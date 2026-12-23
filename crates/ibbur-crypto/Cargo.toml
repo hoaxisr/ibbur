@@ -44,7 +44,9 @@ webpki-roots.workspace = true
 flate2.workspace = true
 brotli-decompressor.workspace = true
 ruzstd.workspace = true
+quinn.workspace = true
 quinn-proto.workspace = true
+ibbur-proto.workspace = true
 log.workspace = true
 
 [lints.rust]

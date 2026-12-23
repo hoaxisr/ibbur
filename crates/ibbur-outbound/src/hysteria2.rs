@@ -13,14 +13,17 @@ use bytes::Bytes;
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, mpsc};
+use tokio::task::AbortHandle;
 
 use ibbur_crypto::quic_crypto::new_pure_endpoint_config;
+use ibbur_crypto::quic_detour::DetourUdp;
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::utls::UtlsClientConfig;
 use ibbur_proto::config::OutboundConfig;
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::direct::{DialOptions, bind_udp_with_opts, dial_udp_via_detour, quic_peers};
+use crate::hy2_socket::{Hy2Socket, Link};
 use crate::transport::{build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
 
 const HY2_FRAME_TCP: u64 = 0x401;
@@ -103,24 +106,42 @@ fn pick_port(ports: &[u16]) -> u16 {
 }
 
 fn spawn_hop(
-    sock: std::sync::Weak<crate::hy2_socket::Hy2Socket>,
-    server: SocketAddr,
+    sock: std::sync::Weak<Hy2Socket>,
+    server: TargetAddr,
+    peer: SocketAddr,
     ports: Arc<[u16]>,
     (min, max): (Duration, Duration),
     opts: DialOptions,
-) {
+) -> AbortHandle {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(crate::hy2_socket::next_hop_interval(min, max, rand_u64())).await;
             let Some(sock) = sock.upgrade() else {
                 return;
             };
-            let next = SocketAddr::new(server.ip(), pick_port(&ports));
-            if let Ok(fresh) = open_quic_socket(next, &opts) {
-                let _ = sock.hop_to(fresh);
+            if let Ok(link) = open_link(&server, peer, pick_port(&ports), &opts).await {
+                sock.hop_to(link);
             }
         }
-    });
+    })
+    .abort_handle()
+}
+
+async fn open_link(
+    server: &TargetAddr,
+    peer: SocketAddr,
+    port: u16,
+    opts: &DialOptions,
+) -> Result<Link> {
+    if opts.detour.is_some() {
+        let dst = TargetAddr::from_host_port(&server.host_string(), port);
+        let stream = dial_udp_via_detour(&dst, opts).await?;
+        return Ok(Link::Detour(DetourUdp::new(stream, dst)));
+    }
+    Ok(Link::udp(open_quic_socket(
+        SocketAddr::new(peer.ip(), port),
+        opts,
+    )?)?)
 }
 
 fn open_quic_socket(server: SocketAddr, opts: &DialOptions) -> Result<std::net::UdpSocket> {
@@ -216,8 +237,8 @@ impl Hy2Quic {
 
 impl Hysteria2Outbound {
     pub fn from_config(cfg: &OutboundConfig, dial_opts: DialOptions) -> Result<Self> {
-        if dial_opts.detour.is_some() {
-            bail!("hysteria2 '{}' does not support detour", cfg.tag);
+        if dial_opts.detour.is_some() && cfg.realm.is_some() {
+            bail!("hysteria2 '{}' realm does not support detour", cfg.tag);
         }
         let host = match &cfg.realm {
             Some(realm) => realm_host(cfg, realm)?,
@@ -339,10 +360,7 @@ impl Hysteria2Outbound {
                 let (sock, peer) = r.establish(&self.dial_opts).await?;
                 (vec![peer], Some(sock))
             }
-            None => (
-                resolve_target_with_opts(&self.server, &self.dial_opts).await?,
-                None,
-            ),
+            None => (quic_peers(&self.server, &self.dial_opts).await?, None),
         };
         let quic_crypto = resolve_dynamic_quic_crypto(
             &self.quic_crypto,
@@ -402,34 +420,35 @@ impl Hysteria2Outbound {
                 } else {
                     Some(crate::hy2_socket::hop_intervals(self.hop.0, self.hop.1)?)
                 };
-                let server_sa = match hop {
-                    Some(_) => SocketAddr::new(server_sa.ip(), pick_port(&self.ports)),
-                    None => server_sa,
+                let detoured = self.dial_opts.detour.is_some();
+                let port = match hop {
+                    Some(_) => pick_port(&self.ports),
+                    None if detoured => self.server.port(),
+                    None => server_sa.port(),
                 };
-                let std_udp = match punched.take() {
-                    Some(sock) => sock,
-                    None => open_quic_socket(server_sa, &self.dial_opts)?,
-                };
+                let server_sa = SocketAddr::new(server_sa.ip(), port);
                 let mut ep_cfg = new_pure_endpoint_config()?;
                 if self.quic.parrot {
                     ep_cfg.cid_generator(|| {
                         Box::new(quinn_proto::RandomConnectionIdGenerator::new(0))
                     });
                 }
-                let endpoint = if hop.is_some() || self.obfs.is_some() {
-                    let sock = Arc::new(crate::hy2_socket::Hy2Socket::new(
-                        std_udp,
-                        server_sa,
-                        self.obfs.clone(),
-                    )?);
+                let mut hopping = None;
+                let endpoint = if hop.is_some() || self.obfs.is_some() || detoured {
+                    let link = match punched.take() {
+                        Some(sock) => Link::udp(sock)?,
+                        None => open_link(&self.server, server_sa, port, &self.dial_opts).await?,
+                    };
+                    let sock = Arc::new(Hy2Socket::new(link, server_sa, self.obfs.clone()));
                     if let Some((min, max)) = hop {
-                        spawn_hop(
+                        hopping = Some(spawn_hop(
                             Arc::downgrade(&sock),
+                            self.server.clone(),
                             server_sa,
                             Arc::clone(&self.ports),
                             (min, max),
                             self.dial_opts.clone(),
-                        );
+                        ));
                     }
                     Endpoint::new_with_abstract_socket(
                         ep_cfg,
@@ -438,6 +457,10 @@ impl Hysteria2Outbound {
                         Arc::new(quinn::TokioRuntime),
                     )?
                 } else {
+                    let std_udp = match punched.take() {
+                        Some(sock) => sock,
+                        None => open_quic_socket(server_sa, &self.dial_opts)?,
+                    };
                     Endpoint::new(ep_cfg, None, std_udp, Arc::new(quinn::TokioRuntime))?
                 };
                 let connecting = endpoint
@@ -449,7 +472,7 @@ impl Hysteria2Outbound {
                     .await
                     .context("hysteria2 QUIC handshake timeout")?
                     .context("hysteria2 QUIC handshake failed")?;
-                Ok::<(Endpoint, Connection), anyhow::Error>((endpoint, conn))
+                anyhow::Ok((endpoint, conn, hopping))
             }
             .await;
             match res {
@@ -460,7 +483,7 @@ impl Hysteria2Outbound {
                 Err(e) => last_err = Some(e),
             }
         }
-        let (endpoint, conn) = connected
+        let (endpoint, conn, hopping) = connected
             .ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("hysteria2 dial failed")))?;
 
         // 1. Open H3 unidirectional control stream with empty QPACK settings (stored in Hy2Session!)
@@ -497,7 +520,7 @@ impl Hysteria2Outbound {
 
         // H6 + M3: Single per-session UDP datagram demux + fragment reassembly task
         let udp_demux: UdpDemuxMap = Arc::new(RwLock::new(HashMap::new()));
-        let demux_task = spawn_hy2_udp_demux(conn.clone(), Arc::clone(&udp_demux));
+        let demux_task = spawn_hy2_udp_demux(conn.clone(), Arc::clone(&udp_demux), hopping);
 
         Ok(Hy2Session {
             epoch,
@@ -520,7 +543,11 @@ struct RasmEntry {
     parts: Vec<Option<Vec<u8>>>,
 }
 
-fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::JoinHandle<()> {
+fn spawn_hy2_udp_demux(
+    conn: Connection,
+    demux: UdpDemuxMap,
+    hopping: Option<AbortHandle>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rasm: HashMap<(u32, u16), RasmEntry> = HashMap::new();
         while let Ok(dg) = conn.read_datagram().await {
@@ -608,6 +635,9 @@ fn spawn_hy2_udp_demux(conn: Connection, demux: UdpDemuxMap) -> tokio::task::Joi
                     let _ = tx.try_send(pkt);
                 }
             }
+        }
+        if let Some(h) = hopping {
+            h.abort();
         }
         // H4: Clear demux map when QUIC connection ends so all blocked recv_from() callers wake immediately.
         if let Ok(mut map) = demux.write() {
@@ -1818,7 +1848,7 @@ mod tests {
         packets(d).into_iter().map(|(t, _)| t).collect()
     }
 
-    async fn handshake_flight(extra: serde_json::Value, split: bool) -> Vec<(usize, Vec<u8>)> {
+    fn quic_server() -> Endpoint {
         use p256::pkcs8::EncodePrivateKey;
         let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
         let cert = ibbur_crypto::tls::generate_self_signed_p256_cert(&key).unwrap();
@@ -1835,13 +1865,17 @@ mod tests {
                 .unwrap();
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let qcfg = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
-        let server = quinn::Endpoint::new(
+        quinn::Endpoint::new(
             new_pure_endpoint_config().unwrap(),
             Some(quinn::ServerConfig::with_crypto(Arc::new(qcfg))),
             std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
             Arc::new(quinn::TokioRuntime),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    async fn handshake_flight(extra: serde_json::Value, split: bool) -> Vec<(usize, Vec<u8>)> {
+        let server = quic_server();
         let relay = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let up = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         up.connect(server.local_addr().unwrap()).await.unwrap();
@@ -1981,5 +2015,177 @@ mod tests {
         let bad = [0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f];
         let mut pos = 0;
         assert!(qpack_read_str(&bad, &mut pos, 7).is_none());
+    }
+    async fn hy2_server() -> (SocketAddr, mpsc::UnboundedReceiver<Connection>) {
+        let server = quic_server();
+        let addr = server.local_addr().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(inc) = server.accept().await {
+                let conn = inc.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                recv.read_to_end(8192).await.unwrap();
+                let sec = auth_section(&[]);
+                let mut frame = vec![1, sec.len() as u8];
+                frame.extend_from_slice(&sec);
+                send.write_all(&frame).await.unwrap();
+                send.finish().unwrap();
+                let _ = tx.send(conn);
+            }
+        });
+        (addr, rx)
+    }
+
+    fn over(
+        det: &Arc<crate::test_detour::RelayDetour>,
+        extra: serde_json::Value,
+    ) -> Hysteria2Outbound {
+        let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "hy2.invalid",
+            "password": "x", "tls": {"enabled": true, "insecure": true}});
+        for (k, val) in extra.as_object().unwrap() {
+            v[k] = val.clone();
+        }
+        Hysteria2Outbound::from_config(&serde_json::from_value(v).unwrap(), det.opts()).unwrap()
+    }
+
+    async fn soon<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_detour_carries_the_session_and_gets_the_server_name_unresolved() {
+        let (addr, mut conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_port": 8443}));
+        let sess = soon(ob.get_or_connect()).await.unwrap();
+        let conn = soon(conns.recv()).await.unwrap();
+        sess.conn.send_datagram(Bytes::from_static(b"up")).unwrap();
+        assert_eq!(&soon(conn.read_datagram()).await.unwrap()[..], b"up");
+        conn.send_datagram(Bytes::from_static(b"down")).unwrap();
+        assert!(Arc::ptr_eq(
+            &sess,
+            &soon(ob.get_or_connect()).await.unwrap()
+        ));
+        assert_eq!(det.seen(), [TargetAddr::Domain("hy2.invalid".into(), 8443)]);
+    }
+
+    #[tokio::test]
+    async fn a_broken_detour_stream_is_replaced_on_the_next_dial() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_port": 8443}));
+        let sess = soon(ob.get_or_connect()).await.unwrap();
+        det.cut_streams();
+        soon(sess.conn.closed()).await;
+        soon(ob.get_or_connect()).await.unwrap();
+        assert_eq!(det.seen().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_closed_session_stops_hopping() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_port": 8443}));
+        let sess = soon(ob.get_or_connect()).await.unwrap();
+        let hopping = tokio::spawn(std::future::pending::<()>());
+        let demux = Arc::new(RwLock::new(HashMap::new()));
+        let _task = spawn_hy2_udp_demux(sess.conn.clone(), demux, Some(hopping.abort_handle()));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!hopping.is_finished());
+        det.cut_streams();
+        assert!(soon(hopping).await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn port_hopping_redials_the_detour_with_a_port_from_the_range() {
+        let (addr, _conns) = hy2_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let ob = over(&det, serde_json::json!({"server_ports": ["7001:7003"]}));
+        let sess = soon(ob.get_or_connect()).await.unwrap();
+        let link = open_link(&ob.server, DetourUdp::PEER, 7002, &ob.dial_opts)
+            .await
+            .unwrap();
+        let sock = Arc::new(Hy2Socket::new(link, DetourUdp::PEER, None));
+        let fast = Duration::from_millis(1);
+        spawn_hop(
+            Arc::downgrade(&sock),
+            ob.server.clone(),
+            DetourUdp::PEER,
+            Arc::clone(&ob.ports),
+            (fast, fast),
+            ob.dial_opts.clone(),
+        );
+        soon(async {
+            while det.seen().len() < 60 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        drop((sock, sess));
+        let seen = det.seen();
+        assert_eq!(seen[1].port(), 7002);
+        let mut ports: Vec<u16> = seen.iter().map(TargetAddr::port).collect();
+        ports.sort();
+        ports.dedup();
+        assert_eq!(ports, [7001, 7002, 7003]);
+        assert!(seen.iter().all(|t| t.domain() == Some("hy2.invalid")));
+    }
+
+    #[tokio::test]
+    async fn a_hop_outlives_the_old_detour_stream_and_keeps_the_obfuscation() {
+        let far = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let det = crate::test_detour::RelayDetour::new(far.local_addr().unwrap());
+        let obfs = serde_json::json!({"type": "salamander", "password": "o"});
+        let ob = over(&det, serde_json::json!({"server_port": 1, "obfs": obfs}));
+        let old = open_link(&ob.server, DetourUdp::PEER, 1, &ob.dial_opts).await;
+        let sock = Arc::new(Hy2Socket::new(
+            old.unwrap(),
+            DetourUdp::PEER,
+            ob.obfs.clone(),
+        ));
+        det.cut_streams();
+        let new = open_link(&ob.server, DetourUdp::PEER, 2, &ob.dial_opts).await;
+        sock.hop_to(new.unwrap());
+        quinn::AsyncUdpSocket::try_send(
+            &*sock,
+            &quinn::udp::Transmit {
+                destination: DetourUdp::PEER,
+                ecn: None,
+                contents: b"\x40hello",
+                segment_size: None,
+                src_ip: None,
+            },
+        )
+        .unwrap();
+        let mut wire = [0u8; 64];
+        let (n, from) = soon(far.recv_from(&mut wire)).await.unwrap();
+        assert_eq!(n, 8 + 6);
+        assert_ne!(&wire[8..n], b"\x40hello");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        far.send_to(&wire[..n], from).await.unwrap();
+        let mut buf = [0u8; 64];
+        let mut meta = [quinn::udp::RecvMeta::default()];
+        soon(std::future::poll_fn(|cx| {
+            let mut bufs = [io::IoSliceMut::new(&mut buf)];
+            quinn::AsyncUdpSocket::poll_recv(&*sock, cx, &mut bufs, &mut meta)
+        }))
+        .await
+        .unwrap();
+        assert_eq!(&buf[..meta[0].len], b"\x40hello");
+        assert_eq!(meta[0].addr, DetourUdp::PEER);
+    }
+
+    #[test]
+    fn a_realm_over_a_detour_is_refused() {
+        let det = crate::test_detour::RelayDetour::new(DetourUdp::PEER);
+        let cfg = serde_json::json!({"type": "hysteria2", "tag": "h", "tls": {"enabled": true},
+            "realm": {"server_url": "https://rv.test", "realm_id": "id", "stun_servers": ["stun.test:1"]}});
+        let err = Hysteria2Outbound::from_config(&serde_json::from_value(cfg).unwrap(), det.opts());
+        assert_eq!(
+            err.err().unwrap().to_string(),
+            "hysteria2 'h' realm does not support detour"
+        );
     }
 }

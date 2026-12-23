@@ -5,6 +5,7 @@ pub mod mieru_crypto;
 #[cfg(not(feature = "aws-lc"))]
 pub mod pq_kx;
 pub mod quic_crypto;
+pub mod quic_detour;
 pub mod reality;
 pub mod tls;
 pub mod utls;

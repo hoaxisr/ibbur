@@ -22,7 +22,10 @@ use ibbur_crypto::random_bytes;
 use ibbur_proto::config::{OutboundConfig, parse_port_range, parse_port_spec_item};
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, connect_udp_with_fallback, dial_tcp_stream};
+use crate::direct::{
+    DialOptions, connect_udp_with_fallback, dial_tcp_stream, dial_udp_via_detour,
+    resolve_target_with_opts,
+};
 
 // ---- enfein/mieru v3 wire constants ----
 
@@ -399,10 +402,6 @@ impl MieruOutbound {
                 transport_str
             );
         };
-
-        if transport == MieruTransport::Udp && dial_opts.detour.is_some() {
-            bail!("mieru '{}' UDP transport does not support detour", cfg.tag);
-        }
 
         let username = cfg
             .username
@@ -1977,10 +1976,50 @@ struct CachedEpochKeys {
     keys: [[u8; 32]; 3],
 }
 
+enum Wire {
+    Udp(UdpSocket),
+    Detour(Box<dyn PacketStream>, TargetAddr),
+}
+
+impl Wire {
+    async fn dial(server: &TargetAddr, opts: &DialOptions) -> Result<Self> {
+        if opts.detour.is_none() {
+            let (sock, _) = connect_udp_with_fallback(server, opts).await?;
+            let r = socket2::SockRef::from(&sock);
+            let _ = r.set_recv_buffer_size(2 * 1024 * 1024);
+            let _ = r.set_send_buffer_size(2 * 1024 * 1024);
+            return Ok(Self::Udp(sock));
+        }
+        let mut last_err = None;
+        for sa in resolve_target_with_opts(server, opts).await? {
+            let dst = TargetAddr::Ip(sa);
+            match dial_udp_via_detour(&dst, opts).await {
+                Ok(stream) => return Ok(Self::Detour(stream, dst)),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no address for {server}")))
+    }
+
+    async fn send(&self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Udp(s) => s.send(data).await,
+            Self::Detour(d, dst) => d.send_to(data, dst).await,
+        }
+    }
+
+    async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Udp(s) => s.recv(buf).await,
+            Self::Detour(d, _) => d.recv_from(buf).await.map(|(n, _)| n),
+        }
+    }
+}
+
 struct UdpUnderlay {
     epoch: u32,
     sched: Arc<Sched>,
-    sock: Arc<UdpSocket>,
+    sock: Arc<Wire>,
     username: String,
     hashed_password: [u8; 32],
     mtu: usize,
@@ -2010,10 +2049,7 @@ impl UdpUnderlay {
         shape: Arc<crate::mieru_tp::Shape>,
         epoch: u32,
     ) -> Result<Arc<Self>> {
-        let (sock, _) = connect_udp_with_fallback(server, dial_opts).await?;
-        let sock_ref = socket2::SockRef::from(&sock);
-        let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
-        let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
+        let sock = Wire::dial(server, dial_opts).await?;
         Ok(Self::from_socket_with_epoch(
             sock,
             username,
@@ -2032,11 +2068,12 @@ impl UdpUnderlay {
         mtu: usize,
     ) -> Arc<Self> {
         let shape = Arc::new(test_shape(&username));
+        let sock = Wire::Udp(sock);
         Self::from_socket_with_epoch(sock, username, hashed_password, mtu, shape, 0)
     }
 
     fn from_socket_with_epoch(
-        sock: UdpSocket,
+        sock: Wire,
         username: String,
         hashed_password: [u8; 32],
         mtu: usize,
@@ -2186,7 +2223,7 @@ impl UdpUnderlay {
                             MieruCipher::new(win_key, username_bg.clone(), false);
                         let mut wire = Vec::with_capacity(PACKET_OVERHEAD);
                         if reply_cipher.encrypt(&plain_reply, &mut wire).is_ok() {
-                            let _ = sock_bg.try_send(&wire);
+                            let _ = sock_bg.send(&wire).await;
                         }
                     }
                 }
@@ -3478,7 +3515,14 @@ mod tests {
             let cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             cli.connect(srv.local_addr().unwrap()).await.unwrap();
             let shape = nonce_shape(crate::mieru_tp::NONCE_PRINTABLE, all, &[]);
-            let u = UdpUnderlay::from_socket_with_epoch(cli, "bob".into(), [3; 32], 1400, shape, 0);
+            let u = UdpUnderlay::from_socket_with_epoch(
+                Wire::Udp(cli),
+                "bob".into(),
+                [3; 32],
+                1400,
+                shape,
+                0,
+            );
             let sm = SessionMeta {
                 protocol: PROTO_OPEN_SESSION_REQ,
                 timestamp: 0,
@@ -3683,7 +3727,14 @@ mod tests {
             "bob",
         ));
         let chunk = shape.udp_chunk(1400).unwrap();
-        let u = UdpUnderlay::from_socket_with_epoch(cli, "bob".into(), [3; 32], 1400, shape, 0);
+        let u = UdpUnderlay::from_socket_with_epoch(
+            Wire::Udp(cli),
+            "bob".into(),
+            [3; 32],
+            1400,
+            shape,
+            0,
+        );
         let dm = DataAckMeta {
             protocol: PROTO_DATA_C2S,
             low_entropy_mode: 0,
@@ -3722,7 +3773,14 @@ mod tests {
             },
             "bob",
         ));
-        let u = UdpUnderlay::from_socket_with_epoch(cli, "bob".into(), [3; 32], 1400, shape, 0);
+        let u = UdpUnderlay::from_socket_with_epoch(
+            Wire::Udp(cli),
+            "bob".into(),
+            [3; 32],
+            1400,
+            shape,
+            0,
+        );
         let sm = SessionMeta {
             protocol: PROTO_OPEN_SESSION_REQ,
             timestamp: 0,
@@ -4096,6 +4154,51 @@ mod tests {
             _ => Vec::new(),
         };
         (peer, meta, payload)
+    }
+
+    #[tokio::test]
+    async fn a_udp_underlay_crosses_a_detour_that_gets_the_resolved_address() {
+        let srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let det = crate::test_detour::RelayDetour::new(srv.local_addr().unwrap());
+        let cfg = serde_json::from_value(serde_json::json!({
+            "type": "mieru", "tag": "m", "server": "localhost", "server_port": 8964,
+            "username": "bob", "password": "udp-pass", "transport": "UDP"
+        }))
+        .unwrap();
+        let ob = MieruOutbound::from_config(&cfg, det.opts()).unwrap();
+        let underlay = ob.new_udp_underlay(0).await.unwrap();
+        let _sess = underlay.create_session(42, b"init".to_vec()).unwrap();
+        let keys = derive_time_keys(&hash_password(b"udp-pass", b"bob"), unix_now_secs());
+        let (peer, meta, payload) = udp_test_recv_seg(&srv, &keys).await;
+        assert_eq!(payload, b"init");
+        assert!(matches!(meta, SegmentMeta::Session(ss) if ss.session_id == 42));
+        udp_test_send_session(
+            &srv,
+            peer,
+            keys[1],
+            SessionMeta {
+                protocol: PROTO_OPEN_SESSION_RESP,
+                timestamp: 0,
+                session_id: 42,
+                seq: 0,
+                status_code: 0,
+                payload_len: 0,
+                suffix_len: 0,
+            },
+            &[],
+        )
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while underlay.rx_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            det.seen(),
+            [TargetAddr::Ip("127.0.0.1:8964".parse().unwrap())]
+        );
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use ibbur_crypto::utls::UtlsClientConfig;
 use ibbur_proto::config::OutboundConfig;
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
-use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
+use crate::direct::{DialOptions, bind_udp_with_opts, dial_udp_via_detour, quic_peers};
 use crate::hysteria2::QuinnBiStream;
 use crate::transport::{build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
 
@@ -61,9 +61,6 @@ impl Drop for TuicSession {
 
 impl TuicOutbound {
     pub fn from_config(cfg: &OutboundConfig, dial_opts: DialOptions) -> Result<Self> {
-        if dial_opts.detour.is_some() {
-            bail!("tuic '{}' does not support detour", cfg.tag);
-        }
         let host = cfg
             .server
             .as_deref()
@@ -139,7 +136,7 @@ impl TuicOutbound {
             }
         }
         // Resolve outside `self.conn` mutex so DNS domain_resolver detours can never self-deadlock.
-        let addrs = resolve_target_with_opts(&self.server, &self.dial_opts).await?;
+        let addrs = quic_peers(&self.server, &self.dial_opts).await?;
         let quic_crypto = resolve_dynamic_quic_crypto(
             &self.quic_crypto,
             self.dynamic_ech.as_ref(),
@@ -185,13 +182,18 @@ impl TuicOutbound {
         let mut connected = None;
         for &server_sa in addrs {
             let res = async {
-                let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
-                let endpoint = Endpoint::new(
-                    new_pure_endpoint_config()?,
-                    None,
-                    tokio_udp.into_std()?,
-                    Arc::new(quinn::TokioRuntime),
-                )?;
+                let endpoint = if self.dial_opts.detour.is_some() {
+                    let stream = dial_udp_via_detour(&self.server, &self.dial_opts).await?;
+                    ibbur_crypto::quic_detour::endpoint(stream, self.server.clone())?
+                } else {
+                    let tokio_udp = bind_udp_with_opts(server_sa.is_ipv6(), &self.dial_opts)?;
+                    Endpoint::new(
+                        new_pure_endpoint_config()?,
+                        None,
+                        tokio_udp.into_std()?,
+                        Arc::new(quinn::TokioRuntime),
+                    )?
+                };
                 let connecting = endpoint
                     .connect_with(client_cfg.clone(), server_sa, &self.sni)
                     .with_context(|| format!("tuic '{}' QUIC connect init failed", self.tag))?;
@@ -799,6 +801,33 @@ mod tests {
         assert!(
             matches!(reason, quinn::ConnectionError::ApplicationClosed(_)),
             "{reason:?}"
+        );
+    }
+    #[tokio::test]
+    async fn a_detour_carries_the_session_and_gets_the_server_name_unresolved() {
+        let (addr, mut rx) = uni_server().await;
+        let det = crate::test_detour::RelayDetour::new(addr);
+        let cfg: OutboundConfig = serde_json::from_value(serde_json::json!({
+            "type": "tuic",
+            "tag": "t",
+            "server": "tuic.invalid",
+            "server_port": 8443,
+            "uuid": "00000000-0000-0000-0000-000000000001",
+            "password": "p",
+            "tls": {"enabled": true, "insecure": true}
+        }))
+        .unwrap();
+        let ob = TuicOutbound::from_config(&cfg, det.opts()).unwrap();
+        let target = TargetAddr::from_host_port("1.1.1.1", 53);
+        let _udp = ob.dial_udp(&target).await.unwrap();
+        let auth = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(auth[..2], [TUIC_VERSION, TUIC_CMD_AUTH]);
+        assert_eq!(
+            det.seen(),
+            [TargetAddr::Domain("tuic.invalid".into(), 8443)]
         );
     }
 }

@@ -707,6 +707,13 @@ async fn dial_tcp_unmasked(target: &TargetAddr, opts: &DialOptions) -> Result<Pr
     Ok(Box::new(stream) as ProxyStream)
 }
 
+pub(crate) async fn quic_peers(server: &TargetAddr, opts: &DialOptions) -> Result<Vec<SocketAddr>> {
+    if opts.detour.is_some() {
+        return Ok(vec![ibbur_crypto::quic_detour::DetourUdp::PEER]);
+    }
+    resolve_target_with_opts(server, opts).await
+}
+
 /// Dials a UDP `PacketStream` through `opts.detour` with recursion depth protection.
 pub async fn dial_udp_via_detour(
     target: &TargetAddr,
