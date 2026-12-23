@@ -1105,6 +1105,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_endpoint_without_an_address_or_peers_only_fails_its_own_dials() {
+        let key = "YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=";
+        let peer = serde_json::json!({"public_key": key, "allowed_ips": ["0.0.0.0/0"]});
+        let mut endpoints = Vec::new();
+        for kind in ["wireguard", "awg"] {
+            for (name, fields) in [
+                ("bare", serde_json::json!({})),
+                ("no-peers", serde_json::json!({"address": ["10.0.0.2/32"]})),
+                (
+                    "no-peer-address",
+                    serde_json::json!({"address": ["10.0.0.2/32"], "peers": [peer]}),
+                ),
+            ] {
+                let mut ep = fields;
+                ep["type"] = kind.into();
+                ep["tag"] = format!("{kind}-{name}").into();
+                ep["private_key"] = key.into();
+                endpoints.push(ep);
+            }
+        }
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "endpoints": endpoints
+        }))
+        .unwrap();
+        cfg.validate().unwrap();
+        let reg = OutboundRegistry::from_config(&cfg).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = TargetAddr::Ip(listener.local_addr().unwrap());
+        for ep in &cfg.endpoints {
+            let dial = reg.get(&ep.tag).unwrap();
+            let res = tokio::time::timeout(Duration::from_millis(300), dial.dial_tcp(&to)).await;
+            assert!(!matches!(res, Ok(Ok(_))), "{}", ep.tag);
+        }
+        reg.get("direct").unwrap().dial_tcp(&to).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn ipv6_probe_asks_the_v6_targets_with_bracketed_hosts_in_order() {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ob: OutboundRef = Arc::new(ScriptedOutbound {

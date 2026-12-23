@@ -34,7 +34,7 @@ impl SsCipherKind {
             "2022-blake3-aes-128-gcm" => Ok(Self::Blake3Aes128Gcm),
             "2022-blake3-aes-256-gcm" => Ok(Self::Blake3Aes256Gcm),
             "2022-blake3-chacha20-poly1305" => Ok(Self::Blake3ChaCha20Poly1305),
-            other => bail!("unsupported shadowsocks cipher method: {other}"),
+            _ => bail!("unknown method: {method}"),
         }
     }
 
@@ -63,6 +63,9 @@ impl SsCipherKind {
     /// - Legacy AEAD: OpenSSL EVP_BytesToKey(MD5)
     /// - SS-2022: raw base64-decoded PSK of exact key_len
     pub fn derive_master_key(self, password: &str) -> Result<Vec<u8>> {
+        if password.is_empty() {
+            bail!("missing password");
+        }
         if self.is_2022() {
             let trimmed = password.trim();
             // Support multi-user SS-2022 format `server_psk:user_psk` by taking the last key for single-user or splitting later.

@@ -1639,33 +1639,13 @@ impl WireGuardOutbound {
                 _ => {}
             }
         }
-        if local_v4.is_none() && local_v6.is_none() {
-            bail!(
-                "{} '{}' requires at least one valid IPv4 or IPv6 local address",
-                ep.endpoint_type,
-                ep.tag
-            );
-        }
-
         let mtu = ep.mtu.unwrap_or(1408).clamp(576, 9000) as usize;
         let obf = AwgObfConfig::from_endpoint(ep)?;
 
         let mut peers = Vec::new();
-        if ep.peers.is_empty() {
-            let host = ep
-                .server
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    anyhow::anyhow!("{} '{}' missing server/peers", ep.endpoint_type, ep.tag)
-                })?;
-            let port = ep.server_port.filter(|&p| p != 0).ok_or_else(|| {
-                anyhow::anyhow!("{} '{}' missing server_port", ep.endpoint_type, ep.tag)
-            })?;
-            let peer_pk_str = ep.peer_public_key.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("{} '{}' missing peer_public_key", ep.endpoint_type, ep.tag)
-            })?;
+        if let (true, Some(peer_pk_str)) = (ep.peers.is_empty(), ep.peer_public_key.as_deref()) {
+            let host = ep.server.as_deref().map(str::trim).unwrap_or("");
+            let port = ep.server_port.unwrap_or(0);
             let public_key = decode_wg_key(peer_pk_str)?;
             let preshared_key = match ep
                 .pre_shared_key
@@ -1722,11 +1702,7 @@ impl WireGuardOutbound {
                 {
                     split_host_port_default(raw_ep, p.port.unwrap_or(0))?
                 } else {
-                    bail!(
-                        "{} '{}' peers[{idx}] missing address+port or endpoint",
-                        ep.endpoint_type,
-                        ep.tag
-                    );
+                    (p.address.clone().unwrap_or_default(), p.port.unwrap_or(0))
                 };
                 let mut allowed_ips = Vec::new();
                 if p.allowed_ips.0.is_empty() {

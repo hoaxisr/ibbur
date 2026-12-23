@@ -381,23 +381,60 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
                 })?;
             }
         }
-        http_clients_of(&obj)
+        check_tags(&obj)
             .map_err(|e| anyhow::anyhow!("decode config at {}: {e}", path.display()))?;
         merge_config_object(&mut merged, obj);
     }
-    http_clients_of(&merged).map_err(|e| anyhow::anyhow!("unmarshal merged config: {e}"))?;
+    check_tags(&merged).map_err(|e| anyhow::anyhow!("unmarshal merged config: {e}"))?;
+    name_untagged(&mut merged);
     let cfg: Config =
         serde_json::from_value(Value::Object(merged)).context("failed to deserialize config")?;
     cfg.validate()?;
     Ok(cfg)
 }
 
-fn http_clients_of(obj: &Map<String, Value>) -> Result<()> {
+fn check_tags(obj: &Map<String, Value>) -> Result<()> {
+    let list = |key: &str| obj.get(key).and_then(Value::as_array).into_iter().flatten();
+    let tag = |i: usize, v: &Value| match v.get("tag").and_then(Value::as_str) {
+        Some(t) if !t.is_empty() => t.to_string(),
+        _ => i.to_string(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for (i, v) in list("inbounds").enumerate() {
+        let tag = tag(i, v);
+        if !seen.insert(tag.clone()) {
+            bail!("duplicate inbound tag: {tag}");
+        }
+    }
+    seen.clear();
+    for (i, v) in list("outbounds")
+        .enumerate()
+        .chain(list("endpoints").enumerate())
+    {
+        let tag = tag(i, v);
+        if !seen.insert(tag.clone()) {
+            bail!("duplicate outbound/endpoint tag: {tag}");
+        }
+    }
     let clients: Vec<ibbur_proto::config::HttpClientConfig> = obj
         .get("http_clients")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     ibbur_proto::config::check_http_clients(&clients)
+}
+
+fn name_untagged(obj: &mut Map<String, Value>) {
+    for key in ["inbounds", "outbounds", "endpoints"] {
+        let items = obj.get_mut(key).and_then(Value::as_array_mut);
+        for (i, v) in items.into_iter().flatten().enumerate() {
+            if let Value::Object(o) = v
+                && o.get("tag")
+                    .is_none_or(|t| t.is_null() || t.as_str() == Some(""))
+            {
+                o.insert("tag".into(), i.to_string().into());
+            }
+        }
+    }
 }
 
 fn empty_domain_resolver_at(obj: &Map<String, Value>) -> Option<String> {
@@ -1760,9 +1797,76 @@ mod tests {
     fn outbound_build_errors_carry_the_merged_index() {
         let err = check_err(
             "ss",
-            r#"{"type":"shadowsocks","tag":"x","server":"a","server_port":1,"method":"bogus","password":"p"}"#,
+            r#"{"type":"shadowsocks","tag":"x","server":"a","server_port":1,"method":"Bogus","password":"p"}"#,
         );
-        assert!(err.starts_with("initialize outbound[3]: "), "{err}");
+        assert_eq!(err, "initialize outbound[3]: unknown method: Bogus");
+        for method in ["aes-128-gcm", "2022-blake3-aes-128-gcm"] {
+            let ob = format!(
+                r#"{{"type":"shadowsocks","tag":"x","server":"a","server_port":1,"method":"{method}","password":""}}"#
+            );
+            assert_eq!(
+                check_err("ss-password", &ob),
+                "initialize outbound[3]: missing password"
+            );
+        }
+    }
+
+    #[test]
+    fn tags_repeated_across_files_blame_the_merged_config() {
+        let (_, e) = load_err(
+            "dup-merged",
+            &[
+                (
+                    "10-a.json",
+                    r#"{"outbounds":[{"type":"direct","tag":"1"}]}"#,
+                ),
+                ("20-b.json", r#"{"outbounds":[{"type":"direct"}]}"#),
+            ],
+        );
+        assert_eq!(
+            e,
+            "unmarshal merged config: duplicate outbound/endpoint tag: 1"
+        );
+    }
+
+    #[test]
+    fn untagged_entries_are_named_by_their_merged_index() {
+        let cfg = |body: &str| {
+            let dir = std::env::temp_dir().join(format!("ibbur-idx-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let p = dir.join("c.json");
+            std::fs::write(&p, body).unwrap();
+            let r = load_config_files(std::slice::from_ref(&p));
+            let _ = std::fs::remove_dir_all(&dir);
+            r
+        };
+        let ok = cfg(
+            r#"{"inbounds":[{"type":"socks"},{"type":"socks","tag":"d"}],"outbounds":[{"type":"direct","tag":"d"},{"type":"block"}],"endpoints":[{"type":"wireguard","tag":"w","private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04="},{"type":"wireguard","tag":"w2","private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04="},{"type":"wireguard","tag":"","private_key":"YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04="}],"route":{"final":"1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.outbounds[1].tag, "1");
+        assert_eq!(ok.inbounds[0].tag, "0");
+        assert_eq!(ok.endpoints[2].tag, "2");
+        for (body, want) in [
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"1"},{"type":"direct"}]}"#,
+                "duplicate outbound/endpoint tag: 1",
+            ),
+            (
+                r#"{"outbounds":[{"type":"direct","tag":"0"}],"endpoints":[{"type":"wireguard"}]}"#,
+                "duplicate outbound/endpoint tag: 0",
+            ),
+            (
+                r#"{"inbounds":[{"type":"socks","tag":"1"},{"type":"http"}]}"#,
+                "duplicate inbound tag: 1",
+            ),
+        ] {
+            let e = format!("{:#}", cfg(body).unwrap_err());
+            assert!(
+                e.starts_with("decode config at ") && e.ends_with(want),
+                "{e}"
+            );
+        }
     }
 
     #[test]

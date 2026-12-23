@@ -1978,26 +1978,17 @@ pub fn validate_awg_cps_spec(spec: &str) -> Result<()> {
 
 /// Validates a `wireguard`, `awg` (1.0–3.1), or `masque` endpoint configuration.
 pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
-    if ep.tag.is_empty() {
-        bail!("endpoint of type '{}' has empty tag", ep.endpoint_type);
-    }
     match ep.endpoint_type.as_str() {
         "wireguard" | "awg" => {
-            let pk = ep.private_key.as_deref().ok_or_else(|| {
-                anyhow::anyhow!("{} '{}' missing private_key", ep.endpoint_type, ep.tag)
-            })?;
+            let pk = ep.private_key.as_deref().unwrap_or("");
+            if pk.is_empty() {
+                bail!("missing private key");
+            }
             validate_wg_key_str(
                 pk,
                 &format!("{} '{}' private_key", ep.endpoint_type, ep.tag),
             )?;
 
-            if ep.address.0.is_empty() {
-                bail!(
-                    "{} '{}' requires at least one local address",
-                    ep.endpoint_type,
-                    ep.tag
-                );
-            }
             for a in &ep.address.0 {
                 parse_ip_or_cidr(a).map_err(|e| {
                     anyhow::anyhow!(
@@ -2011,24 +2002,13 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
 
             if ep.peers.is_empty() {
                 // Legacy flat WireGuard peer fields
-                let host = ep
-                    .server
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let port = ep.server_port.unwrap_or(0);
                 let peer_pk = ep.peer_public_key.as_deref().unwrap_or("");
-                if host.is_none() || port == 0 || peer_pk.is_empty() {
-                    bail!(
-                        "{} '{}' requires peers list or legacy server/server_port/peer_public_key",
-                        ep.endpoint_type,
-                        ep.tag
-                    );
+                if !peer_pk.is_empty() || ep.server.as_deref().is_some_and(|s| !s.is_empty()) {
+                    validate_wg_key_str(
+                        peer_pk,
+                        &format!("{} '{}' peer_public_key", ep.endpoint_type, ep.tag),
+                    )?;
                 }
-                validate_wg_key_str(
-                    peer_pk,
-                    &format!("{} '{}' peer_public_key", ep.endpoint_type, ep.tag),
-                )?;
                 if let Some(psk) = ep
                     .pre_shared_key
                     .as_deref()
@@ -2042,6 +2022,14 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
                 }
             } else {
                 for (idx, p) in ep.peers.iter().enumerate() {
+                    if ep.endpoint_type == "wireguard" {
+                        if p.public_key.is_empty() {
+                            bail!("invalid public key for peer {idx}, required 32 bytes, got 0");
+                        }
+                        if p.allowed_ips.0.is_empty() {
+                            bail!("missing allowed ips for peer {idx}");
+                        }
+                    }
                     validate_wg_key_str(
                         &p.public_key,
                         &format!("{} '{}' peers[{idx}].public_key", ep.endpoint_type, ep.tag),
@@ -2071,13 +2059,6 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
                         .as_deref()
                         .map(str::trim)
                         .is_some_and(|s| !s.is_empty());
-                    if !has_addr_port && !has_ep {
-                        bail!(
-                            "{} '{}' peers[{idx}] requires address+port or endpoint",
-                            ep.endpoint_type,
-                            ep.tag
-                        );
-                    }
                     if has_ep
                         && !has_addr_port
                         && let Some(raw_ep) = p.endpoint.as_deref()
@@ -3117,23 +3098,17 @@ impl Config {
             outbound_tags.insert("direct");
         }
         for ob in &self.outbounds {
-            if ob.tag.is_empty() {
-                bail!("outbound of type '{}' has empty tag", ob.outbound_type);
-            }
             if !outbound_tags.insert(ob.tag.as_str()) {
-                bail!("duplicate outbound tag '{}'", ob.tag);
+                bail!("duplicate outbound/endpoint tag: {}", ob.tag);
             }
             ob.validate()?;
         }
 
-        for ep in &self.endpoints {
-            if ep.tag.is_empty() {
-                bail!("endpoint of type '{}' has empty tag", ep.endpoint_type);
-            }
+        for (i, ep) in self.endpoints.iter().enumerate() {
             if !outbound_tags.insert(ep.tag.as_str()) {
-                bail!("duplicate outbound/endpoint tag '{}'", ep.tag);
+                bail!("duplicate outbound/endpoint tag: {}", ep.tag);
             }
-            validate_endpoint_config(ep)?;
+            validate_endpoint_config(ep).with_context(|| format!("initialize endpoint[{i}]"))?;
         }
 
         // Verify group members, detour targets, unsupported QUIC/raw-UDP detours,
@@ -4335,6 +4310,34 @@ mod tests {
             ]
         }"#;
         assert!(Config::from_json_str(hy2_detour).is_err());
+    }
+
+    #[test]
+    fn a_wireguard_peer_needs_a_key_and_allowed_ips_an_awg_peer_no_allowed_ips() {
+        let key = "YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=";
+        let check = |kind: &str, private: &str, peer: &str| {
+            let cfg = format!(
+                r#"{{"endpoints":[{{"type":"{kind}","tag":"w"{private},"peers":[{{"allowed_ips":["::/0"],"public_key":"{key}"}},{{{peer}}}]}}]}}"#
+            );
+            Config::from_json_str(&cfg).map_or_else(|e| format!("{e:#}"), |_| String::new())
+        };
+        let private = format!(r#","private_key":"{key}""#);
+        let keyed = format!(r#""public_key":"{key}""#);
+        assert_eq!(
+            check("wireguard", &private, &keyed),
+            "initialize endpoint[0]: missing allowed ips for peer 1"
+        );
+        assert_eq!(check("awg", &private, &keyed), "");
+        assert_eq!(
+            check("wireguard", &private, r#""allowed_ips":["::/0"]"#),
+            "initialize endpoint[0]: invalid public key for peer 1, required 32 bytes, got 0"
+        );
+        for kind in ["wireguard", "awg"] {
+            assert_eq!(
+                check(kind, "", &keyed),
+                "initialize endpoint[0]: missing private key"
+            );
+        }
     }
 
     #[test]
