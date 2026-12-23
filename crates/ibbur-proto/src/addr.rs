@@ -25,6 +25,28 @@ impl fmt::Display for Network {
     }
 }
 
+pub fn errno_text(e: &io::Error) -> String {
+    let text = match e.raw_os_error() {
+        Some(libc::EADDRINUSE) => "address already in use",
+        Some(libc::EADDRNOTAVAIL) => "cannot assign requested address",
+        Some(libc::EBUSY) => "device or resource busy",
+        _ => {
+            let s = e.to_string();
+            return s.split(" (os error").next().unwrap_or(&s).to_lowercase();
+        }
+    };
+    text.to_string()
+}
+
+pub fn listen_error(network: &str, addr: SocketAddr, e: &io::Error) -> anyhow::Error {
+    let why = match e.raw_os_error() {
+        Some(libc::ENODEV) => "route ip+net : no such network interface".to_string(),
+        Some(libc::EPERM) => errno_text(e),
+        _ => format!("bind: {}", errno_text(e)),
+    };
+    anyhow::anyhow!("listen {network} {addr}: {why}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum TargetAddr {
     Ip(SocketAddr),
@@ -284,6 +306,26 @@ impl fmt::Display for TargetAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listen_errors_read_like_go_on_any_libc() {
+        for (code, want) in [
+            (libc::EADDRINUSE, "bind: address already in use"),
+            (libc::EADDRNOTAVAIL, "bind: cannot assign requested address"),
+            (libc::EACCES, "bind: permission denied"),
+            (libc::EPERM, "operation not permitted"),
+            (libc::ENODEV, "route ip+net : no such network interface"),
+        ] {
+            let e = io::Error::from_raw_os_error(code);
+            assert_eq!(
+                listen_error("udp", "[::1]:53".parse().unwrap(), &e).to_string(),
+                format!("listen udp [::1]:53: {want}")
+            );
+        }
+        let busy = io::Error::from_raw_os_error(libc::EBUSY);
+        assert_eq!(errno_text(&busy), "device or resource busy");
+        assert_eq!(errno_text(&io::Error::other("Odd")), "odd");
+    }
 
     #[test]
     fn host_brackets_unwrap_only_when_balanced_like_sing() {

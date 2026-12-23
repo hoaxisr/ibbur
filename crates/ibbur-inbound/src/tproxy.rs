@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use portable_atomic::AtomicU64;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -16,7 +16,7 @@ use ibbur_router::RouteAction;
 
 use crate::relay::{
     InboundRuntime, UdpInbox, dial_target, log_inbound_packets, normalize_sockaddr, open_udp,
-    parse_listen_addr, relay_tcp, udp_dial_target,
+    relay_tcp, udp_dial_target,
 };
 
 pub async fn run_tproxy_inbound(
@@ -24,9 +24,7 @@ pub async fn run_tproxy_inbound(
     rt: Arc<InboundRuntime>,
     ready: crate::manager::Ready,
 ) -> Result<()> {
-    let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
-    let port = cfg.listen_port.unwrap_or(0);
-    let bind_addr = parse_listen_addr(host, port)?;
+    let bind_addr = crate::manager::listen_addr(&cfg)?;
 
     let (want_tcp, want_udp) = (cfg.wants_network("tcp"), cfg.wants_network("udp"));
 
@@ -61,34 +59,28 @@ pub async fn run_tproxy_inbound(
     Ok(())
 }
 
+fn listen_tproxy_tcp(addr: SocketAddr, iface: Option<&str>) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_nonblocking(true)?;
+    set_ip_transparent(&sock, addr.is_ipv6())?;
+    crate::manager::bind_device((&sock).into(), iface)?;
+    ibbur_outbound::direct::enable_keepalive(socket2::SockRef::from(&sock))?;
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    TcpListener::from_std(sock.into())
+}
+
 async fn run_tproxy_tcp(
     bind_addr: SocketAddr,
     cfg: Arc<InboundConfig>,
     rt: Arc<InboundRuntime>,
     bound: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
-    let domain = if bind_addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_reuse_address(true)?;
-    sock.set_nonblocking(true)?;
-    set_ip_transparent(&sock, bind_addr.is_ipv6())?;
-    crate::manager::bind_device((&sock).into(), cfg.bind_interface.as_deref())?;
-    ibbur_outbound::direct::enable_keepalive(socket2::SockRef::from(&sock))?;
-    sock.bind(&bind_addr.into())?;
-    sock.listen(1024)?;
-
-    let std_listener: std::net::TcpListener = sock.into();
-    let listener = TcpListener::from_std(std_listener)?;
+    let listener = listen_tproxy_tcp(bind_addr, cfg.bind_interface.as_deref())
+        .map_err(|e| ibbur_proto::listen_error("tcp", bind_addr, &e))?;
+    crate::manager::log_started(&cfg, "tcp", listener.local_addr()?);
     let _ = bound.send(());
-    log::info!(
-        "TPROXY TCP inbound '{}' listening on {}",
-        cfg.tag,
-        bind_addr
-    );
 
     loop {
         let (stream, peer) =
@@ -308,6 +300,23 @@ pub(crate) async fn serve_udp(
 }
 
 #[cfg(target_os = "linux")]
+fn listen_tproxy_udp(addr: SocketAddr, iface: Option<&str>) -> std::io::Result<UdpSocket> {
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    let _ = sock.set_reuse_port(true);
+    sock.set_nonblocking(true)?;
+    set_ip_transparent(&sock, addr.is_ipv6())?;
+    set_recv_orig_dst_addr(&sock, addr.is_ipv6())?;
+    crate::manager::bind_device((&sock).into(), iface)?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        let _ = set_ip_transparent(&sock, false);
+        let _ = set_recv_orig_dst_addr(&sock, false);
+    }
+    sock.bind(&addr.into())?;
+    UdpSocket::from_std(sock.into())
+}
+
+#[cfg(target_os = "linux")]
 async fn run_tproxy_udp(
     bind_addr: SocketAddr,
     cfg: Arc<InboundConfig>,
@@ -317,35 +326,11 @@ async fn run_tproxy_udp(
     use std::os::unix::io::AsRawFd;
     use tokio::io::Interest;
 
-    let domain = if bind_addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_reuse_address(true)?;
-    let _ = sock.set_reuse_port(true);
-    sock.set_nonblocking(true)?;
-    set_ip_transparent(&sock, bind_addr.is_ipv6())?;
-    set_recv_orig_dst_addr(&sock, bind_addr.is_ipv6())?;
-    crate::manager::bind_device((&sock).into(), cfg.bind_interface.as_deref())?;
-    if bind_addr.is_ipv6() && bind_addr.ip().is_unspecified() {
-        // Best-effort enable IPv4 transparent + origdst on dual-stack `[::]` socket.
-        let _ = set_ip_transparent(&sock, false);
-        let _ = set_recv_orig_dst_addr(&sock, false);
-    }
-    sock.bind(&bind_addr.into())?;
-
-    let std_udp: std::net::UdpSocket = sock.into();
-    let listener = UdpSocket::from_std(std_udp)?;
+    let listener = listen_tproxy_udp(bind_addr, cfg.bind_interface.as_deref())
+        .map_err(|e| ibbur_proto::listen_error("udp", bind_addr, &e))?;
     let _ = bound.send(());
+    crate::manager::log_started(&cfg, "udp", listener.local_addr()?);
     let reply_mark = cfg.routing_mark.or_else(|| rt.router.default_mark());
-    log::info!(
-        "TPROXY UDP inbound '{}' listening on {} (reply_mark={:?})",
-        cfg.tag,
-        bind_addr,
-        reply_mark
-    );
 
     let mut table = UdpSessions::new(&cfg);
     let mut buf = vec![0u8; 65_535];
@@ -630,7 +615,7 @@ fn sockaddr_storage_to_std(
 }
 
 #[cfg(target_os = "linux")]
-fn set_ip_transparent(sock: &Socket, ipv6: bool) -> Result<()> {
+fn set_ip_transparent(sock: &Socket, ipv6: bool) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = sock.as_raw_fd();
     let opt: libc::c_int = 1;
@@ -649,13 +634,13 @@ fn set_ip_transparent(sock: &Socket, ipv6: bool) -> Result<()> {
         )
     };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error()).context("setsockopt IP_TRANSPARENT failed");
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
-fn set_recv_orig_dst_addr(sock: &Socket, ipv6: bool) -> Result<()> {
+fn set_recv_orig_dst_addr(sock: &Socket, ipv6: bool) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = sock.as_raw_fd();
     let opt: libc::c_int = 1;
@@ -674,15 +659,14 @@ fn set_recv_orig_dst_addr(sock: &Socket, ipv6: bool) -> Result<()> {
         )
     };
     if rc != 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("setsockopt IP_RECVORIGDSTADDR failed");
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn set_ip_transparent(_sock: &Socket, _ipv6: bool) -> Result<()> {
-    anyhow::bail!("TPROXY IP_TRANSPARENT is only supported on Linux")
+fn set_ip_transparent(_sock: &Socket, _ipv6: bool) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(test)]

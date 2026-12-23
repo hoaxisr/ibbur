@@ -16,7 +16,7 @@ use ibbur_router::RouteAction;
 
 use crate::relay::{
     Answers, InboundRuntime, UdpPause, dial_target, log_decision, normalize_sockaddr, open_udp,
-    parse_listen_addr, relay_socks_connect, resolve, route_udp, udp_dial_target, user_label,
+    relay_socks_connect, resolve, route_udp, udp_dial_target, user_label,
 };
 
 const SOCKS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -27,15 +27,8 @@ pub async fn run_socks_inbound(
     rt: Arc<InboundRuntime>,
     ready: crate::manager::Ready,
 ) -> Result<()> {
-    let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
-    let port = cfg.listen_port.unwrap_or(0);
-    let bind_addr = parse_listen_addr(host, port)?;
-
-    let listener = crate::manager::listen_tcp(bind_addr, cfg.bind_interface.as_deref())
-        .await
-        .with_context(|| format!("bind socks inbound {} on {}", cfg.tag, bind_addr))?;
+    let listener = crate::manager::listen_inbound(&cfg).await?;
     ready.done();
-    log::info!("SOCKS5 inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);
     loop {

@@ -6,7 +6,7 @@ fn check(name: &str, body: &str) -> std::process::Output {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("00-base.json"), body).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ibbur"))
-        .args(["check", "-C"])
+        .args(["--disable-color", "check", "-C"])
         .arg(&dir)
         .output()
         .unwrap();
@@ -119,7 +119,7 @@ fn first_error(command: &str, name: &str, body: &str) -> String {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("c.json"), body).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_ibbur"))
-        .args([command, "-c"])
+        .args(["--disable-color", command, "-c"])
         .arg(dir.join("c.json"))
         .output()
         .unwrap();

@@ -1,27 +1,20 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use ibbur_proto::TargetAddr;
 use ibbur_proto::config::InboundConfig;
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp};
 
 pub async fn run_redirect_inbound(
     cfg: InboundConfig,
     rt: Arc<InboundRuntime>,
     ready: crate::manager::Ready,
 ) -> Result<()> {
-    let host = cfg.listen.as_deref().unwrap_or("0.0.0.0");
-    let port = cfg.listen_port.unwrap_or(0);
-    let bind_addr = parse_listen_addr(host, port)?;
-
-    let listener = crate::manager::listen_tcp(bind_addr, cfg.bind_interface.as_deref())
-        .await
-        .with_context(|| format!("bind redirect inbound '{}' on {}", cfg.tag, bind_addr))?;
+    let listener = crate::manager::listen_inbound(&cfg).await?;
     ready.done();
-    log::info!("Redirect inbound '{}' listening on {}", cfg.tag, bind_addr);
 
     let cfg = Arc::new(cfg);
     loop {

@@ -37,7 +37,8 @@ async fn api_keeps_serving_after_running_out_of_descriptors() {
         default_mode: None,
     };
     let server = ClashApiServer::from_config(&api, state).unwrap().unwrap();
-    let serving = tokio::spawn(server.run());
+    let listener = server.listen().await.unwrap();
+    let serving = tokio::spawn(server.run(listener));
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();

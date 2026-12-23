@@ -1357,7 +1357,7 @@ pub(crate) mod tests {
         fn log(&self, r: &log::Record) {
             self.0.lock().unwrap().push((
                 r.level(),
-                format!("{}{}", ibbur_proto::log_prefix(), r.args()),
+                format!("{}{}", ibbur_proto::log_prefix(false), r.args()),
             ));
         }
         fn flush(&self) {}

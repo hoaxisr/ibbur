@@ -1,13 +1,13 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 
 use ibbur_proto::config::InboundConfig;
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr};
+use crate::relay::{InboundRuntime, normalize_sockaddr};
 use crate::socks::handle_socks5_stream;
 
 pub async fn run_http_or_mixed_inbound(
@@ -16,13 +16,7 @@ pub async fn run_http_or_mixed_inbound(
     mixed: bool,
     ready: crate::manager::Ready,
 ) -> Result<()> {
-    let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
-    let port = cfg.listen_port.unwrap_or(0);
-    let bind_addr = parse_listen_addr(host, port)?;
-
-    let listener = crate::manager::listen_tcp(bind_addr, cfg.bind_interface.as_deref())
-        .await
-        .with_context(|| format!("bind inbound '{}' on {}", cfg.tag, bind_addr))?;
+    let listener = crate::manager::listen_inbound(&cfg).await?;
     ready.done();
     serve_http_or_mixed_listener(listener, cfg, rt, mixed).await
 }
@@ -33,10 +27,6 @@ pub async fn serve_http_or_mixed_listener(
     rt: Arc<InboundRuntime>,
     mixed: bool,
 ) -> Result<()> {
-    let bind_addr = listener.local_addr()?;
-    let kind = if mixed { "Mixed (SOCKS5+HTTP)" } else { "HTTP" };
-    log::info!("{} inbound '{}' listening on {}", kind, cfg.tag, bind_addr);
-
     let cfg = Arc::new(cfg);
     loop {
         let (stream, peer) =

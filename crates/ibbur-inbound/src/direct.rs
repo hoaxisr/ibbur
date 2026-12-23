@@ -1,14 +1,15 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
 
 use ibbur_proto::config::InboundConfig;
 use ibbur_proto::{LogId, TargetAddr};
 
-use crate::relay::{InboundRuntime, normalize_sockaddr, parse_listen_addr, relay_tcp};
+use crate::manager::{listen_addr, listen_inbound, log_started};
+use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp};
 use crate::tproxy::{UdpReply, UdpSessions, serve_udp};
 
 pub async fn run_direct_inbound(
@@ -16,24 +17,21 @@ pub async fn run_direct_inbound(
     rt: Arc<InboundRuntime>,
     ready: crate::manager::Ready,
 ) -> Result<()> {
-    let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
-    let addr = parse_listen_addr(host, cfg.listen_port.unwrap_or(0))?;
-    let iface = cfg.bind_interface.as_deref();
-    let context = || format!("bind direct inbound '{}' on {addr}", cfg.tag);
+    let addr = listen_addr(&cfg)?;
     let tcp = match cfg.wants_network("tcp") {
-        true => Some(
-            crate::manager::listen_tcp(addr, iface)
-                .await
-                .with_context(context)?,
-        ),
+        true => Some(listen_inbound(&cfg).await?),
         false => None,
     };
     let udp = match cfg.wants_network("udp") {
-        true => Some(listen_udp(addr, iface).with_context(context)?),
+        true => {
+            let s = listen_udp(addr, cfg.bind_interface.as_deref())
+                .map_err(|e| ibbur_proto::listen_error("udp", addr, &e))?;
+            log_started(&cfg, "udp", s.local_addr()?);
+            Some(s)
+        }
         false => None,
     };
     ready.done();
-    log::info!("Direct inbound '{}' listening on {addr}", cfg.tag);
     let cfg = Arc::new(cfg);
     let tcp = async {
         if let Some(l) = tcp {

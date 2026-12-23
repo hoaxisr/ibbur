@@ -34,10 +34,23 @@ impl LogId {
     }
 }
 
-pub fn log_prefix() -> String {
+pub fn log_prefix(color: bool) -> String {
     CURRENT
-        .try_with(|c| format!("[{} {}] ", c.id, format_elapsed(c.start.elapsed())))
+        .try_with(|c| {
+            let age = format_elapsed(c.start.elapsed());
+            match color {
+                true => format!("[\x1b[38;5;{}m{}\x1b[0m {age}] ", id_color(c.id), c.id),
+                false => format!("[{} {age}] ", c.id),
+            }
+        })
         .unwrap_or_default()
+}
+
+fn id_color(id: u32) -> u32 {
+    let c = (id & 0xff) % 215;
+    let (r, g, b) = (c / 36, c % 36 / 6, c % 6);
+    let dark = 51 * (2126 * r + 7152 * g + 722 * b) < 600_000;
+    16 + if dark { 215 - c } else { c }
 }
 
 fn format_elapsed(d: Duration) -> String {
@@ -71,20 +84,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_id_has_the_colour_the_reference_gives_it() {
+        for (id, want) in [
+            (0, 231),
+            (11, 220),
+            (12, 28),
+            (40, 191),
+            (214, 230),
+            (215, 231),
+            (255, 191),
+            (1256, 33),
+        ] {
+            assert_eq!(id_color(id), want, "{id}");
+        }
+        let l = LogId::new();
+        let want = format!("[\x1b[38;5;{}m{}\x1b[0m ", id_color(l.id), l.id);
+        assert!(l.sync_scope(|| log_prefix(true)).starts_with(&want));
+    }
+
     #[tokio::test]
     async fn only_code_inside_a_scope_gets_the_prefix_of_that_scope() {
-        assert_eq!(log_prefix(), "");
+        assert_eq!(log_prefix(false), "");
         let (a, b) = (LogId::new(), LogId::new());
         assert_ne!(a.id, b.id);
         let head = |l: LogId| format!("[{} ", l.id);
         a.scope(async {
-            assert!(log_prefix().starts_with(&head(a)));
-            assert!(b.sync_scope(log_prefix).starts_with(&head(b)));
+            assert!(log_prefix(false).starts_with(&head(a)));
+            assert!(b.sync_scope(|| log_prefix(false)).starts_with(&head(b)));
             tokio::task::yield_now().await;
-            assert!(log_prefix().starts_with(&head(a)));
-            assert!(log_prefix().ends_with("ms] "));
+            assert!(log_prefix(false).starts_with(&head(a)));
+            assert!(log_prefix(false).ends_with("ms] "));
         })
         .await;
-        assert_eq!(log_prefix(), "");
+        assert_eq!(log_prefix(false), "");
     }
 }

@@ -106,12 +106,16 @@ impl ClashApiServer {
         Ok(Some(Self { listen_addr, state }))
     }
 
-    pub async fn run(self) -> Result<()> {
+    pub async fn listen(&self) -> Result<TcpListener> {
         let listener = TcpListener::bind(self.listen_addr)
             .await
-            .with_context(|| format!("bind Clash API on {}", self.listen_addr))?;
-        log::info!("Clash API listening on http://{}", self.listen_addr);
+            .map_err(|e| ibbur_proto::listen_error("tcp", self.listen_addr, &e))?;
+        let addr = listener.local_addr()?;
+        log::info!("clash-api: restful api listening at {addr}");
+        Ok(listener)
+    }
 
+    pub async fn run(self, listener: TcpListener) -> Result<()> {
         accept_loop(listener, self.state).await
     }
 }

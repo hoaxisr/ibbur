@@ -7,8 +7,7 @@ mod remote_rule_set;
 
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use anyhow::{Context, Result, bail};
 use log::{LevelFilter, Metadata, Record};
@@ -17,7 +16,10 @@ use serde_json::{Map, Value};
 use ibbur_api::{ClashApiServer, ClashApiState};
 use ibbur_inbound::{DEFAULT_TUN_INTERFACE_NAME, InboundRuntime, start_inbounds};
 use ibbur_outbound::OutboundRegistry;
-use ibbur_proto::{Config, DomainResolver, LogBroadcaster, OutboundLookup};
+use ibbur_proto::config::LogConfig;
+use ibbur_proto::{
+    Config, DomainResolver, LogBroadcaster, LogFormat, OutboundLookup, std_format, std_log,
+};
 use ibbur_router::{DnsServer, FakeIpPool, Router};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -28,48 +30,98 @@ fn log_broadcaster() -> &'static LogBroadcaster {
     LOG_BROADCASTER.get_or_init(|| LogBroadcaster::new(256))
 }
 
-struct SimpleLogger {
-    max_level: AtomicUsize,
+enum LogOutput {
+    Stderr,
+    Stdout,
+    File(std::fs::File),
 }
 
-static LOGGER: SimpleLogger = SimpleLogger {
-    max_level: AtomicUsize::new(LevelFilter::Info as usize),
-};
+impl LogOutput {
+    fn open(path: &str) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        Ok(match path {
+            "" | "stderr" => Self::Stderr,
+            "stdout" => Self::Stdout,
+            _ => Self::File(
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o644)
+                    .open(path)
+                    .map_err(|e| {
+                        let why = ibbur_proto::errno_text(&e);
+                        anyhow::anyhow!("start service: start logger: open {path}: {why}")
+                    })?,
+            ),
+        })
+    }
 
-impl log::Log for SimpleLogger {
+    fn write(&self, line: &[u8]) {
+        let _ = match self {
+            Self::Stderr => std::io::stderr().lock().write_all(line),
+            Self::Stdout => std::io::stdout().lock().write_all(line),
+            Self::File(f) => (&*f).write_all(line),
+        };
+    }
+}
+
+struct LogSink {
+    level: LevelFilter,
+    format: LogFormat,
+    output: LogOutput,
+}
+
+struct Logger(RwLock<Option<LogSink>>);
+
+static LOGGER: Logger = Logger(RwLock::new(None));
+
+impl log::Log for Logger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        self.max_level.load(Ordering::Relaxed) != 0 && metadata.target().starts_with("ibbur")
+        metadata.target().starts_with("ibbur")
     }
 
     fn log(&self, record: &Record) {
-        if self.enabled(record.metadata()) {
-            let msg = format!("{}{}", ibbur_proto::log_prefix(), record.args());
-            if record.level() as usize <= self.max_level.load(Ordering::Relaxed) {
-                let mut stderr = std::io::stderr().lock();
-                let _ = writeln!(stderr, "[{}] {msg}", record.level());
-            }
-            log_broadcaster().publish(record.level(), msg);
+        if !self.enabled(record.metadata()) {
+            return;
         }
+        let sink = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let Some(sink) = &*sink else { return };
+        let (level, msg) = (record.level(), record.args());
+        if level <= sink.level {
+            let id = ibbur_proto::log_prefix(sink.format.color);
+            let line = sink.format.line(level.as_str(), format_args!("{id}{msg}"));
+            sink.output.write(line.as_bytes());
+        }
+        let id = ibbur_proto::log_prefix(false);
+        log_broadcaster().publish(level, format!("{id}{msg}"));
     }
 
     fn flush(&self) {}
 }
 
-fn init_logger(level_str: &str, disabled: bool) {
-    let filter = if disabled {
-        LevelFilter::Off
-    } else {
-        match level_str.to_ascii_lowercase().as_str() {
-            "trace" => LevelFilter::Trace,
-            "debug" => LevelFilter::Debug,
-            "warn" | "warning" => LevelFilter::Warn,
-            "error" | "fatal" => LevelFilter::Error,
-            _ => LevelFilter::Info,
+fn start_logger(cfg: &LogConfig) -> Result<()> {
+    let level = cfg.filter()?;
+    let sink = match cfg.disabled {
+        true => None,
+        false => {
+            let output = LogOutput::open(&cfg.output)?;
+            let file = matches!(output, LogOutput::File(_));
+            Some(LogSink {
+                level,
+                format: LogFormat {
+                    start: std::time::Instant::now(),
+                    color: std_format(true).color && !file,
+                    timestamp: cfg.timestamp,
+                    seconds: !file,
+                },
+                output,
+            })
         }
     };
-    LOGGER.max_level.store(filter as usize, Ordering::Relaxed);
+    *LOGGER.0.write().unwrap_or_else(|e| e.into_inner()) = sink;
     let _ = log::set_logger(&LOGGER);
-    log_broadcaster().set_base_level(filter);
+    log_broadcaster().set_base_level(level);
+    Ok(())
 }
 
 fn print_usage() {
@@ -536,10 +588,6 @@ fn decode_outbound(v: &Value) -> Result<()> {
     let ob: ibbur_proto::config::OutboundConfig =
         serde_json::from_value(strip_null_object_fields(v.clone()))?;
     ob.validate()
-}
-
-fn fatal_line(e: &anyhow::Error) -> String {
-    format!("FATAL[0000] {e:#}")
 }
 
 fn is_sing_box_subcommand(args: &[String]) -> bool {
@@ -1071,14 +1119,10 @@ async fn start_instance(
     fakeip: Option<Arc<FakeIpPool>>,
     fakeip_store: Option<Arc<ibbur_proto::cache_file::CacheFile>>,
 ) -> Result<()> {
-    if let Some(log_cfg) = &cfg.log {
-        init_logger(&log_cfg.level, log_cfg.disabled);
-    } else {
-        init_logger("info", false);
-    }
-
+    let logger = start_logger(&cfg.log.clone().unwrap_or_default());
     let (router, outbounds, dns) =
         create(&cfg, fakeip.clone()).map_err(|e| anyhow::anyhow!("create service: {e:#}"))?;
+    logger?;
 
     cfg.check_peer_keys()?;
     outbounds.check_selector_defaults(&cfg)?;
@@ -1143,7 +1187,7 @@ async fn start_instance(
         bg_tasks.push(updater);
     }
 
-    // Start Clash REST API if configured
+    let mut api = None;
     if let Some(exp) = &cfg.experimental
         && let Some(clash_cfg) = &exp.clash_api
     {
@@ -1159,13 +1203,7 @@ async fn start_instance(
         if let Some(mode) = clash_cfg.default_mode.clone().filter(|m| !m.is_empty()) {
             state.mode = mode;
         }
-        if let Some(api_srv) = ClashApiServer::from_config(clash_cfg, Arc::new(state))? {
-            bg_tasks.push(tokio::spawn(async move {
-                if let Err(e) = api_srv.run().await {
-                    log::error!("Clash API stopped: {e:#}");
-                }
-            }));
-        }
+        api = ClashApiServer::from_config(clash_cfg, Arc::new(state))?;
     }
 
     // Collect our own TUN interface names so the rtnetlink WAN monitor never self-triggers on them.
@@ -1190,7 +1228,21 @@ async fn start_instance(
         stats,
         dns: dns.clone(),
     });
-    let inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt)).await?;
+    let inbound_handles = start_inbounds(&cfg.inbounds, Arc::clone(&rt))
+        .await
+        .map_err(|e| anyhow::anyhow!("start service: start inbound: {e:#}"))?;
+    if let Some(api) = api {
+        let listener = api.listen().await.map_err(|e| {
+            anyhow::anyhow!(
+                "start service: finish-start clash server: external controller listen error: {e:#}"
+            )
+        })?;
+        bg_tasks.push(tokio::spawn(async move {
+            if let Err(e) = api.run(listener).await {
+                log::error!("clash-api: external controller serve error: {e:#}");
+            }
+        }));
+    }
 
     // Spawn zero-idle-CPU rtnetlink WAN monitor AFTER inbounds/TUNs are initialized.
     let ob_wan = Arc::clone(&outbounds);
@@ -1253,6 +1305,7 @@ impl RunSignals {
 type Built = (Arc<Router>, Arc<OutboundRegistry>, Option<DnsServer>);
 
 fn create(cfg: &Config, fakeip: Option<Arc<FakeIpPool>>) -> Result<Built> {
+    cfg.log.as_ref().map(LogConfig::filter).transpose()?;
     let router = Arc::new(Router::from_config(cfg, fakeip.clone())?);
     cfg.check_items()?;
     let outbounds = OutboundRegistry::from_config(cfg)?;
@@ -1299,7 +1352,7 @@ fn run_with_reload(args: &[String]) -> Result<()> {
                 RunSignal::Reload => {
                     match load_config_from_args(args).and_then(|c| check_config(&c).map(|()| c)) {
                         Ok(c) => break Some(c),
-                        Err(e) => log::error!("reload service: {e:#}"),
+                        Err(e) => std_log("ERROR", format_args!("reload service: {e:#}")),
                     }
                 }
             }
@@ -1309,10 +1362,7 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         save_fakeip(store.as_deref(), fakeip.as_deref());
         match next {
             Some(c) => cfg = c,
-            None => {
-                log::info!("shutdown signal received, stopping ibbur...");
-                return Ok(());
-            }
+            None => return Ok(()),
         }
     }
 }
@@ -1379,11 +1429,12 @@ fn lift_nofile() {
 }
 
 fn main() {
+    std_format(!std::env::args().any(|a| a == "--disable-color"));
     lift_nofile();
     let args = strip_global_flags(std::env::args().skip(1).collect());
     if let Err(e) = real_main(&args) {
         if is_sing_box_subcommand(&args) {
-            eprintln!("{}", fatal_line(&e));
+            std_log("FATAL", format_args!("{e:#}"));
         } else {
             eprintln!("Error: {e:?}");
         }
@@ -2048,14 +2099,6 @@ mod tests {
         let (dir, err) = load_err("json", &[("00-a.json", r#"{"outbounds":["#)]);
         let want = format!("decode config at {}: ", dir.join("00-a.json").display());
         assert!(err.starts_with(&want), "{err}");
-    }
-
-    #[test]
-    fn sing_box_mode_errors_use_fatal_prefix() {
-        assert_eq!(
-            fatal_line(&anyhow::anyhow!("inner").context("outer")),
-            "FATAL[0000] outer: inner"
-        );
     }
 
     #[test]

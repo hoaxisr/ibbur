@@ -321,14 +321,28 @@ pub struct CacheFileConfig {
 pub struct LogConfig {
     #[serde(default)]
     pub disabled: bool,
-    #[serde(default = "default_log_level")]
+    #[serde(default)]
     pub level: String,
+    #[serde(default)]
+    pub output: String,
     #[serde(default)]
     pub timestamp: bool,
 }
 
-fn default_log_level() -> String {
-    "info".to_string()
+impl LogConfig {
+    pub fn filter(&self) -> Result<log::LevelFilter> {
+        use log::LevelFilter::*;
+        Ok(match self.level.as_str() {
+            _ if self.disabled => Off,
+            "" | "trace" => Trace,
+            "debug" => Debug,
+            "info" => Info,
+            "warn" | "warning" => Warn,
+            "error" => Error,
+            "fatal" | "panic" => Off,
+            l => bail!("create log factory: parse log level: unknown log level: {l}"),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -3007,13 +3021,13 @@ const TUN_STACK_DEPRECATED: &str = "`stack` option in TUN is deprecated in sing-
 
 fn deprecation(allowed: bool) -> Result<()> {
     if !allowed {
-        eprintln!("ERROR[0000] {MISSING_DOMAIN_RESOLVER_DEPRECATED}");
+        crate::std_log("ERROR", MISSING_DOMAIN_RESOLVER_DEPRECATED);
         bail!(
             "to continuing using this feature, set environment variable ENABLE_DEPRECATED_MISSING_DOMAIN_RESOLVER=true"
         );
     }
     static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| eprintln!("WARN[0000] {MISSING_DOMAIN_RESOLVER_DEPRECATED}"));
+    WARNED.call_once(|| crate::std_log("WARN", MISSING_DOMAIN_RESOLVER_DEPRECATED));
     Ok(())
 }
 
@@ -3379,7 +3393,7 @@ impl Config {
             }
             if ib.inbound_type == "tun" && ib.stack.as_deref().is_some_and(|s| !s.is_empty()) {
                 static WARNED: std::sync::Once = std::sync::Once::new();
-                WARNED.call_once(|| eprintln!("WARN[0000] {TUN_STACK_DEPRECATED}"));
+                WARNED.call_once(|| crate::std_log("WARN", TUN_STACK_DEPRECATED));
             }
         }
 

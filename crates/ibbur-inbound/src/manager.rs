@@ -1,6 +1,8 @@
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -9,12 +11,12 @@ use ibbur_proto::config::InboundConfig;
 use crate::direct::run_direct_inbound;
 use crate::http_proxy::run_http_or_mixed_inbound;
 use crate::redirect::run_redirect_inbound;
-use crate::relay::InboundRuntime;
+use crate::relay::{InboundRuntime, parse_listen_addr};
 use crate::socks::run_socks_inbound;
 use crate::tproxy::run_tproxy_inbound;
 use crate::tun::run_tun_inbound;
 
-type ReadyTx = oneshot::Sender<Result<String>>;
+type ReadyTx = oneshot::Sender<Result<()>>;
 
 #[derive(Clone)]
 pub struct Ready(Arc<Mutex<Option<ReadyTx>>>);
@@ -31,7 +33,7 @@ impl Ready {
 
     pub fn done(&self) {
         if let Some(tx) = self.take() {
-            let _ = tx.send(Ok(String::new()));
+            let _ = tx.send(Ok(()));
         }
     }
 }
@@ -41,7 +43,6 @@ pub async fn start_inbounds(
     rt: Arc<InboundRuntime>,
 ) -> Result<Vec<JoinHandle<()>>> {
     let mut handles = Vec::with_capacity(inbounds.len());
-    let mut waits = Vec::with_capacity(inbounds.len());
     for ib in inbounds {
         let cfg = ib.clone();
         let rt_c = Arc::clone(&rt);
@@ -67,15 +68,12 @@ pub async fn start_inbounds(
                 }
                 (Err(e), None) => log::error!("{task_name} stopped with error: {e:#}"),
                 (Ok(()), Some(tx)) => {
-                    let _ = tx.send(Ok(String::new()));
+                    let _ = tx.send(Ok(()));
                 }
                 (Ok(()), None) => {}
             }
         });
         handles.push(h);
-        waits.push((name, rx));
-    }
-    for (name, rx) in waits {
         let res = rx
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("inbound task ended before starting")));
@@ -87,10 +85,29 @@ pub async fn start_inbounds(
     Ok(handles)
 }
 
+pub(crate) fn listen_addr(cfg: &InboundConfig) -> Result<SocketAddr> {
+    let host = cfg.listen.as_deref().unwrap_or("127.0.0.1");
+    parse_listen_addr(host, cfg.listen_port.unwrap_or(0))
+}
+
+pub(crate) fn log_started(cfg: &InboundConfig, network: &str, addr: SocketAddr) {
+    let (kind, tag) = (&cfg.inbound_type, &cfg.tag);
+    log::info!("inbound/{kind}[{tag}]: {network} server started at {addr}");
+}
+
+pub(crate) async fn listen_inbound(cfg: &InboundConfig) -> Result<TcpListener> {
+    let addr = listen_addr(cfg)?;
+    let l = listen_tcp(addr, cfg.bind_interface.as_deref())
+        .await
+        .map_err(|e| ibbur_proto::listen_error("tcp", addr, &e))?;
+    log_started(cfg, "tcp", l.local_addr()?);
+    Ok(l)
+}
+
 pub(crate) async fn listen_tcp(
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
     iface: Option<&str>,
-) -> std::io::Result<tokio::net::TcpListener> {
+) -> std::io::Result<TcpListener> {
     let s = if addr.is_ipv6() {
         tokio::net::TcpSocket::new_v6()?
     } else {
@@ -211,6 +228,15 @@ mod tests {
             r#"{{"type":"{kind}","tag":"in","listen":"127.0.0.1","listen_port":{port}}}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn an_inbound_without_an_address_listens_on_loopback_only() {
+        for kind in ["mixed", "socks", "http", "redirect", "tproxy", "direct"] {
+            let cfg: InboundConfig =
+                serde_json::from_str(&format!(r#"{{"type":"{kind}","listen_port":7}}"#)).unwrap();
+            assert_eq!(listen_addr(&cfg).unwrap(), "127.0.0.1:7".parse().unwrap());
+        }
     }
 
     #[tokio::test]

@@ -1292,6 +1292,7 @@ dependencies = [
  "anyhow",
  "base64",
  "bytes",
+ "libc",
  "log",
  "portable-atomic",
  "serde",

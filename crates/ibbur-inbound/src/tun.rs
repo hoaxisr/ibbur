@@ -82,7 +82,7 @@ pub async fn run_tun_inbound(
             udp_nat_max: crate::relay::udp_nat_max(&cfg),
         },
         rt,
-        ready.take(),
+        ready,
     )
     .await
 }
@@ -129,13 +129,10 @@ async fn run_tun_loop(
     _external_configuration: bool,
     _opts: crate::tunloop::Opts,
     _rt: Arc<InboundRuntime>,
-    ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
+    ready: crate::manager::Ready,
 ) -> Result<()> {
-    let err = anyhow::anyhow!("TUN inbound '{tag}' ({iface_name}) is only supported on Linux");
-    if let Some(tx) = ready_tx {
-        let _ = tx.send(Err(anyhow::anyhow!("{err:#}")));
-    }
-    Err(err)
+    drop(ready);
+    anyhow::bail!("TUN inbound '{tag}' ({iface_name}) is only supported on Linux")
 }
 
 #[cfg(target_os = "linux")]
@@ -148,42 +145,17 @@ async fn run_tun_loop(
     external_configuration: bool,
     opts: crate::tunloop::Opts,
     rt: Arc<InboundRuntime>,
-    ready_tx: Option<tokio::sync::oneshot::Sender<Result<String>>>,
+    ready: crate::manager::Ready,
 ) -> Result<()> {
     use std::os::unix::io::{FromRawFd, OwnedFd};
     use tokio::io::unix::AsyncFd;
 
-    let (raw_fd, actual_name) =
-        match open_linux_tun(&iface_name, mtu, &addrs, external_configuration) {
-            Ok(v) => v,
-            Err(e) => {
-                if let Some(tx) = ready_tx {
-                    let _ = tx.send(Err(anyhow::anyhow!("{e:#}")));
-                }
-                return Err(e);
-            }
-        };
+    let (raw_fd, actual_name) = open_linux_tun(&iface_name, mtu, &addrs, external_configuration)?;
     let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
     // SAFETY: `owned_fd` exclusively owns the non-blocking `/dev/net/tun` fd for the lifetime of `async_fd`.
-    let async_fd = match unsafe { AsyncFd::register(owned_fd) }.context("wrap TUN fd in AsyncFd") {
-        Ok(fd) => fd,
-        Err(e) => {
-            if let Some(tx) = ready_tx {
-                let _ = tx.send(Err(anyhow::anyhow!("{e:#}")));
-            }
-            return Err(e);
-        }
-    };
-    log::info!(
-        "TUN '{}' ready on interface '{}' (mtu={})",
-        tag,
-        actual_name,
-        mtu
-    );
-
-    if let Some(tx) = ready_tx {
-        let _ = tx.send(Ok(actual_name.clone()));
-    }
+    let async_fd = unsafe { AsyncFd::register(owned_fd) }.context("wrap TUN fd in AsyncFd")?;
+    log::info!("inbound/tun[{tag}]: started at {actual_name}");
+    ready.done();
 
     serve(async_fd, mtu, opts, rt).await
 }
@@ -1451,7 +1423,8 @@ fn open_linux_tun(
     if rc < 0 {
         let err = io::Error::last_os_error();
         unsafe { libc::close(fd) };
-        return Err(err).with_context(|| format!("TUNSETIFF failed for '{name}'"));
+        let why = ibbur_proto::errno_text(&err);
+        anyhow::bail!("configure tun interface: open tun: TUNSETIFF: {why}");
     }
 
     let actual_bytes: Vec<u8> = req
