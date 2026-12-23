@@ -701,6 +701,14 @@ async fn answer_socks<S: AsyncWrite + Unpin>(
     client.write_all(&reply).await
 }
 
+fn reset_transparent(client: &dyn Any, inbound_type: &str) {
+    if matches!(inbound_type, "redirect" | "tproxy" | "direct")
+        && let Some(tcp) = client.downcast_ref::<TcpStream>()
+    {
+        let _ = socket2::SockRef::from(tcp).set_linger(Some(Duration::ZERO));
+    }
+}
+
 const SOCKS_FAILURE: u8 = 1;
 
 pub(crate) fn socks_code(err: &anyhow::Error) -> u8 {
@@ -770,6 +778,7 @@ where
     };
     match plan {
         TcpPlan::Reject => {
+            reset_transparent(&client, inbound_type);
             answer_socks(&mut client, &mut unanswered, Err(SOCKS_FAILURE)).await?;
             Ok(())
         }
@@ -821,6 +830,7 @@ where
         res = dial_upstream(&rt, &dial) => match res {
             Ok(upstream) => upstream,
             Err(e) => {
+                reset_transparent(&client, inbound_type);
                 answer_socks(&mut client, &mut unanswered, Err(socks_code(&e))).await?;
                 return Err(e);
             }
@@ -1974,6 +1984,45 @@ pub(crate) mod tests {
         let to = TargetAddr::Domain(host.into(), port);
         let peer = "10.0.0.2:5000".parse().unwrap();
         relay_tcp(rt, "in", "socks", peer, theirs, to, None, None).await
+    }
+
+    #[tokio::test]
+    async fn a_refused_transparent_client_is_reset_and_a_proxy_client_is_closed() {
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"port":[9],"action":"reject"}],"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = dead.local_addr().unwrap();
+        drop(dead);
+        for (kind, reset) in [
+            ("redirect", true),
+            ("tproxy", true),
+            ("direct", true),
+            ("mixed", false),
+        ] {
+            for to in ["127.0.0.1:9".parse().unwrap(), closed] {
+                let mut c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+                let (st, peer) = l.accept().await.unwrap();
+                let to = TargetAddr::Ip(to);
+                let _ = relay_tcp(Arc::clone(&rt), "in", kind, peer, st, to, None, None).await;
+                let got = c.read(&mut [0u8; 8]).await.map_err(|e| e.kind());
+                let want = if reset {
+                    Err(io::ErrorKind::ConnectionReset)
+                } else {
+                    Ok(0)
+                };
+                assert_eq!(got, want, "{kind}");
+            }
+        }
     }
 
     #[tokio::test]
