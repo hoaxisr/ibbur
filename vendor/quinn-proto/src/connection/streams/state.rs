@@ -641,6 +641,10 @@ impl StreamsState {
                 stream.fin_pending = false;
             }
 
+            if stream.take_unblocked() {
+                self.events.push_back(StreamEvent::Writable { id });
+            }
+
             if stream.is_pending() {
                 // If the stream still has pending data, reinsert it, possibly with an updated priority value
                 // Fairness with other streams is achieved by implementing round-robin scheduling,
@@ -2158,6 +2162,7 @@ mod tests {
     #[test]
     fn expand_send_window() {
         let mut server = make(Side::Server);
+        server.send_window = 32 * 1024;
 
         let initial_send_window = server.send_window;
         let larger_send_window = initial_send_window * 2;
@@ -2233,6 +2238,7 @@ mod tests {
     #[test]
     fn shrink_send_window() {
         let mut server = make(Side::Server);
+        server.send_window = 32 * 1024;
 
         let initial_send_window = server.send_window;
         let smaller_send_window = server.send_window / 2;

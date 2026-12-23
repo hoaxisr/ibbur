@@ -2282,6 +2282,54 @@ mod tests {
         let mut pos = 0;
         assert!(qpack_read_str(&bad, &mut pos, 7).is_none());
     }
+    #[tokio::test]
+    async fn each_stream_takes_128_kib_ahead_of_the_wire() {
+        use futures_util::FutureExt;
+        let server = quic_server();
+        let addr = server.local_addr().unwrap();
+        let (tx, mut read) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let conn = server.accept().await.unwrap().await.unwrap();
+            while let Ok(mut uni) = conn.accept_uni().await {
+                tx.send(uni.read_to_end(1 << 20).await.unwrap().len())
+                    .unwrap();
+            }
+        });
+        let ob = build(serde_json::json!({
+            "type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443,
+            "tls": {"enabled": true, "insecure": true}
+        }))
+        .unwrap();
+        let endpoint = Endpoint::new(
+            new_pure_endpoint_config().unwrap(),
+            None,
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let client = ClientConfig::new(ob.quic_crypto.clone());
+        let conn = endpoint.connect_with(client, addr, "x").unwrap();
+        let conn = soon(conn).await.unwrap();
+        let fill = || {
+            let mut uni = conn.open_uni().now_or_never().unwrap().unwrap();
+            let mut taken = 0;
+            while let Some(n) = uni.write(&[0; 10_000]).now_or_never() {
+                taken += n.unwrap();
+            }
+            (uni, taken)
+        };
+        let (mut first, taken) = fill();
+        assert_eq!(taken, 131_072);
+        let (mut second, taken) = fill();
+        assert_eq!(taken, 131_072);
+        for uni in [&mut first, &mut second] {
+            soon(uni.write_all(&[0; 500_000])).await.unwrap();
+            uni.finish().unwrap();
+            assert_eq!(soon(read.recv()).await, Some(631_072));
+        }
+        assert_eq!(conn.stats().frame_tx.stream_data_blocked, 0);
+    }
+
     async fn hy2_server() -> (SocketAddr, mpsc::UnboundedReceiver<Connection>) {
         let server = quic_server();
         let addr = server.local_addr().unwrap();

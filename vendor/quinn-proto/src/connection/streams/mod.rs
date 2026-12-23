@@ -274,7 +274,9 @@ impl<'a> SendStream<'a> {
         let written = match stream.write(source, limit) {
             Ok(written) => written,
             Err(WriteError::Blocked) => {
-                if stream.data_blocked_limit != Some(stream.max_data) {
+                if stream.offset() == stream.max_data
+                    && stream.data_blocked_limit != Some(stream.max_data)
+                {
                     stream.data_blocked_limit = Some(stream.max_data);
                     self.pending.stream_data_blocked.insert(self.id);
                 }

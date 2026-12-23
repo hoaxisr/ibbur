@@ -1,7 +1,12 @@
+use std::mem;
+
 use bytes::Bytes;
 use thiserror::Error;
 
 use crate::{VarInt, connection::send_buffer::SendBuffer, frame};
+
+/// Data a stream accepts ahead of what has been sent
+const MAX_UNSENT: u64 = 128 * 1024;
 
 #[derive(Debug)]
 pub(super) struct Send {
@@ -13,6 +18,8 @@ pub(super) struct Send {
     pub(super) fin_pending: bool,
     /// Whether this stream is in the `connection_blocked` list of `Streams`
     pub(super) connection_blocked: bool,
+    /// Whether a write is waiting for unsent data to leave
+    pub(super) unsent_blocked: bool,
     /// Value of `max_data` for which a `STREAM_DATA_BLOCKED` frame was most recently queued
     ///
     /// A new frame is only queued once the peer has raised the limit.
@@ -30,9 +37,17 @@ impl Send {
             priority: 0,
             fin_pending: false,
             connection_blocked: false,
+            unsent_blocked: false,
             data_blocked_limit: None,
             stop_reason: None,
         })
+    }
+
+    /// Returns whether a write that waited for unsent data to leave can go on
+    pub(super) fn take_unblocked(&mut self) -> bool {
+        self.unsent_blocked
+            && self.pending.unsent() <= MAX_UNSENT / 2
+            && mem::take(&mut self.unsent_blocked)
     }
 
     /// Whether the stream has been reset
@@ -69,7 +84,12 @@ impl Send {
         if budget == 0 {
             return Err(WriteError::Blocked);
         }
-        let mut limit = limit.min(budget) as usize;
+        let room = MAX_UNSENT.saturating_sub(self.pending.unsent());
+        if room == 0 {
+            self.unsent_blocked = true;
+            return Err(WriteError::Blocked);
+        }
+        let mut limit = limit.min(budget).min(room) as usize;
 
         let mut result = Written::default();
         loop {
