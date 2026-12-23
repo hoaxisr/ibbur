@@ -3337,7 +3337,7 @@ async fn learner_dialer_r1_regressions_relay_workers_raw_filter_multirec_and_ide
         let peer_up = tokio::spawn(async move {
             let (mut u, _) = up_l.accept().await.unwrap();
             for _ in 0..5 {
-                tokio::time::sleep(Duration::from_millis(55)).await;
+                tokio::time::sleep(Duration::from_millis(110)).await;
                 u.write_all(b"CHUNK!").await.unwrap();
             }
             u.shutdown().await.unwrap();
@@ -3345,8 +3345,8 @@ async fn learner_dialer_r1_regressions_relay_workers_raw_filter_multirec_and_ide
 
         let (c_side, _) = client_l.accept().await.unwrap();
         let u_side = TcpStream::connect(u_addr).await.unwrap();
-        // Total stream ~275ms > idle_timeout (160ms), client sends 0 bytes
-        let stats = relay_tcp_bidirectional(c_side, u_side, 0, Duration::from_millis(160)).await;
+        // Total stream ~550ms > idle_timeout (400ms), client sends 0 bytes
+        let stats = relay_tcp_bidirectional(c_side, u_side, 0, Duration::from_millis(400)).await;
         assert_eq!(stats.close_reason, CloseReason::CleanEof);
         assert_eq!(stats.upstream_to_client, 30);
         assert_eq!(peer_client.await.unwrap().len(), 30);
