@@ -1597,6 +1597,7 @@ mod tests {
                 .and_then(|c| check_config(&c))
                 .unwrap_err()
         );
+        std::fs::remove_dir_all(&dir).unwrap();
         (dir, err)
     }
 
@@ -1626,7 +1627,6 @@ mod tests {
                     dir.join("c.json").display()
                 )
             );
-            let _ = std::fs::remove_dir_all(dir);
         }
         let dir = std::env::temp_dir().join(format!("ibbur-listen-ok-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1669,14 +1669,13 @@ mod tests {
     #[cfg(feature = "desync")]
     #[test]
     fn a_malformed_desync_strategy_fails_the_config() {
-        let (dir, err) = load_err(
+        let (_, err) = load_err(
             "desync",
             &[(
                 "00-a.json",
                 r#"{"outbounds":[{"type":"desync","tag":"d","repeats":"x"}]}"#,
             )],
         );
-        let _ = std::fs::remove_dir_all(&dir);
         assert!(err.contains("outbounds[0]"), "{err}");
         assert!(err.contains("repeats"), "{err}");
     }
