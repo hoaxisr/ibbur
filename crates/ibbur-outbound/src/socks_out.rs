@@ -59,14 +59,7 @@ impl SocksOutbound {
         {
             bail!("socks '{}' password exceeds 255 bytes", cfg.tag);
         }
-        let udp_enabled = cfg
-            .network
-            .as_deref()
-            .map(|n| {
-                let low = n.to_ascii_lowercase();
-                low.is_empty() || low.contains("udp")
-            })
-            .unwrap_or(true);
+        let udp_enabled = cfg.network.0.is_empty() || cfg.network.0.iter().any(|n| n == "udp");
 
         Ok(Self {
             tag: cfg.tag.clone(),
@@ -1056,6 +1049,21 @@ mod tests {
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"PONG");
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn the_network_option_decides_about_udp() {
+        for (network, udp) in [
+            (serde_json::json!("tcp"), false),
+            (serde_json::json!(["tcp", "udp"]), true),
+            (serde_json::json!([]), true),
+        ] {
+            let cfg = serde_json::json!({"type": "socks", "tag": "s", "server": "192.0.2.1",
+                "server_port": 1, "network": network});
+            let cfg = serde_json::from_value(cfg).unwrap();
+            let out = SocksOutbound::from_config(&cfg, DialOptions::default()).unwrap();
+            assert_eq!(out.supports_udp(), udp, "{network}");
+        }
     }
 
     #[tokio::test]

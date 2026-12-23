@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use regex_lite::Regex;
 use serde::Serialize;
 
-use ibbur_proto::config::{Config, RouteConfig, RouteRuleConfig};
+use ibbur_proto::config::{Config, RouteConfig, RouteRuleConfig, StringOrVec};
 use ibbur_proto::{Network, TargetAddr};
 
 use crate::autolist::{AutolistEngine, unwrap_v4_mapped};
@@ -353,11 +353,7 @@ impl CompiledRule {
             if !r.rules.is_empty() || r.mode.as_deref().is_some_and(|m| !m.trim().is_empty()) {
                 bail!("route rule sets 'rules' or 'mode' without type='logical'");
             }
-            for (name, items) in [("domain", &r.domain), ("domain_suffix", &r.domain_suffix)] {
-                if items.0.iter().any(String::is_empty) {
-                    bail!("{name}: empty item is not allowed");
-                }
-            }
+            refuse_empty_domains(&r.domain, &r.domain_suffix)?;
             let mut domains = HashSet::new();
             for d in &r.domain.0 {
                 domains.insert(normalize_host(d));
@@ -1069,6 +1065,15 @@ fn go_duration_text(d: Duration) -> String {
             out
         }
     }
+}
+
+pub(crate) fn refuse_empty_domains(domain: &StringOrVec, suffix: &StringOrVec) -> Result<()> {
+    for (name, items) in [("domain", domain), ("domain_suffix", suffix)] {
+        if items.0.iter().any(String::is_empty) {
+            bail!("{name}: empty item is not allowed");
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

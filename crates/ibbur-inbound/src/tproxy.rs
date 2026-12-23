@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use portable_atomic::AtomicU64;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
@@ -28,22 +28,7 @@ pub async fn run_tproxy_inbound(
     let port = cfg.listen_port.unwrap_or(0);
     let bind_addr = parse_listen_addr(host, port)?;
 
-    let net = cfg
-        .network
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let want_tcp = net.is_empty() || net.contains("tcp");
-    let want_udp = net.is_empty() || net.contains("udp");
-
-    if !want_tcp && !want_udp {
-        bail!(
-            "tproxy inbound '{}': invalid network filter '{}' (expected tcp, udp, or empty)",
-            cfg.tag,
-            net
-        );
-    }
+    let (want_tcp, want_udp) = (cfg.wants_network("tcp"), cfg.wants_network("udp"));
 
     let cfg = Arc::new(cfg);
     let (tcp_bound, tcp_rx) = tokio::sync::oneshot::channel();
@@ -130,22 +115,33 @@ async fn run_tproxy_tcp(
     }
 }
 
-#[cfg(target_os = "linux")]
-struct TproxyUdpSession {
+pub(crate) type UdpKey = (SocketAddr, SocketAddr);
+
+struct UdpEntry {
     tx: mpsc::Sender<Vec<u8>>,
     last_active_secs: Arc<AtomicU64>,
 }
 
-struct UdpSessions {
-    map: HashMap<(SocketAddr, SocketAddr), TproxyUdpSession>,
+pub(crate) struct UdpSession {
+    rx: mpsc::Receiver<Vec<u8>>,
+    last_active_secs: Arc<AtomicU64>,
+    epoch: Instant,
+}
+
+pub(crate) struct UdpSessions {
+    map: HashMap<UdpKey, UdpEntry>,
     max: usize,
+    epoch: Instant,
+    last_sweep: Instant,
 }
 
 impl UdpSessions {
-    fn new(cfg: &InboundConfig) -> Self {
+    pub(crate) fn new(cfg: &InboundConfig) -> Self {
         Self {
             map: HashMap::new(),
             max: crate::relay::udp_nat_max(cfg),
+            epoch: Instant::now(),
+            last_sweep: Instant::now(),
         }
     }
 
@@ -164,6 +160,151 @@ impl UdpSessions {
             self.map.remove(&oldest);
         }
     }
+
+    pub(crate) fn feed(&mut self, key: UdpKey, payload: Vec<u8>) -> Option<UdpSession> {
+        let now_secs = self.epoch.elapsed().as_secs();
+        if self.last_sweep.elapsed() >= Duration::from_secs(10) {
+            self.map.retain(|_, s| !s.tx.is_closed());
+            self.last_sweep = Instant::now();
+        }
+        if let Some(entry) = self.map.get(&key) {
+            if !entry.tx.is_closed() {
+                entry.last_active_secs.store(now_secs, Ordering::Relaxed);
+                let _ = entry.tx.try_send(payload);
+                return None;
+            }
+            self.map.remove(&key);
+        }
+        self.make_room();
+        let (tx, rx) = mpsc::channel(32);
+        let _ = tx.try_send(payload);
+        let last_active_secs = Arc::new(AtomicU64::new(now_secs));
+        let entry = UdpEntry {
+            tx,
+            last_active_secs: Arc::clone(&last_active_secs),
+        };
+        self.map.insert(key, entry);
+        Some(UdpSession {
+            rx,
+            last_active_secs,
+            epoch: self.epoch,
+        })
+    }
+}
+
+pub(crate) enum UdpReply {
+    Spoofed(ReplySock),
+    Listener(Arc<UdpSocket>, SocketAddr),
+}
+
+impl UdpReply {
+    async fn send(&self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Spoofed(s) => s.send(data).await,
+            Self::Listener(s, peer) => s.send_to(data, peer).await.map(|_| ()),
+        }
+    }
+}
+
+pub(crate) async fn serve_udp(
+    rt: Arc<InboundRuntime>,
+    cfg: Arc<InboundConfig>,
+    peer: SocketAddr,
+    target: TargetAddr,
+    session: UdpSession,
+    reply: impl FnOnce() -> Result<UdpReply>,
+) {
+    let (kind, tag) = (&cfg.inbound_type, &cfg.tag);
+    log_inbound_packets(kind, tag, peer, &target);
+    let touch = || {
+        let now = session.epoch.elapsed().as_secs();
+        session.last_active_secs.store(now, Ordering::Relaxed);
+    };
+    let mut rx = UdpInbox::new(session.rx);
+    let dec = rx.route(&rt, tag, peer.ip(), &target).await;
+    if dec.action == RouteAction::Reject
+        || (dec.action == RouteAction::HijackDns && rt.dns.is_none())
+    {
+        return;
+    }
+    let reply = match reply() {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            log::debug!("{kind} udp bind reply socket for {peer} failed: {e:#}");
+            return;
+        }
+    };
+    if let (RouteAction::HijackDns, Some(dns)) = (&dec.action, &rt.dns) {
+        while let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            touch();
+            if let Some(answer) = dns.handle_udp_query(&pkt, Some(peer.ip())).await
+                && reply.send(&answer).await.is_err()
+            {
+                break;
+            }
+        }
+        return;
+    }
+
+    let dial_target = dial_target(&dec, target);
+    let Some(link) = open_udp(&rt, kind, tag, peer, dial_target.clone(), &dec).await else {
+        return;
+    };
+    let dial_target = udp_dial_target(&dec, &dial_target);
+    let pkt_arc = Arc::new(link);
+    let pkt_rx = Arc::clone(&pkt_arc);
+    let reply_rx = Arc::clone(&reply);
+    let expected_target = dial_target.clone();
+    let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
+
+    let mut rx_task = tokio::spawn(async move {
+        let mut rbuf = vec![0u8; 65_535];
+        while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
+            if matches!(*reply_rx, UdpReply::Spoofed(_))
+                && !sender_matches_expected(&expected_target, &from_addr)
+            {
+                continue;
+            }
+            let _ = down_act_tx.try_send(());
+            if reply_rx.send(&rbuf[..rn]).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let idle = dec
+        .udp_timeout
+        .or(cfg.udp_timeout)
+        .unwrap_or(Duration::from_secs(300));
+    let deadline = tokio::time::sleep(idle);
+    let closed = pkt_arc.closed();
+    tokio::pin!(deadline, closed);
+
+    loop {
+        tokio::select! {
+            _ = &mut closed => break,
+            _ = &mut rx_task => break,
+            _ = &mut deadline => break,
+            act = down_act_rx.recv() => {
+                if act.is_none() {
+                    break;
+                }
+                touch();
+                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+            }
+            res = rx.recv() => {
+                let Some(data) = res else {
+                    break;
+                };
+                touch();
+                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
+                if pkt_arc.send_to(&data, &dial_target).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    rx_task.abort();
 }
 
 #[cfg(target_os = "linux")]
@@ -207,10 +348,7 @@ async fn run_tproxy_udp(
     );
 
     let mut table = UdpSessions::new(&cfg);
-    let start_instant = Instant::now();
-    let mut last_sweep = Instant::now();
     let mut buf = vec![0u8; 65_535];
-    let inbound_idle = cfg.udp_timeout.unwrap_or(Duration::from_secs(300));
 
     loop {
         let (n, peer, orig_dst) = loop {
@@ -232,141 +370,16 @@ async fn run_tproxy_udp(
         if peer.is_ipv6() != orig_dst.is_ipv6() {
             continue;
         }
-        let payload = buf[..n].to_vec();
-        let key = (peer, orig_dst);
-        let now_secs = start_instant.elapsed().as_secs();
-
-        if last_sweep.elapsed() >= Duration::from_secs(10) {
-            table.map.retain(|_, s| !s.tx.is_closed());
-            last_sweep = Instant::now();
-        }
-
-        if let Some(entry) = table.map.get_mut(&key) {
-            if !entry.tx.is_closed() {
-                entry.last_active_secs.store(now_secs, Ordering::Relaxed);
-                let _ = entry.tx.try_send(payload);
-                continue;
-            }
-            table.map.remove(&key);
-        }
-
-        table.make_room();
-
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
-        let _ = tx.try_send(payload);
-        let last_active_secs = Arc::new(AtomicU64::new(now_secs));
-        table.map.insert(
-            key,
-            TproxyUdpSession {
-                tx,
-                last_active_secs: Arc::clone(&last_active_secs),
-            },
-        );
-
-        let rt_c = Arc::clone(&rt);
-        let cfg_c = Arc::clone(&cfg);
+        let Some(session) = table.feed((peer, orig_dst), buf[..n].to_vec()) else {
+            continue;
+        };
         let iface = cfg.bind_interface.clone();
-        tokio::spawn(LogId::new().scope(async move {
-            let target = TargetAddr::Ip(orig_dst);
-            let (kind, tag) = (&cfg_c.inbound_type, &cfg_c.tag);
-            log_inbound_packets(kind, tag, peer, &target);
-            let mut rx = UdpInbox::new(rx);
-            let dec = rx.route(&rt_c, tag, peer.ip(), &target).await;
-            if dec.action == RouteAction::Reject {
-                return;
-            }
-
-            if dec.action == RouteAction::HijackDns {
-                let Some(dns) = &rt_c.dns else {
-                    return;
-                };
-                let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark, iface.as_deref())
-                {
-                    Ok(s) => s,
-                    Err(e) => {
-                        log::debug!(
-                            "tproxy udp bind DNS reply socket {orig_dst} -> {peer} failed: {e:#}"
-                        );
-                        return;
-                    }
-                };
-                while let Ok(Some(pkt)) =
-                    tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
-                {
-                    last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                    if let Some(reply) = dns.handle_udp_query(&pkt, Some(peer.ip())).await
-                        && reply_sock.send(&reply).await.is_err()
-                    {
-                        break;
-                    }
-                }
-                return;
-            }
-
-            let reply_sock = match ReplySock::bind(orig_dst, peer, reply_mark, iface.as_deref()) {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    log::debug!("tproxy udp bind reply socket {orig_dst} -> {peer} failed: {e:#}");
-                    return;
-                }
-            };
-
-            let dial_target = dial_target(&dec, target);
-            let Some(link) = open_udp(&rt_c, kind, tag, peer, dial_target.clone(), &dec).await
-            else {
-                return;
-            };
-            let dial_target = udp_dial_target(&dec, &dial_target);
-            let pkt_arc = Arc::new(link);
-            let pkt_rx = Arc::clone(&pkt_arc);
-            let reply_rx = Arc::clone(&reply_sock);
-            let expected_target = dial_target.clone();
-            let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
-
-            let mut rx_task = tokio::spawn(async move {
-                let mut rbuf = vec![0u8; 65_535];
-                while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
-                    if !sender_matches_expected(&expected_target, &from_addr) {
-                        continue;
-                    }
-                    let _ = down_act_tx.try_send(());
-                    if reply_rx.send(&rbuf[..rn]).await.is_err() {
-                        break;
-                    }
-                }
-            });
-
-            let idle = dec.udp_timeout.unwrap_or(inbound_idle);
-            let deadline = tokio::time::sleep(idle);
-            let closed = pkt_arc.closed();
-            tokio::pin!(deadline, closed);
-
-            loop {
-                tokio::select! {
-                    _ = &mut closed => break,
-                    _ = &mut rx_task => break,
-                    _ = &mut deadline => break,
-                    act = down_act_rx.recv() => {
-                        if act.is_none() {
-                            break;
-                        }
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                    }
-                    res = rx.recv() => {
-                        let Some(data) = res else {
-                            break;
-                        };
-                        last_active_secs.store(start_instant.elapsed().as_secs(), Ordering::Relaxed);
-                        deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                        if pkt_arc.send_to(&data, &dial_target).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-            rx_task.abort();
-        }));
+        let reply = move || {
+            ReplySock::bind(orig_dst, peer, reply_mark, iface.as_deref()).map(UdpReply::Spoofed)
+        };
+        let target = TargetAddr::Ip(orig_dst);
+        let (rt, cfg) = (Arc::clone(&rt), Arc::clone(&cfg));
+        tokio::spawn(LogId::new().scope(serve_udp(rt, cfg, peer, target, session, reply)));
     }
 }
 
@@ -377,7 +390,7 @@ async fn run_tproxy_udp(
     _rt: Arc<InboundRuntime>,
     _bound: tokio::sync::oneshot::Sender<()>,
 ) -> Result<()> {
-    bail!("TPROXY UDP is only supported on Linux")
+    anyhow::bail!("TPROXY UDP is only supported on Linux")
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -395,7 +408,7 @@ fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-struct ReplySock {
+pub(crate) struct ReplySock {
     sock: UdpSocket,
     src: SocketAddr,
     peer: SocketAddr,
@@ -669,7 +682,7 @@ fn set_recv_orig_dst_addr(sock: &Socket, ipv6: bool) -> Result<()> {
 
 #[cfg(not(target_os = "linux"))]
 fn set_ip_transparent(_sock: &Socket, _ipv6: bool) -> Result<()> {
-    bail!("TPROXY IP_TRANSPARENT is only supported on Linux")
+    anyhow::bail!("TPROXY IP_TRANSPARENT is only supported on Linux")
 }
 
 #[cfg(test)]
@@ -761,9 +774,9 @@ mod tests {
         }
     }
 
-    fn session(last: u64) -> (TproxyUdpSession, mpsc::Receiver<Vec<u8>>) {
+    fn session(last: u64) -> (UdpEntry, mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = mpsc::channel(1);
-        let s = TproxyUdpSession {
+        let s = UdpEntry {
             tx,
             last_active_secs: Arc::new(AtomicU64::new(last)),
         };
@@ -795,6 +808,17 @@ mod tests {
         assert_eq!(t.map.len(), 1);
         assert!(t.map.contains_key(&key(2)));
         assert!(old_rx.is_closed());
+    }
+
+    #[test]
+    fn a_new_peer_over_the_cap_takes_the_place_of_an_old_one() {
+        let mut t = UdpSessions::new(&tproxy_cfg(r#","udp_nat_max":1"#));
+        let mut first = t.feed(key(1), vec![1]).unwrap();
+        let second = t.feed(key(2), vec![2]);
+        assert!(second.is_some());
+        assert_eq!(t.map.len(), 1);
+        assert_eq!(first.rx.try_recv(), Ok(vec![1]));
+        assert!(first.rx.is_closed());
     }
 
     #[test]

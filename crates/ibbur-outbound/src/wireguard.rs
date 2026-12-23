@@ -38,6 +38,7 @@ use ibbur_proto::{
 use crate::direct::{DialOptions, bind_udp_with_opts, resolve_target_with_opts};
 use crate::ip_stack::{L3Dispatcher, L3Hub, VirtualIpConfig, VirtualIpStack};
 
+const PLACEHOLDER_KEY: [u8; 32] = [9; 32];
 const NOISE_CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 const WG_IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 const WG_LABEL_MAC1: &[u8] = b"mac1----";
@@ -1666,7 +1667,11 @@ impl WireGuardOutbound {
             });
         } else {
             for (idx, p) in ep.peers.iter().enumerate() {
-                let public_key = decode_wg_key(&p.public_key).with_context(|| {
+                let decode = |key: &str| match ibbur_proto::config::wg_key_len(key, "")? {
+                    32 => decode_wg_key(key),
+                    _ => Ok(PLACEHOLDER_KEY),
+                };
+                let public_key = decode(&p.public_key).with_context(|| {
                     format!(
                         "{} '{}' peers[{idx}] invalid public_key",
                         ep.endpoint_type, ep.tag
@@ -1678,7 +1683,7 @@ impl WireGuardOutbound {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(s) => decode_wg_key(s).with_context(|| {
+                    Some(s) => decode(s).with_context(|| {
                         format!(
                             "{} '{}' peers[{idx}] invalid preshared_key",
                             ep.endpoint_type, ep.tag

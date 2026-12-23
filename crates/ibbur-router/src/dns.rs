@@ -340,7 +340,7 @@ impl DnsUpstream {
             | Self::Doh { detour, .. }
             | Self::Doq { detour, .. }
             | Self::Doh3 { detour, .. } => detour.is_some(),
-            Self::Local | Self::FakeIp | Self::Rcode(_) => false,
+            Self::Local | Self::Hosts { .. } | Self::FakeIp | Self::Rcode(_) => false,
         }
     }
 
@@ -356,7 +356,7 @@ impl DnsUpstream {
             | Self::Doh { target, .. }
             | Self::Doq { target, .. }
             | Self::Doh3 { target, .. } => Some(target),
-            Self::Local | Self::FakeIp | Self::Rcode(_) => None,
+            Self::Local | Self::Hosts { .. } | Self::FakeIp | Self::Rcode(_) => None,
         }
     }
 
@@ -409,6 +409,10 @@ enum DnsUpstream {
         detour: Option<String>,
     },
     Local,
+    Hosts {
+        files: Vec<String>,
+        names: HashMap<String, Vec<IpAddr>>,
+    },
     FakeIp,
     Rcode(u8),
 }
@@ -706,6 +710,7 @@ struct CompiledDnsRule {
 
 impl CompiledDnsRule {
     fn compile(r: &DnsRuleConfig) -> Result<Self> {
+        crate::router::refuse_empty_domains(&r.domain, &r.domain_suffix)?;
         let domains = r.domain.0.iter().map(|d| normalize_host(d)).collect();
         let domain_suffixes = r.domain_suffix.0.iter().map(|s| suffix_key(s)).collect();
         let domain_keywords = r
@@ -2003,6 +2008,9 @@ impl DnsServer {
                     }
                 }
             }
+            DnsUpstream::Hosts { files, names } => {
+                hosts_server_answer(files, names, query).context("malformed DNS question")
+            }
             DnsUpstream::FakeIp | DnsUpstream::Rcode(_) => {
                 bail!("internal non-forwarding DNS upstream reached forwarder")
             }
@@ -2433,7 +2441,10 @@ pub fn dns_transport_kind(cfg: &DnsServerConfig) -> Option<&'static str> {
         DnsUpstream::Doh { .. } => Some("https"),
         DnsUpstream::Doq { .. } => Some("quic"),
         DnsUpstream::Doh3 { .. } => Some("h3"),
-        DnsUpstream::Local | DnsUpstream::FakeIp | DnsUpstream::Rcode(_) => None,
+        DnsUpstream::Local
+        | DnsUpstream::Hosts { .. }
+        | DnsUpstream::FakeIp
+        | DnsUpstream::Rcode(_) => None,
     }
 }
 
@@ -2464,6 +2475,23 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
         match stype.as_str() {
             "fakeip" => return Ok(DnsUpstream::FakeIp),
             "local" => return Ok(DnsUpstream::Local),
+            "hosts" => {
+                let mut files = cfg.path.0.clone();
+                if files.is_empty() {
+                    files.push("/etc/hosts".to_string());
+                }
+                let mut names = HashMap::new();
+                for (name, ips) in &cfg.predefined {
+                    let ips = (ips.0.iter().filter(|ip| !ip.is_empty()))
+                        .map(|ip| match ibbur_proto::addr::parse_zoned_ip(ip) {
+                            Some((ip, _)) => Ok(ip),
+                            None => bail!("ParseAddr({ip:?}): unable to parse IP"),
+                        })
+                        .collect::<Result<_>>()?;
+                    names.insert(normalize_host(name), ips);
+                }
+                return Ok(DnsUpstream::Hosts { files, names });
+            }
             "rcode" => {
                 let code = cfg.address.as_deref().unwrap_or("refused");
                 return Ok(DnsUpstream::Rcode(parse_rcode_str(code)));
@@ -2530,7 +2558,9 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(443))?;
                 let path_raw = cfg
                     .path
-                    .as_deref()
+                    .0
+                    .first()
+                    .map(String::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .or(url_path)
                     .unwrap_or("/dns-query");
@@ -2587,7 +2617,9 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(443))?;
                 let path_raw = cfg
                     .path
-                    .as_deref()
+                    .0
+                    .first()
+                    .map(String::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .or(url_path)
                     .unwrap_or("/dns-query");
@@ -2840,9 +2872,32 @@ fn answer_from_hosts(hosts: &str, query: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let ips = hosts_addresses(hosts, &name);
-    if ips.is_empty() {
-        return None;
+    (!ips.is_empty()).then(|| ips_response(query, qend, qtype, &ips))
+}
+
+fn hosts_server_answer(
+    files: &[String],
+    names: &HashMap<String, Vec<IpAddr>>,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let (name, qtype, qend) = parse_dns_question(query)?;
+    if matches!(qtype, QTYPE_A | QTYPE_AAAA)
+        && let Some(ips) = names.get(&normalize_host(&name))
+    {
+        return Some(ips_response(query, qend, qtype, ips));
     }
+    let found = files.iter().find_map(|path| {
+        let hosts = std::fs::read(path).ok()?;
+        answer_from_hosts(&String::from_utf8_lossy(&hosts), query)
+    });
+    Some(found.unwrap_or_else(|| {
+        let mut out = build_empty_rcode_response(query, qend, RCODE_NXDOMAIN);
+        out[2..4].copy_from_slice(&[0x80, RCODE_NXDOMAIN]);
+        out
+    }))
+}
+
+fn ips_response(query: &[u8], qend: usize, qtype: u16, ips: &[IpAddr]) -> Vec<u8> {
     let rdata: Vec<u8> = ips
         .iter()
         .flat_map(|ip| match (ip, qtype) {
@@ -2851,7 +2906,7 @@ fn answer_from_hosts(hosts: &str, query: &[u8]) -> Option<Vec<u8>> {
             _ => Vec::new(),
         })
         .collect();
-    Some(build_address_response(query, qend, qtype, &rdata))
+    build_address_response(query, qend, qtype, &rdata)
 }
 
 async fn exchange_local(conf: &SystemDns, query: &[u8], mark: &SockMark) -> Result<Vec<u8>> {
@@ -5495,7 +5550,9 @@ mod tests {
                 tag: "d".to_string(),
                 server_type: Some("https".to_string()),
                 server: Some("1.1.1.1".to_string()),
-                path: Some("/dns-query\r\nX-Injected: 1".to_string()),
+                path: ibbur_proto::config::StringOrVec(vec![
+                    "/dns-query\r\nX-Injected: 1".to_string(),
+                ]),
                 ..Default::default()
             }],
             ..Default::default()
@@ -6670,6 +6727,14 @@ mod tests {
             err(serde_json::json!({"action": "predefined", "answer": ["bogus"]}))
                 .starts_with("initialize dns router: parse dns rule[0]: ")
         );
+        for key in ["domain", "domain_suffix"] {
+            assert_eq!(
+                err(serde_json::json!({key: ["a", ""], "action": "reject"})),
+                format!(
+                    "initialize dns router: parse dns rule[0]: {key}: empty item is not allowed"
+                )
+            );
+        }
         assert!(
             err(serde_json::json!({"action": "reject", "method": "nope"}))
                 .ends_with("unknown reject method: nope")
@@ -7629,6 +7694,61 @@ mod tests {
         assert!(ask("nas2", QTYPE_A).is_none());
         assert!(ask("lan", QTYPE_A).is_none());
         assert!(ask("nas.lan", 65).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_hosts_server_answers_from_its_table_then_its_files() {
+        let dir = std::env::temp_dir().join(format!("ibbur-hosts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (one, two) = (dir.join("one"), dir.join("two"));
+        std::fs::write(&one, "192.0.2.1 a.test\n192.0.2.2 b.test\n").unwrap();
+        std::fs::write(&two, "192.0.2.3 b.test\n2001:db8::3 c.test\n").unwrap();
+        let server = |body: serde_json::Value| {
+            let cfg = serde_json::from_value(serde_json::json!({"servers": [body]})).unwrap();
+            DnsServer::from_config(&cfg, None, None)
+        };
+        let srv = server(
+            serde_json::json!({"type": "hosts", "tag": "h", "path": [one, two],
+            "predefined": {"A.Test.": "192.0.2.9", "d.test": ["192.0.2.4", "2001:db8::4"], "e.test": []}}),
+        );
+        let srv = srv.unwrap();
+        let ask = async |name: &str, qtype| {
+            let r = srv.handle_query(&make_query(1, name, qtype), None).await;
+            let r = r.unwrap();
+            let ips = extract_dns_answer_ips(&r, qtype);
+            (
+                r[3],
+                ips.iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
+        };
+        for (name, qtype, want) in [
+            ("a.test", QTYPE_A, (0x80, "192.0.2.9")),
+            ("a.test", QTYPE_AAAA, (0x80, "")),
+            ("b.test", QTYPE_A, (0x80, "192.0.2.2")),
+            ("c.test", QTYPE_AAAA, (0x80, "2001:db8::3")),
+            ("c.test", QTYPE_A, (0x80, "")),
+            ("d.test", QTYPE_AAAA, (0x80, "2001:db8::4")),
+            ("e.test", QTYPE_A, (0x80, "")),
+            ("f.test", QTYPE_A, (3, "")),
+            ("a.test", 16, (3, "")),
+        ] {
+            assert_eq!(
+                ask(name, qtype).await,
+                (want.0, want.1.to_string()),
+                "{name} {qtype}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let bad = serde_json::json!({"type": "hosts", "tag": "h", "predefined": {"a": "zz"}});
+        assert!(server(bad).is_err());
+        let system = server(serde_json::json!({"type": "hosts", "tag": "h"})).unwrap();
+        let r = system
+            .handle_query(&make_query(1, "localhost", QTYPE_A), None)
+            .await;
+        assert!(r.unwrap().ends_with(&[127, 0, 0, 1]));
     }
 
     #[tokio::test]

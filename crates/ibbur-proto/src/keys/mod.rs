@@ -399,16 +399,20 @@ impl Doc {
         }
     }
 
-    fn drop_empty_actions(&mut self) {
-        if let Doc::Arr(a) = self {
-            for rule in a {
-                if let Doc::Obj(kv) = rule {
-                    kv.retain(|(k, v)| {
-                        !(k == "action"
-                            && matches!(v, Doc::Scalar(Value::String(s)) if s.is_empty()))
-                    });
-                }
+    fn drop_from_elements(&mut self, key: &str, unwanted: impl Fn(&Doc) -> bool) {
+        let Doc::Arr(items) = self else { return };
+        for item in items {
+            if let Doc::Obj(kv) = item {
+                kv.retain(|(k, v)| k != key || !unwanted(v));
             }
+        }
+    }
+
+    fn is_blank(&self) -> bool {
+        match self {
+            Doc::Scalar(Value::String(s)) => s.is_empty(),
+            Doc::Scalar(v) => v.is_null(),
+            _ => false,
         }
     }
 
@@ -427,7 +431,7 @@ impl Doc {
                     if let Doc::Obj(dns) = v {
                         dns.iter_mut()
                             .filter(|(dk, _)| dk == "rules")
-                            .for_each(|(_, dv)| dv.drop_empty_actions());
+                            .for_each(|(_, dv)| dv.drop_from_elements("action", Doc::is_blank));
                     }
                 }
                 "route" => {
@@ -436,8 +440,10 @@ impl Doc {
                             if rk == "rules" || rk == "rule_set" {
                                 rv.strip_elements();
                             }
-                            if rk == "rules" {
-                                rv.drop_empty_actions();
+                            match rk.as_str() {
+                                "rules" => rv.drop_from_elements("action", Doc::is_blank),
+                                "rule_set" => rv.drop_from_elements("format", |_| true),
+                                _ => {}
                             }
                         }
                     }
@@ -734,6 +740,10 @@ mod tests {
                 "route.rule_set[0]: unknown rule-set type: zz",
             ),
             (
+                r#"{"dns":{"rules":[{"action":"respond","server":"a"}]}}"#,
+                "dns.rules[0].server: json: unknown field \"server\"",
+            ),
+            (
                 r#"{"route":{"rules":[{"type":"zz"}]}}"#,
                 "route.rules[0]: unknown rule type: zz",
             ),
@@ -745,6 +755,9 @@ mod tests {
             r#"{"outbounds":[{"type":5}]}"#,
             r#"{"route":{"rules":[{"port":[53],"outbound":"a"}],"rule_set":[{"tag":"a","rules":[{"port":[1]}]}]}}"#,
             r#"{"route":{"rule_set":[{"type":null,"tag":"a","rules":[]}],"rules":[{"type":null,"outbound":"a"}]}}"#,
+            r#"{"route":{"rules":[{"action":"sniff","sniffer":["dns"]}]}}"#,
+            r#"{"dns":{"rules":[{"action":null,"server":"a"}]},"route":{"rules":[{"action":null,"outbound":"a"}]}}"#,
+            r#"{"route":{"rule_set":[{"type":"inline","tag":"a","format":"zz"},{"tag":"b","format":"source"}]}}"#,
             &vless("{}"),
         ] {
             accepts(ok);

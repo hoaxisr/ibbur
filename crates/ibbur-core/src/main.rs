@@ -336,6 +336,7 @@ fn load_config_files(files: &[PathBuf]) -> Result<Config> {
             bail!("decode config at {}: {e}", path.display());
         }
         if let Some(e) = ibbur_proto::config::rule_set_decode_error(&val)
+            .or_else(|| ibbur_proto::config::listed_value_decode_error(&val))
             .or_else(|| ibbur_proto::config::outbound_version_decode_error(&val))
         {
             bail!("decode config at {}: {e}", path.display());
@@ -651,7 +652,7 @@ fn cmd_version(args: &[String]) {
             "arch": arch,
             "os": os,
             "crypto": crypto,
-            "inbounds": ["socks", "http", "mixed", "tproxy", "redirect", "tun"],
+            "inbounds": ["socks", "http", "mixed", "tproxy", "redirect", "direct", "tun"],
             "outbounds": outbounds,
             "endpoints": ["wireguard", "awg", "masque"],
             "features": features
@@ -1079,6 +1080,7 @@ async fn start_instance(
     let (router, outbounds, dns) =
         create(&cfg, fakeip.clone()).map_err(|e| anyhow::anyhow!("create service: {e:#}"))?;
 
+    cfg.check_peer_keys()?;
     outbounds.check_selector_defaults(&cfg)?;
     start_dns_detours(&cfg, &outbounds)?;
     cfg.start_http_clients(ibbur_proto::config::deprecated_feature_enabled(

@@ -6,6 +6,7 @@ use tokio::task::JoinHandle;
 
 use ibbur_proto::config::InboundConfig;
 
+use crate::direct::run_direct_inbound;
 use crate::http_proxy::run_http_or_mixed_inbound;
 use crate::redirect::run_redirect_inbound;
 use crate::relay::InboundRuntime;
@@ -56,6 +57,7 @@ pub async fn start_inbounds(
                 "mixed" => run_http_or_mixed_inbound(cfg, rt_c, true, r).await,
                 "redirect" => run_redirect_inbound(cfg, rt_c, r).await,
                 "tproxy" => run_tproxy_inbound(cfg, rt_c, r).await,
+                "direct" => run_direct_inbound(cfg, rt_c, r).await,
                 "tun" => run_tun_inbound(cfg, rt_c, r).await,
                 other => Err(anyhow::anyhow!("unsupported inbound type '{other}'")),
             };

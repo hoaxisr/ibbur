@@ -277,7 +277,7 @@ fn dns_servers(uris: &[String]) -> Result<Vec<DnsServerConfig>> {
                 server_type: Some(u.scheme),
                 server: Some(u.hostname),
                 server_port: Some(port),
-                path,
+                path: ibbur_proto::config::StringOrVec(path.into_iter().collect()),
                 address_resolver: if numeric { None } else { bootstrap.clone() },
                 ..Default::default()
             },
@@ -1177,7 +1177,10 @@ mod tests {
                 ("probe-dns-0", Some(443), Some("probe-dns-1"))
             ]
         );
-        assert_eq!(p.dns[1].path.as_deref(), Some("/dns-query"));
+        assert_eq!(
+            p.dns[1].path.0.first().map(String::as_str),
+            Some("/dns-query")
+        );
     }
 
     #[test]

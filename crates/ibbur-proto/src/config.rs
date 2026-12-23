@@ -16,11 +16,13 @@ impl<'de> Deserialize<'de> for StringOrVec {
         #[serde(untagged)]
         enum OneOrMany {
             One(String),
-            Many(Vec<String>),
+            Many(Vec<Option<String>>),
         }
         match OneOrMany::deserialize(deserializer)? {
             OneOrMany::One(s) => Ok(StringOrVec(vec![s])),
-            OneOrMany::Many(v) => Ok(StringOrVec(v)),
+            OneOrMany::Many(v) => Ok(StringOrVec(
+                v.into_iter().map(Option::unwrap_or_default).collect(),
+            )),
         }
     }
 }
@@ -36,11 +38,13 @@ impl<'de> Deserialize<'de> for PortOrVec {
         #[serde(untagged)]
         enum OneOrMany {
             One(u16),
-            Many(Vec<u16>),
+            Many(Vec<Option<u16>>),
         }
         match OneOrMany::deserialize(deserializer)? {
             OneOrMany::One(p) => Ok(PortOrVec(vec![p])),
-            OneOrMany::Many(v) => Ok(PortOrVec(v)),
+            OneOrMany::Many(v) => Ok(PortOrVec(
+                v.into_iter().map(Option::unwrap_or_default).collect(),
+            )),
         }
     }
 }
@@ -380,7 +384,9 @@ pub struct DnsServerConfig {
     #[serde(default)]
     pub server_port: Option<u16>,
     #[serde(default)]
-    pub path: Option<String>,
+    pub path: StringOrVec,
+    #[serde(default)]
+    pub predefined: HashMap<String, StringOrVec>,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
     #[serde(default)]
@@ -630,7 +636,11 @@ pub struct InboundConfig {
     #[serde(default)]
     pub users: Vec<InboundUser>,
     #[serde(default)]
-    pub network: Option<String>,
+    pub network: StringOrVec,
+    #[serde(default)]
+    pub override_address: Option<String>,
+    #[serde(default)]
+    pub override_port: Option<u16>,
     #[serde(default)]
     pub sniff: bool,
     #[serde(default)]
@@ -703,6 +713,10 @@ where
 }
 
 impl InboundConfig {
+    pub fn wants_network(&self, name: &str) -> bool {
+        self.network.0.is_empty() || self.network.0.iter().any(|n| n == name)
+    }
+
     fn refuse_legacy(&self) -> Result<()> {
         let timeout = match self.sniff_timeout.as_deref() {
             Some(t) => !crate::duration::parse_go_duration_strict(t, "sniff_timeout")?.is_zero(),
@@ -889,7 +903,7 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub version: Option<serde_json::Value>,
     #[serde(default)]
-    pub network: Option<String>,
+    pub network: StringOrVec,
     #[serde(default)]
     pub headers: HashMap<String, StringOrVec>,
 
@@ -1170,16 +1184,77 @@ pub fn rule_set_decode_error(root: &serde_json::Value) -> Option<String> {
     None
 }
 
+pub fn listed_value_decode_error(root: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let items = |v: &Value| -> Vec<String> {
+        let list = v.as_array().map_or(std::slice::from_ref(v), Vec::as_slice);
+        let list = list.iter().filter(|v| v.is_string() || v.is_null());
+        list.map(|v| v.as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    let servers = root.pointer("/dns/servers").and_then(Value::as_array);
+    for (i, v) in servers.into_iter().flatten().enumerate() {
+        let path = v
+            .get("path")
+            .filter(|p| !p.is_null() && !crate::keys::value_empty(p));
+        if matches!(v["type"].as_str(), Some("https" | "h3"))
+            && let Some(path) = path.filter(|p| !p.is_string())
+        {
+            return Some(format!(
+                "dns.servers[{i}].path: json: cannot unmarshal {} into Go struct field RemoteHTTPSDNSServerOptions.path of type string",
+                json_kind(path)
+            ));
+        }
+        let names = v.get("predefined").and_then(Value::as_object);
+        for ips in names.into_iter().flat_map(|n| n.values()) {
+            let bad = |ip: &String| !ip.is_empty() && crate::addr::parse_zoned_ip(ip).is_none();
+            let Some(ip) = items(ips).into_iter().find(bad) else {
+                continue;
+            };
+            let e = format!("ParseAddr({ip:?}): unable to parse IP");
+            let e = match ips.is_array() {
+                true => {
+                    format!("json: cannot unmarshal array into Go value of type **netip.Addr | {e}")
+                }
+                false => format!(
+                    "{e} | json: cannot unmarshal string into Go value of type []netip.Addr"
+                ),
+            };
+            return Some(format!(
+                "dns.servers[{i}].predefined: decode json object content: ({e})"
+            ));
+        }
+    }
+    for section in ["inbounds", "outbounds"] {
+        let entries = root.get(section).and_then(Value::as_array);
+        for (i, v) in entries.into_iter().flatten().enumerate() {
+            let networks = v
+                .get("network")
+                .filter(|n| !n.is_null())
+                .map(items)
+                .unwrap_or_default();
+            if let Some(n) = networks.iter().find(|n| *n != "tcp" && *n != "udp") {
+                return Some(format!("{section}[{i}].network: unknown network: {n}"));
+            }
+        }
+    }
+    None
+}
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    use serde_json::Value;
+    match v {
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+        Value::Null => "null",
+    }
+}
+
 pub fn outbound_version_decode_error(root: &serde_json::Value) -> Option<String> {
     use serde_json::Value;
-    let kind = |v: &Value| match v {
-        Value::Bool(_) => "bool".to_string(),
-        Value::Number(_) => "number".to_string(),
-        Value::String(_) => "string".to_string(),
-        Value::Array(_) => "array".to_string(),
-        Value::Object(_) => "object".to_string(),
-        Value::Null => "null".to_string(),
-    };
     for (i, ob) in root.get("outbounds")?.as_array()?.iter().enumerate() {
         let Some(v) = ob
             .get("version")
@@ -1191,7 +1266,7 @@ pub fn outbound_version_decode_error(root: &serde_json::Value) -> Option<String>
             Some("socks") if !v.is_string() => {
                 return Some(format!(
                     "outbounds[{i}].version: json: cannot unmarshal {} into Go struct field SOCKSOutboundOptions.version of type string",
-                    kind(v)
+                    json_kind(v)
                 ));
             }
             Some("http") => {
@@ -1199,7 +1274,7 @@ pub fn outbound_version_decode_error(root: &serde_json::Value) -> Option<String>
                 let Some(n) = n else {
                     let what = match v {
                         Value::Number(x) => format!("number {x}"),
-                        other => kind(other),
+                        other => json_kind(other).to_string(),
                     };
                     return Some(format!(
                         "outbounds[{i}].version: json: cannot unmarshal {what} into Go struct field _HTTPOutboundOptions.version of type int"
@@ -1909,23 +1984,27 @@ pub struct ClashApiConfig {
 
 /// Helper: validates a 32-byte WireGuard / AmneziaWG key (base64 or 64-char hex).
 pub fn validate_wg_key_str(raw: &str, label: &str) -> Result<()> {
-    let t = raw.trim();
-    if t.is_empty() {
+    if raw.trim().is_empty() {
         bail!("{label} must not be empty");
     }
-    if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Ok(());
+    match wg_key_len(raw, label)? {
+        32 => Ok(()),
+        n => bail!("{label} must decode to 32 bytes (got {n})"),
     }
-    let decoded = base64::engine::general_purpose::STANDARD
+}
+
+pub fn wg_key_len(raw: &str, label: &str) -> Result<usize> {
+    let t = raw.trim();
+    if t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(32);
+    }
+    base64::engine::general_purpose::STANDARD
         .decode(t)
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(t))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(t))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(t))
-        .map_err(|_| anyhow::anyhow!("{label} must be a 32-byte base64 or 64-char hex key"))?;
-    if decoded.len() != 32 {
-        bail!("{label} must decode to 32 bytes (got {})", decoded.len());
-    }
-    Ok(())
+        .map(|key| key.len())
+        .map_err(|_| anyhow::anyhow!("{label} must be a 32-byte base64 or 64-char hex key"))
 }
 
 /// Validates an IP address or CIDR string (`"10.10.0.2"` or `"10.10.0.2/32"` or `"fd01::2/128"`).
@@ -2108,25 +2187,25 @@ pub fn validate_endpoint_config(ep: &EndpointConfig) -> Result<()> {
                 }
             } else {
                 for (idx, p) in ep.peers.iter().enumerate() {
+                    let n = wg_key_len(
+                        &p.public_key,
+                        &format!("{} '{}' peers[{idx}].public_key", ep.endpoint_type, ep.tag),
+                    )?;
                     if ep.endpoint_type == "wireguard" {
-                        if p.public_key.is_empty() {
-                            bail!("invalid public key for peer {idx}, required 32 bytes, got 0");
+                        if n != 32 {
+                            bail!("invalid public key for peer {idx}, required 32 bytes, got {n}");
                         }
                         if p.allowed_ips.0.is_empty() {
                             bail!("missing allowed ips for peer {idx}");
                         }
                     }
-                    validate_wg_key_str(
-                        &p.public_key,
-                        &format!("{} '{}' peers[{idx}].public_key", ep.endpoint_type, ep.tag),
-                    )?;
                     if let Some(psk) = p
                         .preshared_key
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
-                        validate_wg_key_str(
+                        wg_key_len(
                             psk,
                             &format!(
                                 "{} '{}' peers[{idx}].preshared_key",
@@ -3292,7 +3371,8 @@ impl Config {
                 bail!("duplicate inbound tag '{}'", ib.tag);
             }
             match ib.inbound_type.as_str() {
-                "socks" | "socks5" | "http" | "mixed" | "tproxy" | "redirect" | "tun" => {}
+                "socks" | "socks5" | "http" | "mixed" | "tproxy" | "redirect" | "direct"
+                | "tun" => {}
                 other => {
                     bail!("unsupported inbound type '{}' (tag '{}')", other, ib.tag);
                 }
@@ -3455,6 +3535,31 @@ impl Config {
                 && !(dns_tags.is_empty() && tag == "local")
             {
                 bail!("initialize router: rule[{i}]: DNS server not found: {tag}");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_peer_keys(&self) -> Result<()> {
+        let short = |key: &str| wg_key_len(key, "").is_ok_and(|n| n != 32);
+        for ep in &self.endpoints {
+            let (kind, tag) = (&ep.endpoint_type, &ep.tag);
+            let fault = ep
+                .peers
+                .iter()
+                .find_map(|p| match p.preshared_key.as_deref() {
+                    _ if short(&p.public_key) => Some("get peer by public key"),
+                    Some(psk) if !psk.trim().is_empty() && short(psk) => Some("set preshared key"),
+                    _ => None,
+                });
+            match fault {
+                Some(fault) if kind == "awg" => bail!(
+                    "start service: start outbound: start endpoint/awg[{tag}]: set ipc config: IPC error -22: failed to {fault}: hex string does not fit the slice"
+                ),
+                Some(fault) => bail!(
+                    "start service: start outbound: start endpoint/{kind}[{tag}]: setup wireguard: failed to {fault}"
+                ),
+                None => {}
             }
         }
         Ok(())
@@ -4555,6 +4660,18 @@ mod tests {
                 check(kind, "", &keyed),
                 "initialize endpoint[0]: missing private key"
             );
+        }
+    }
+
+    #[test]
+    fn a_blank_preshared_key_does_not_stop_the_start() {
+        let key = "YNXtAzepDqRv9H52osJVDQnznT5AM11eCC3ESpwSt04=";
+        for (psk, starts) in [("", true), ("AAAA", false)] {
+            let cfg = format!(
+                r#"{{"endpoints":[{{"type":"awg","tag":"w","private_key":"{key}","peers":[{{"public_key":"{key}","preshared_key":"{psk}"}}]}}]}}"#
+            );
+            let cfg = Config::from_json_str(&cfg).unwrap();
+            assert_eq!(cfg.check_peer_keys().is_ok(), starts, "{psk}");
         }
     }
 

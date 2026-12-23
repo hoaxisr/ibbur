@@ -340,3 +340,101 @@ fn a_rule_set_without_a_type_is_inline_and_a_file_needs_a_known_format() {
         "{err}"
     );
 }
+
+#[test]
+fn bad_networks_and_hosts_addresses_are_refused_while_decoding() {
+    let hosts = |ips: &str| {
+        format!(
+            r#"{{"dns":{{"servers":[{{"type":"hosts","tag":"h","predefined":{{"a.test":{ips}}}}}]}},"route":{{"default_domain_resolver":"h"}}}}"#
+        )
+    };
+    let inbound = |kind: &str, network: &str| {
+        format!(
+            r#"{{"inbounds":[{{"type":"{kind}","tag":"i","listen_port":1053,"network":{network}}}]}}"#
+        )
+    };
+    let socks = |network: &str| {
+        format!(
+            r#"{{"outbounds":[{{"type":"socks","tag":"s","server":"192.0.2.1","server_port":1,"network":{network}}}]}}"#
+        )
+    };
+    let text = "dns.servers[0].predefined: decode json object content: ";
+    let cases = [
+        (
+            hosts(r#"["192.0.2.1","",null,"fe80::1%lo"]"#),
+            String::new(),
+        ),
+        (
+            r#"{"dns":{"servers":[{"type":"https","tag":"h","server":"192.0.2.1","path":["/a","/b"]}]}}"#.into(),
+            "dns.servers[0].path: json: cannot unmarshal array into Go struct field RemoteHTTPSDNSServerOptions.path of type string".into(),
+        ),
+        (
+            hosts(r#""zz""#),
+            format!(
+                r#"{text}(ParseAddr("zz"): unable to parse IP | json: cannot unmarshal string into Go value of type []netip.Addr)"#
+            ),
+        ),
+        (
+            hosts(r#"["::1","zz"]"#),
+            format!(
+                r#"{text}(json: cannot unmarshal array into Go value of type **netip.Addr | ParseAddr("zz"): unable to parse IP)"#
+            ),
+        ),
+        (inbound("direct", r#""udp""#), String::new()),
+        (inbound("direct", r#"["tcp","udp"]"#), String::new()),
+        (
+            inbound("direct", r#"["tcp","TCP"]"#),
+            "inbounds[0].network: unknown network: TCP".into(),
+        ),
+        (inbound("direct", "null"), String::new()),
+        (
+            inbound("direct", r#"[null,"tcp"]"#),
+            "inbounds[0].network: unknown network: ".into(),
+        ),
+        (
+            inbound("tproxy", r#""""#),
+            "inbounds[0].network: unknown network: ".into(),
+        ),
+        (socks(r#"["tcp"]"#), String::new()),
+        (
+            socks(r#""zz""#),
+            "outbounds[0].network: unknown network: zz".into(),
+        ),
+    ];
+    for (i, (cfg, want)) in cases.iter().enumerate() {
+        let err = first_error("check", &format!("listed-{i}"), cfg);
+        let err = err.split_once("c.json: ").map_or(&*err, |(_, e)| e);
+        assert_eq!(err, want.trim_end(), "{cfg}");
+    }
+}
+
+#[test]
+fn a_peer_key_of_the_wrong_length_stops_the_start_and_not_the_check() {
+    const KEY: &str = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=";
+    let cfg = |kind: &str, peer: &str| {
+        format!(
+            r#"{{"endpoints":[{{"type":"{kind}","tag":"w","address":["192.0.2.2/32"],"private_key":"{KEY}","peers":[{{"address":"192.0.2.1","port":1,"allowed_ips":["0.0.0.0/0"]{peer}}}]}}]}}"#
+        )
+    };
+    let start = "start service: start outbound: start endpoint/awg[w]: set ipc config: IPC error -22: failed to";
+    let slice = "hex string does not fit the slice";
+    let psk = format!(r#","public_key":"{KEY}","preshared_key":"AAAA""#);
+    for (name, peer, want) in [
+        ("none", "", "get peer by public key"),
+        ("short", r#","public_key":"AAAA""#, "get peer by public key"),
+        ("psk", &psk, "set preshared key"),
+    ] {
+        let cfg = cfg("awg", peer);
+        assert_eq!(first_error("check", name, &cfg), "", "{name}");
+        assert_eq!(
+            first_error("run", name, &cfg),
+            format!("{start} {want}: {slice}")
+        );
+    }
+    assert_eq!(
+        first_error("check", "wg", &cfg("wireguard", r#","public_key":"AAAA""#)),
+        "initialize endpoint[0]: invalid public key for peer 0, required 32 bytes, got 3"
+    );
+    let bad = cfg("awg", r#","public_key":"!!""#);
+    assert!(first_error("check", "bad", &bad).starts_with("initialize endpoint[0]: "));
+}
