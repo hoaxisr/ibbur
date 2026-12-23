@@ -203,11 +203,11 @@ pub(crate) async fn serve(
     let engine_ready = engine.ready();
     let mut engine_tick = tokio::time::interval(crate::tunloop::TICK);
     let mut udp_flows: HashMap<FlowKey, UdpFlowEntry> = HashMap::new();
-    let mut l3_mgr = L3BypassManager::new();
+    let mut l3_mgr = L3BypassManager::new(mtu);
     let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
     let mut pkt_buf = vec![0u8; mtu + 128];
     let mut housekeeping = tokio::time::interval(Duration::from_secs(2));
-    let mut defrag = crate::frag::Defrag::default();
+    let mut defrag = ibbur_outbound::frag::Defrag::default();
 
     loop {
         engine.flush();
@@ -232,12 +232,12 @@ pub(crate) async fn serve(
                 l3_mgr.drain_inbound(fd, 127);
             }
             Some(udp_reply) = udp_rx_pkt.recv() => {
-                for f in crate::frag::split(udp_reply, mtu) {
+                for f in ibbur_outbound::frag::split(udp_reply, mtu) {
                     let _ = write_fd_nonblock(fd, &f);
                 }
                 for _ in 0..63 {
                     let Ok(more) = udp_rx_pkt.try_recv() else { break; };
-                    for f in crate::frag::split(more, mtu) {
+                    for f in ibbur_outbound::frag::split(more, mtu) {
                         let _ = write_fd_nonblock(fd, &f);
                     }
                 }
@@ -246,7 +246,8 @@ pub(crate) async fn serve(
                 let mut guard = readable?;
                 drain_fd(fd, &mut pkt_buf, |pkt| {
                     let joined;
-                    let pkt = if crate::frag::is_v4_fragment(pkt) {
+                    l3_mgr.joined = ibbur_outbound::frag::is_fragment(pkt);
+                    let pkt = if l3_mgr.joined {
                         match defrag.push(pkt, Instant::now()) {
                             Some(whole) => {
                                 joined = whole;
@@ -376,7 +377,7 @@ const L3_PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 struct L3BypassManager {
     attached: HashMap<Arc<str>, L3Attachment>,
-    pending: HashMap<Arc<str>, VecDeque<Vec<u8>>>,
+    pending: HashMap<Arc<str>, VecDeque<(Vec<u8>, bool)>>,
     failed_until: HashMap<Arc<str>, Instant>,
     pinned_flows: HashMap<(u8, FlowKey), L3PinnedFlow>,
     in_tx: mpsc::Sender<(Arc<str>, Vec<u8>)>,
@@ -385,6 +386,8 @@ struct L3BypassManager {
     ready_rx: mpsc::Receiver<(Arc<str>, Result<L3Channel>)>,
     open_tasks: Vec<tokio::task::JoinHandle<()>>,
     last_prune: Option<Instant>,
+    mtu: usize,
+    joined: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -398,7 +401,7 @@ impl Drop for L3BypassManager {
 
 #[cfg(target_os = "linux")]
 impl L3BypassManager {
-    fn new() -> Self {
+    fn new(mtu: usize) -> Self {
         let (in_tx, in_rx) = mpsc::channel(1024);
         let (ready_tx, ready_rx) = mpsc::channel(16);
         Self {
@@ -412,6 +415,8 @@ impl L3BypassManager {
             ready_rx,
             open_tasks: Vec::new(),
             last_prune: None,
+            mtu,
+            joined: false,
         }
     }
 
@@ -458,7 +463,7 @@ impl L3BypassManager {
                 return;
             } else {
                 att.last_active = now;
-                forward_l3_outbound(att, &mut pkt, now, tun_fd);
+                forward_l3_outbound(att, &mut pkt, now, self.joined, tun_fd);
                 return;
             }
         }
@@ -480,7 +485,7 @@ impl L3BypassManager {
         if queue.len() >= MAX_L3_STAGED_PACKETS {
             queue.pop_front();
         }
-        queue.push_back(pkt);
+        queue.push_back((pkt, self.joined));
     }
 
     fn drain_ready(&mut self, tun_fd: libc::c_int) {
@@ -547,7 +552,7 @@ impl L3BypassManager {
                     last_active: now,
                     _pump: PumpAbortGuard(pump),
                 };
-                for mut pkt in staged {
+                for (mut pkt, joined) in staged {
                     // Only replay staged TCP/UDP packets that are still pinned to `leaf_tag`
                     // and sync their pin timestamp with NAT allocation so no stale flow leaks.
                     if let Some((proto, fk)) = extract_l3_flow_tuple(&pkt) {
@@ -559,7 +564,7 @@ impl L3BypassManager {
                             continue;
                         }
                     }
-                    forward_l3_outbound(&mut att, &mut pkt, now, tun_fd);
+                    forward_l3_outbound(&mut att, &mut pkt, now, joined, tun_fd);
                 }
                 self.attached.insert(leaf_tag, att);
             }
@@ -599,6 +604,13 @@ impl L3BypassManager {
         };
         if translated {
             self.sync_inbound_pin(leaf_tag, &pkt, now);
+            let proto = if pkt[0] >> 4 == 4 { pkt[9] } else { pkt[6] };
+            if pkt.len() > self.mtu && proto != 6 {
+                for f in ibbur_outbound::frag::split(pkt, self.mtu) {
+                    let _ = write_fd_nonblock(tun_fd, &f);
+                }
+                return;
+            }
             let _ = write_fd_nonblock(tun_fd, &pkt);
         }
     }
@@ -653,7 +665,7 @@ impl L3BypassManager {
             );
         }
         if let Some(queue) = self.pending.get_mut(leaf_tag) {
-            queue.retain(|pkt| extract_l3_flow_tuple(pkt) != Some((proto, key)));
+            queue.retain(|(pkt, _)| extract_l3_flow_tuple(pkt) != Some((proto, key)));
         }
     }
 
@@ -758,9 +770,10 @@ fn forward_l3_outbound(
     att: &mut L3Attachment,
     pkt: &mut Vec<u8>,
     now: Instant,
+    joined: bool,
     tun_fd: libc::c_int,
 ) {
-    match att.nat.translate_outbound(pkt, now) {
+    match att.nat.translate_outbound(pkt, now, joined) {
         OutboundNatAction::Forward => {
             let _ = att.tx.try_send(std::mem::take(pkt));
         }
@@ -1962,7 +1975,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn l3_bypass_sync_inbound_pin_tracks_tcp_rst_and_refreshes_udp() {
-        let mut mgr = L3BypassManager::new();
+        let mut mgr = L3BypassManager::new(1500);
         let t0 = Instant::now();
         let client = IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5));
         let remote = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
@@ -2066,7 +2079,7 @@ mod tests {
             };
             let (tx, sent) = mpsc::channel(8192);
             let (_replies, rx) = mpsc::channel(8);
-            let mut mgr = L3BypassManager::new();
+            let mut mgr = L3BypassManager::new(1500);
             let info = ibbur_proto::L3TunnelInfo {
                 local_v4: Some(Ipv4Addr::new(10, 0, 0, 2)),
                 local_v6: None,
@@ -2280,6 +2293,46 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn an_l3_reply_over_the_tun_mtu_is_split_unless_it_is_tcp() {
+        use std::os::fd::AsRawFd;
+        let (tun, client) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let read = || {
+            let mut b = vec![0u8; 8192];
+            let n = client.recv(&mut b).unwrap();
+            b[VNET_HDR_LEN..n].to_vec()
+        };
+        let mut rig = L3Rig::new("[]");
+        let ask = build_ipv4_udp_packet(L3_CLIENT, 5000, L3_SERVER, 53, b"q").unwrap();
+        let nat = rig.out(&ask).unwrap();
+        let body: Vec<u8> = (0..3000).map(|i| (i * 7) as u8).collect();
+        let big = build_ipv4_udp_packet(L3_SERVER, 53, L3_LOCAL, nat, &body).unwrap();
+        rig.mgr.handle_inbound_packet("wg0", big, tun.as_raw_fd());
+        let mut join = ibbur_outbound::frag::Defrag::default();
+        let mut whole = None;
+        for _ in 0..3 {
+            let f = read();
+            assert!(f.len() <= 1500);
+            whole = join.push(&f, Instant::now());
+        }
+        let whole = whole.unwrap();
+        assert_eq!(whole[28..], body);
+        assert_eq!(whole[16..20], L3_CLIENT.octets());
+
+        let nat = rig
+            .out(&tcp_segment(L3_CLIENT, 5001, L3_SERVER, 443, SYN))
+            .unwrap();
+        let mut seg = tcp_segment(L3_SERVER, 443, L3_LOCAL, nat, ACK);
+        seg.resize(1600, 7);
+        seg[2..4].copy_from_slice(&1600u16.to_be_bytes());
+        rig.mgr.handle_inbound_packet("wg0", seg, tun.as_raw_fd());
+        assert_eq!(read().len(), 1600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn an_l3_ping_is_forgotten_after_ten_seconds() {
         let mut rig = L3Rig::new("[]");
         let mut ping = tcp_segment(L3_CLIENT, 0x0800, L3_SERVER, 0, 0);
@@ -2292,7 +2345,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn l3_bypass_pending_eviction_and_closed_channel_cooldown() {
-        let mut mgr = L3BypassManager::new();
+        let mut mgr = L3BypassManager::new(1500);
         let t0 = Instant::now();
         let client = IpAddr::V4(Ipv4Addr::new(192, 168, 90, 5));
         let remote = IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1));
@@ -2317,11 +2370,11 @@ mod tests {
         mgr.pending
             .entry(Arc::from("wg0"))
             .or_default()
-            .push_back(syn.clone());
+            .push_back((syn.clone(), false));
         // Simulate re-routing to wg1 (plus also keep a second unpinned copy to verify double guard)
         mgr.remove_nat_flow("wg0", 6, key);
         assert!(mgr.pending.get("wg0").unwrap().is_empty());
-        mgr.pending.get_mut("wg0").unwrap().push_back(syn);
+        mgr.pending.get_mut("wg0").unwrap().push_back((syn, false));
         mgr.pinned_flows.get_mut(&(6, key)).unwrap().leaf_tag = Arc::from("wg1");
 
         let (tx_out, mut rx_out) = mpsc::channel::<Vec<u8>>(8);

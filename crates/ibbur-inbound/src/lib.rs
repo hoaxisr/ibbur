@@ -1,4 +1,3 @@
-mod frag;
 mod http1;
 pub mod http_proxy;
 pub mod l3_nat;
@@ -30,16 +29,16 @@ pub mod fuzz_api {
     pub fn packet(pkt: &[u8]) {
         std::hint::black_box(crate::tunloop::fuzz_parse(pkt));
         std::hint::black_box(crate::tun::fuzz_parse(pkt));
-        let mut defrag = crate::frag::Defrag::default();
+        let mut defrag = ibbur_outbound::frag::Defrag::default();
         let now = std::time::Instant::now();
         for chunk in pkt.chunks(97) {
-            if crate::frag::is_v4_fragment(chunk) {
+            if ibbur_outbound::frag::is_fragment(chunk) {
                 drop(defrag.push(chunk, now));
             }
         }
-        if crate::frag::is_v4_fragment(pkt) {
+        if ibbur_outbound::frag::is_fragment(pkt) {
             drop(defrag.push(pkt, now));
         }
-        drop(crate::frag::split(pkt.to_vec(), 576));
+        drop(ibbur_outbound::frag::split(pkt.to_vec(), 576));
     }
 }

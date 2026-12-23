@@ -184,13 +184,18 @@ impl L3NatTable {
     /// Rewrites an outbound IPv4/IPv6 packet from `/dev/net/tun` in-place so its source IP
     /// becomes the tunnel's local address and its source port / ICMP Echo ID becomes an
     /// exclusively allocated NAT port in `[nat_port_min, nat_port_max]`.
-    pub fn translate_outbound(&mut self, pkt: &mut Vec<u8>, now: Instant) -> OutboundNatAction {
+    pub fn translate_outbound(
+        &mut self,
+        pkt: &mut Vec<u8>,
+        now: Instant,
+        joined: bool,
+    ) -> OutboundNatAction {
         if pkt.is_empty() {
             return OutboundNatAction::Drop;
         }
         match pkt[0] >> 4 {
             4 => self.translate_outbound_v4(pkt, now),
-            6 => self.translate_outbound_v6(pkt, now),
+            6 => self.translate_outbound_v6(pkt, now, joined),
             _ => OutboundNatAction::Drop,
         }
     }
@@ -359,16 +364,15 @@ impl L3NatTable {
             }
             _ => OutboundNatAction::Drop,
         };
-        if split && matches!(action, OutboundNatAction::Forward) {
-            return OutboundNatAction::ForwardMany(crate::frag::split(
-                std::mem::take(pkt),
-                self.info.mtu,
-            ));
-        }
-        action
+        self.split_if(split, action, pkt)
     }
 
-    fn translate_outbound_v6(&mut self, pkt: &mut Vec<u8>, now: Instant) -> OutboundNatAction {
+    fn translate_outbound_v6(
+        &mut self,
+        pkt: &mut Vec<u8>,
+        now: Instant,
+        joined: bool,
+    ) -> OutboundNatAction {
         let Some(local_v6) = self.info.local_v6 else {
             return OutboundNatAction::Drop;
         };
@@ -389,7 +393,7 @@ impl L3NatTable {
         dst_bytes.copy_from_slice(&pkt[24..40]);
         let dst_ip = Ipv6Addr::from(dst_bytes);
 
-        if total_len > self.info.mtu {
+        if total_len > self.info.mtu && !joined {
             // Never emit ICMPv6 error in response to an ICMPv6 error (types 0..127)
             // or multicast/unspecified src/dst (RFC 4443 §2.4(e)); prefer `dst_ip` for rp_filter.
             let src_valid = !src_ip.is_multicast() && !src_ip.is_unspecified();
@@ -409,7 +413,7 @@ impl L3NatTable {
             return OutboundNatAction::Drop;
         }
 
-        match next_hdr {
+        let action = match next_hdr {
             IPPROTO_TCP => {
                 if total_len < 60 {
                     return OutboundNatAction::Drop;
@@ -510,7 +514,23 @@ impl L3NatTable {
                 OutboundNatAction::Forward
             }
             _ => OutboundNatAction::Drop,
+        };
+        self.split_if(joined, action, pkt)
+    }
+
+    fn split_if(
+        &self,
+        split: bool,
+        action: OutboundNatAction,
+        pkt: &mut Vec<u8>,
+    ) -> OutboundNatAction {
+        if split && matches!(action, OutboundNatAction::Forward) {
+            return OutboundNatAction::ForwardMany(ibbur_outbound::frag::split(
+                std::mem::take(pkt),
+                self.info.mtu,
+            ));
         }
+        action
     }
 
     /// Rewrites an inbound IPv4/IPv6 packet from the L3 tunnel in-place back to the original
@@ -1112,13 +1132,13 @@ mod tests {
         let c = crate::tun::internet_checksum(&pkt[..20]);
         pkt[10..12].copy_from_slice(&c.to_be_bytes());
         let OutboundNatAction::ForwardMany(frags) =
-            nat.translate_outbound(&mut pkt, Instant::now())
+            nat.translate_outbound(&mut pkt, Instant::now(), false)
         else {
             panic!("expected fragments");
         };
         assert_eq!(frags.len(), 2);
         assert!(frags.iter().all(|f| f.len() <= 1280));
-        let mut defrag = crate::frag::Defrag::default();
+        let mut defrag = ibbur_outbound::frag::Defrag::default();
         let whole = frags
             .iter()
             .filter_map(|f| defrag.push(f, Instant::now()))
@@ -1291,7 +1311,7 @@ mod tests {
             let mut syn = make_ipv4_tcp_syn(client, 51234, remote, 443, 1460, leading_nop);
             assert_eq!(verify_ipv4_tcp_checksum(&syn), 0);
             assert_eq!(
-                nat.translate_outbound(&mut syn, now),
+                nat.translate_outbound(&mut syn, now, false),
                 OutboundNatAction::Forward
             );
 
@@ -1365,7 +1385,7 @@ mod tests {
         echo4[22..24].copy_from_slice(&icmp_c.to_be_bytes());
 
         assert_eq!(
-            nat.translate_outbound(&mut echo4, now),
+            nat.translate_outbound(&mut echo4, now, false),
             OutboundNatAction::Forward
         );
         assert_eq!(&echo4[12..16], &[172, 16, 0, 2]);
@@ -1399,7 +1419,7 @@ mod tests {
         big[9] = IPPROTO_TCP;
         big[12..16].copy_from_slice(&[192, 168, 90, 5]);
         big[16..20].copy_from_slice(&[1, 1, 1, 1]);
-        match nat.translate_outbound(&mut big, now) {
+        match nat.translate_outbound(&mut big, now, false) {
             OutboundNatAction::SendIcmpBack(icmp) => {
                 assert_eq!(icmp[9], IPPROTO_ICMP);
                 assert_eq!(icmp[20], 3);
@@ -1428,7 +1448,7 @@ mod tests {
         echo6[42..44].copy_from_slice(&c6.to_be_bytes());
 
         assert_eq!(
-            nat.translate_outbound(&mut echo6, now),
+            nat.translate_outbound(&mut echo6, now, false),
             OutboundNatAction::Forward
         );
         assert_eq!(
@@ -1461,7 +1481,7 @@ mod tests {
         let remote = Ipv4Addr::new(8, 8, 8, 8);
         let mut syn = make_ipv4_tcp_syn(client, 44444, remote, 443, 1240, false);
         assert_eq!(
-            nat.translate_outbound(&mut syn, now),
+            nat.translate_outbound(&mut syn, now, false),
             OutboundNatAction::Forward
         );
 
@@ -1512,7 +1532,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            bad_nat.translate_outbound(&mut syn, now),
+            bad_nat.translate_outbound(&mut syn, now, false),
             OutboundNatAction::Drop
         );
 
@@ -1527,7 +1547,7 @@ mod tests {
         big[9] = IPPROTO_TCP;
         big[12..16].copy_from_slice(&[192, 168, 90, 5]);
         big[16..20].copy_from_slice(&[1, 1, 1, 1]);
-        match nat.translate_outbound(&mut big, now) {
+        match nat.translate_outbound(&mut big, now, false) {
             OutboundNatAction::SendIcmpBack(icmp) => {
                 assert_eq!(
                     &icmp[12..16],
@@ -1539,18 +1559,18 @@ mod tests {
         }
         big[12..16].copy_from_slice(&[224, 0, 0, 1]); // multicast src
         assert_eq!(
-            nat.translate_outbound(&mut big, now),
+            nat.translate_outbound(&mut big, now, false),
             OutboundNatAction::Drop
         );
         big[12..16].copy_from_slice(&[192, 168, 90, 5]);
         big[16..20].copy_from_slice(&[224, 0, 0, 251]); // multicast dst (RFC 1812)
         assert_eq!(
-            nat.translate_outbound(&mut big, now),
+            nat.translate_outbound(&mut big, now, false),
             OutboundNatAction::Drop
         );
         big[16..20].copy_from_slice(&[255, 255, 255, 255]); // broadcast dst
         assert_eq!(
-            nat.translate_outbound(&mut big, now),
+            nat.translate_outbound(&mut big, now, false),
             OutboundNatAction::Drop
         );
         // Oversized IPv6 packet to multicast dst must also be dropped (RFC 4443 §2.4(e.3))
@@ -1562,7 +1582,7 @@ mod tests {
         big6[8..24].copy_from_slice(&"fd00:90::10".parse::<Ipv6Addr>().unwrap().octets());
         big6[24..40].copy_from_slice(&"ff02::1".parse::<Ipv6Addr>().unwrap().octets());
         assert_eq!(
-            nat.translate_outbound(&mut big6, now),
+            nat.translate_outbound(&mut big6, now, false),
             OutboundNatAction::Drop
         );
 
@@ -1579,7 +1599,7 @@ mod tests {
         udp6[44..46].copy_from_slice(&12u16.to_be_bytes());
         udp6[46..48].fill(0); // invalid zero checksum
         assert_eq!(
-            nat.translate_outbound(&mut udp6, now),
+            nat.translate_outbound(&mut udp6, now, false),
             OutboundNatAction::Drop
         );
 
@@ -1588,14 +1608,14 @@ mod tests {
         let remote_ip = Ipv4Addr::new(1, 1, 1, 1);
         let mut syn_re = make_ipv4_tcp_syn(client_ip, 60001, remote_ip, 443, 1460, false);
         assert_eq!(
-            nat.translate_outbound(&mut syn_re, now),
+            nat.translate_outbound(&mut syn_re, now, false),
             OutboundNatAction::Forward
         );
         let nat_port = u16::from_be_bytes([syn_re[20], syn_re[21]]);
         // Pure SYN on same outbound reuses the exact same nat_port
         let mut syn_retry = make_ipv4_tcp_syn(client_ip, 60001, remote_ip, 443, 1460, false);
         assert_eq!(
-            nat.translate_outbound(&mut syn_retry, now),
+            nat.translate_outbound(&mut syn_retry, now, false),
             OutboundNatAction::Forward
         );
         assert_eq!(u16::from_be_bytes([syn_retry[20], syn_retry[21]]), nat_port);

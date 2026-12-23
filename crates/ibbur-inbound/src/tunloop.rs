@@ -1327,6 +1327,100 @@ mod tests {
         (rt, fixed)
     }
 
+    struct Tunnel(Mutex<Option<tokio::sync::oneshot::Receiver<ibbur_proto::L3Channel>>>);
+
+    impl ibbur_proto::Outbound for Tunnel {
+        fn tag(&self) -> &str {
+            "tunnel"
+        }
+        fn kind(&self) -> &'static str {
+            "tunnel"
+        }
+        fn dial_tcp<'a>(&'a self, _: &'a TargetAddr) -> BoxFuture<'a, Result<ProxyStream>> {
+            Box::pin(async { anyhow::bail!("l3 only") })
+        }
+        fn supports_l3(&self) -> bool {
+            true
+        }
+        fn l3_families(&self) -> (bool, bool) {
+            (true, true)
+        }
+        fn open_l3<'a>(&'a self) -> BoxFuture<'a, Result<ibbur_proto::L3Channel>> {
+            let opened = self.0.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(opened.await?) })
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_fragments_of_a_client_pass_a_tunnel_with_a_smaller_mtu() {
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"tunnel"}],"route":{"final":"tunnel"}}"#,
+        )
+        .unwrap();
+        let (open, opened) = tokio::sync::oneshot::channel();
+        let ob: ibbur_proto::OutboundRef = Arc::new(Tunnel(Mutex::new(Some(opened))));
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_entries(vec![("tunnel".into(), ob)]),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let peer = spawn(rt, "[2001:db8::1]:443".parse().unwrap());
+        let body: Vec<u8> = (0..3000).map(|i| (i * 7) as u8).collect();
+        let datagram = |data: &[u8]| {
+            let (from, to) = peer.key;
+            crate::tun::build_ip_udp_packet(from.ip(), from.port(), to.ip(), to.port(), data)
+                .unwrap()
+        };
+        let send = |pkt: &[u8]| {
+            let pkt = [&[0u8; VNET_LEN][..], pkt].concat();
+            let w = unsafe { libc::write(peer.fd.as_raw_fd(), pkt.as_ptr().cast(), pkt.len()) };
+            assert_eq!(w as usize, pkt.len());
+        };
+        let fragments = || ibbur_outbound::frag::split(datagram(&body), 1280);
+
+        fragments().iter().for_each(|f| send(f));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let (tx, mut sent) = tokio::sync::mpsc::channel(16);
+        let (_replies, rx) = tokio::sync::mpsc::channel(1);
+        let info = ibbur_proto::L3TunnelInfo {
+            local_v4: None,
+            local_v6: Some("fd01::2".parse().unwrap()),
+            mtu: 1380,
+            nat_port_min: 40_000,
+            nat_port_max: 40_999,
+        };
+        assert!(open.send(ibbur_proto::L3Channel { info, tx, rx }).is_ok());
+        let mut join = ibbur_outbound::frag::Defrag::default();
+        for round in 0..2 {
+            if round == 1 {
+                send(&datagram(&[1; 1400]));
+                fragments().iter().for_each(|f| send(f));
+            }
+            let whole = loop {
+                let f = within(sent.recv()).await.unwrap();
+                assert!(f.len() <= 1380 && f[6] == 44);
+                if let Some(whole) = join.push(&f, Instant::now()) {
+                    break whole;
+                }
+            };
+            let nat = u16::from_be_bytes([whole[40], whole[41]]);
+            let expected = crate::tun::build_ip_udp_packet(
+                "fd01::2".parse().unwrap(),
+                nat,
+                peer.key.1.ip(),
+                443,
+                &body,
+            );
+            assert_eq!(whole, expected.unwrap());
+        }
+        let mut b = [0u8; 2048];
+        let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+        assert_eq!((n > 0, b[VNET_LEN + 6], b[VNET_LEN + 40]), (true, 58, 2));
+        let more = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+        assert!(more < 0);
+    }
+
     struct Prepared(Mutex<Option<ProxyStream>>);
 
     impl ibbur_proto::Outbound for Prepared {
@@ -2119,7 +2213,7 @@ mod tests {
         let (n, from) = within(echo.recv_from(&mut b)).await.unwrap();
         assert_eq!(&b[..n], &data[..]);
         echo.send_to(&data, from).await.unwrap();
-        let mut d = crate::frag::Defrag::default();
+        let mut d = ibbur_outbound::frag::Defrag::default();
         let joined = within(async {
             loop {
                 let mut g = peer.fd.readable().await.unwrap();

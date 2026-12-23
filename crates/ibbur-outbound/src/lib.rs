@@ -8,6 +8,7 @@ pub mod desync_v1;
 pub mod direct;
 pub mod download;
 pub mod finalmask;
+pub mod frag;
 pub mod group;
 mod hy2_cc;
 mod hy2_realm;

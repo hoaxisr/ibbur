@@ -21,6 +21,7 @@ use tokio::sync::{Mutex, oneshot};
 use ibbur_proto::{BoxFuture, L3Channel, L3TunnelInfo, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, resolve_target_with_opts};
+use crate::frag::Defrag;
 
 const MAX_STACK_TCP_FLOWS: usize = 1024;
 const MAX_STACK_UDP_PORTS: usize = 1024;
@@ -117,6 +118,7 @@ impl L3Hub {
 pub struct L3Dispatcher {
     stack_tx: mpsc::Sender<Vec<u8>>,
     hub: Option<Arc<L3Hub>>,
+    defrag: Arc<std::sync::Mutex<Defrag>>,
 }
 
 impl L3Dispatcher {
@@ -124,6 +126,7 @@ impl L3Dispatcher {
         Self {
             stack_tx,
             hub: Some(hub),
+            defrag: Arc::default(),
         }
     }
 
@@ -132,10 +135,18 @@ impl L3Dispatcher {
         Self {
             stack_tx,
             hub: None,
+            defrag: Arc::default(),
         }
     }
 
-    pub fn dispatch(&self, pkt: Vec<u8>) {
+    pub fn dispatch(&self, mut pkt: Vec<u8>) {
+        if crate::frag::is_fragment(&pkt) {
+            let mut defrag = self.defrag.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(whole) = defrag.push(&pkt, Instant::now()) else {
+                return;
+            };
+            pkt = whole;
+        }
         if let Some(hub) = &self.hub
             && hub.has_any.load(Ordering::Acquire)
             && let Some(port) = extract_inbound_l3_demux_port(&pkt)
@@ -435,6 +446,7 @@ impl VirtualIpStack {
             cmd_tx: self.cmd_tx.clone(),
             rx: Mutex::new(pkt_rx),
             ip_id: Arc::clone(&self.ip_id),
+            mtu: self.cfg.mtu,
             dial_opts,
         }))
     }
@@ -448,6 +460,7 @@ struct VirtualUdpStream {
     cmd_tx: mpsc::Sender<StackCommand>,
     rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
     ip_id: Arc<AtomicU16>,
+    mtu: usize,
     dial_opts: DialOptions,
 }
 
@@ -498,10 +511,12 @@ impl PacketStream for VirtualUdpStream {
                 }
             };
 
-            self.tx_to_tunnel
-                .send(pkt)
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel TX closed"))?;
+            for part in crate::frag::split(pkt, self.mtu) {
+                self.tx_to_tunnel
+                    .send(part)
+                    .await
+                    .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "tunnel TX closed"))?;
+            }
             Ok(data.len())
         })
     }
@@ -1465,7 +1480,6 @@ pub fn build_ipv4_udp_packet(
     pkt[0] = 0x45; // IPv4, IHL=5
     pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
     pkt[4..6].copy_from_slice(&ip_id.to_be_bytes());
-    pkt[6] = 0x40; // Don't Fragment
     pkt[8] = 64; // TTL
     pkt[9] = 17; // UDP
     pkt[12..16].copy_from_slice(&src_ip.octets());
@@ -1603,6 +1617,58 @@ mod tests {
         let (n, from6) = udp.recv_from(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"world-v6");
         assert_eq!(from6, target_v6);
+    }
+
+    #[tokio::test]
+    async fn a_udp_datagram_over_the_mtu_crosses_the_tunnel_in_fragments_both_ways() {
+        let (tx_out, mut rx_out) = mpsc::channel(32);
+        let (tx_in, rx_in) = mpsc::channel(32);
+        let cfg = VirtualIpConfig {
+            local_v4: Some((Ipv4Addr::new(10, 10, 0, 2), 32)),
+            local_v6: Some(("fd01::2".parse().unwrap(), 128)),
+            mtu: 1408,
+        };
+        let stack = VirtualIpStack::spawn(cfg, tx_out, rx_in).unwrap();
+        let disp = L3Dispatcher::standalone(tx_in);
+        let udp = stack.dial_udp(DialOptions::default()).await.unwrap();
+        let data: Vec<u8> = (0..3000).map(|i| (i * 7) as u8).collect();
+        for peer in ["1.1.1.1:53", "[2606:4700:4700::1111]:53"] {
+            let peer: SocketAddr = peer.parse().unwrap();
+            udp.send_to(&data, &TargetAddr::Ip(peer)).await.unwrap();
+            let mut join = Defrag::default();
+            let mut sent = None;
+            for i in 0..3 {
+                let f = rx_out.recv().await.unwrap();
+                assert!(f.len() <= 1408 && crate::frag::is_fragment(&f), "{i}");
+                sent = join.push(&f, Instant::now());
+                assert_eq!(sent.is_some(), i == 2);
+            }
+            let sent = sent.unwrap();
+            let l4 = if peer.is_ipv4() { 20 } else { 40 };
+            assert_eq!(sent[l4 + 8..], data);
+            let port = u16::from_be_bytes([sent[l4], sent[l4 + 1]]);
+            let reply = match peer {
+                SocketAddr::V4(p) => {
+                    build_ipv4_udp_packet(*p.ip(), 53, [10, 10, 0, 2].into(), port, &data, 9)
+                }
+                SocketAddr::V6(p) => {
+                    let me = "fd01::2".parse().unwrap();
+                    build_ipv6_udp_packet(*p.ip(), 53, me, port, &data)
+                }
+            };
+            for f in crate::frag::split(reply.unwrap(), 1300).into_iter().rev() {
+                disp.dispatch(f);
+            }
+            let mut buf = vec![0u8; 4096];
+            let got = tokio::time::timeout(Duration::from_secs(2), udp.recv_from(&mut buf)).await;
+            let (n, from) = got.unwrap().unwrap();
+            assert_eq!(buf[..n], data);
+            assert_eq!(from, TargetAddr::Ip(peer));
+        }
+        udp.send_to(b"small", &TargetAddr::Ip("1.1.1.1:53".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(rx_out.recv().await.unwrap()[6..8], [0, 0]);
     }
 
     #[tokio::test]
@@ -2616,6 +2682,21 @@ mod tests {
         disp.dispatch(p_nat0.clone());
         assert_eq!(ch0.rx.try_recv().unwrap(), p_nat0);
         assert!(stack_rx.try_recv().is_err());
+
+        let big = build_ipv4_udp_packet(
+            Ipv4Addr::new(1, 1, 1, 1),
+            53,
+            Ipv4Addr::new(10, 0, 0, 2),
+            40_123,
+            &[7; 3000],
+            4,
+        )
+        .unwrap();
+        for f in crate::frag::split(big.clone(), 1408).into_iter().rev() {
+            disp.dispatch(f);
+        }
+        assert_eq!(ch0.rx.try_recv().unwrap(), big);
+        assert!(ch0.rx.try_recv().is_err() && stack_rx.try_recv().is_err());
 
         // IPv6 UDP packet to slot 1 NAT port 47000 -> ch1.rx
         let p_nat1 = build_ipv6_udp_packet(
