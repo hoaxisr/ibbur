@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering as AtomicOrdering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -908,6 +908,7 @@ pub(crate) fn bind_direct_udp(
         v4,
         v6,
         opts: opts.clone(),
+        resolved: Mutex::new(None),
     })
 }
 
@@ -915,6 +916,7 @@ pub(crate) struct DirectPacketStream {
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     opts: DialOptions,
+    resolved: Mutex<Option<(TargetAddr, SocketAddr)>>,
 }
 
 #[cfg(all(feature = "desync", target_os = "linux"))]
@@ -972,9 +974,19 @@ impl PacketStream for DirectPacketStream {
                     sock.send_to(data, *sa).await
                 }
                 TargetAddr::Domain(_, _) => {
-                    let addrs = resolve_target_with_opts(target, &self.opts)
-                        .await
-                        .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?;
+                    let known = self
+                        .resolved
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .filter(|(name, _)| name == target)
+                        .map(|(_, sa)| *sa);
+                    let addrs = match known {
+                        Some(sa) => vec![sa],
+                        None => resolve_target_with_opts(target, &self.opts)
+                            .await
+                            .map_err(|e| io::Error::new(io::ErrorKind::AddrNotAvailable, e))?,
+                    };
                     let mut last_err: Option<io::Error> = None;
                     for sa in addrs {
                         let sock_opt = match sa {
@@ -983,11 +995,18 @@ impl PacketStream for DirectPacketStream {
                         };
                         if let Some(sock) = sock_opt {
                             match sock.send_to(data, sa).await {
-                                Ok(n) => return Ok(n),
+                                Ok(n) => {
+                                    if known.is_none() {
+                                        *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) =
+                                            Some((target.clone(), sa));
+                                    }
+                                    return Ok(n);
+                                }
                                 Err(e) => last_err = Some(e),
                             }
                         }
                     }
+                    *self.resolved.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     Err(last_err.unwrap_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::AddrNotAvailable,
@@ -1127,5 +1146,44 @@ mod tests {
         let bad_dom = TargetAddr::Domain("nonexistent.invalid".to_string(), 53);
         let err = ps.send_to(b"q", &bad_dom).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AddrNotAvailable);
+    }
+    struct Rotating(std::sync::atomic::AtomicU8);
+
+    impl ibbur_proto::traits::DomainResolver for Rotating {
+        fn resolve_host<'a>(
+            &'a self,
+            _host: &'a str,
+            _server_tag: Option<&'a str>,
+            _strategy: Option<&'a str>,
+        ) -> BoxFuture<'a, Result<Vec<IpAddr>>> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, n + 1))]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_packets_to_one_name_keep_the_first_address() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        let slot: DomainResolverSlot = Arc::new(RwLock::new(Some(Arc::new(Rotating(0.into())))));
+        let ob = DirectOutbound::new(
+            "direct".to_string(),
+            DialOptions {
+                domain_resolver: Some(slot),
+                ..DialOptions::default()
+            },
+        );
+        let name = |h: &str| TargetAddr::Domain(h.to_string(), port);
+        let ps = ob.dial_udp(&name("a.test")).await.unwrap();
+        let mut buf = [0u8; 8];
+        for msg in [b"one", b"two"] {
+            ps.send_to(msg, &name("a.test")).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), first.recv(&mut buf)).await;
+            assert_eq!(&buf[..got.unwrap().unwrap()], msg);
+        }
+        let second = UdpSocket::bind(("127.0.0.2", port)).await.unwrap();
+        ps.send_to(b"other", &name("b.test")).await.unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(2), second.recv(&mut buf)).await;
+        assert_eq!(&buf[..got.unwrap().unwrap()], b"other");
     }
 }
