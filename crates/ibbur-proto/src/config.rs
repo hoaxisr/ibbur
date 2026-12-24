@@ -702,12 +702,44 @@ pub struct InboundConfig {
     pub strict_route: bool,
     #[serde(default)]
     pub stack: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "mark")]
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub bind_interface: Option<String>,
     #[serde(default)]
     pub external_configuration: bool,
+}
+
+pub fn parse_mark(s: &str) -> Option<u32> {
+    let s = s.to_ascii_lowercase();
+    let (digits, radix) = match s.as_bytes() {
+        [b'0', b'x', ..] => (&s[2..], 16),
+        [b'0', b'o', ..] => (&s[2..], 8),
+        [b'0', b'b', ..] => (&s[2..], 2),
+        [b'0', _, ..] => (&s[1..], 8),
+        [b'_', ..] => return None,
+        _ => (&s[..], 10),
+    };
+    if digits.contains("__") || digits.ends_with('_') || digits.contains('+') {
+        return None;
+    }
+    u32::from_str_radix(&digits.replace('_', ""), radix).ok()
+}
+
+fn mark<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Number(u32),
+        Text(String),
+    }
+    match Option::<Raw>::deserialize(d)? {
+        None => Ok(None),
+        Some(Raw::Number(n)) => Ok(Some(n)),
+        Some(Raw::Text(t)) => parse_mark(&t).map(Some).ok_or_else(|| {
+            serde::de::Error::custom(format!("strconv.ParseUint: parsing {t:?}: invalid syntax"))
+        }),
+    }
 }
 
 fn udp_timeout_compat<'de, D>(de: D) -> std::result::Result<Option<std::time::Duration>, D::Error>
@@ -819,7 +851,7 @@ pub struct OutboundConfig {
     pub server: Option<String>,
     #[serde(default, alias = "port")]
     pub server_port: Option<u16>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "mark")]
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub bind_interface: Option<String>,
@@ -1451,7 +1483,7 @@ pub struct EndpointConfig {
     pub address: StringOrVec,
     #[serde(default)]
     pub mtu: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "mark")]
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub bind_interface: Option<String>,
@@ -1860,7 +1892,7 @@ pub struct RouteConfig {
     pub final_outbound: Option<String>,
     #[serde(default)]
     pub auto_detect_interface: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "mark")]
     pub default_mark: Option<u32>,
     #[serde(default)]
     pub default_domain_resolver: Option<DomainResolverField>,
@@ -4869,6 +4901,50 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn marks_are_read_like_go_integer_literals() {
+        for (text, want) in [
+            ("0x4d", Some(77)),
+            ("0X_4D", Some(77)),
+            ("0b101", Some(5)),
+            ("0o17", Some(15)),
+            ("017", Some(15)),
+            ("0_17", Some(15)),
+            ("1_000", Some(1000)),
+            ("0", Some(0)),
+            ("4294967295", Some(u32::MAX)),
+            ("4294967296", None),
+            ("08", None),
+            ("", None),
+            ("0x", None),
+            ("_1", None),
+            ("1__0", None),
+            ("1_", None),
+            ("+1", None),
+            ("-1", None),
+            ("0x+1", None),
+        ] {
+            assert_eq!(parse_mark(text), want, "{text}");
+        }
+        let cfg = |mark: &str| {
+            serde_json::from_str::<Config>(&format!(
+                r#"{{"inbounds":[{{"type":"tproxy","tag":"i","listen_port":1,"routing_mark":{mark}}}],
+                "outbounds":[{{"type":"direct","tag":"o","routing_mark":{mark}}}],
+                "endpoints":[{{"type":"wireguard","tag":"e","routing_mark":{mark}}}],
+                "route":{{"default_mark":{mark}}}}}"#
+            ))
+        };
+        for mark in ["77", r#""0x4d""#] {
+            let c = cfg(mark).unwrap();
+            assert_eq!(c.inbounds[0].routing_mark, Some(77));
+            assert_eq!(c.outbounds[0].routing_mark, Some(77));
+            assert_eq!(c.endpoints[0].routing_mark, Some(77));
+            assert_eq!(c.route.unwrap().default_mark, Some(77));
+        }
+        assert!(cfg("null").unwrap().outbounds[0].routing_mark.is_none());
+        assert!(cfg(r#""zz""#).is_err());
     }
 }
 

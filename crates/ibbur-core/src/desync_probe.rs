@@ -98,7 +98,7 @@ fn flags(args: &[String]) -> Result<Flags> {
             "dns-server" => f.dns.push(v),
             "interface" => f.iface = Some(v),
             "routing-mark" => {
-                f.mark = Some(v.parse().map_err(|_| {
+                f.mark = Some(ibbur_proto::config::parse_mark(&v).ok_or_else(|| {
                     bad(&format!("strconv.ParseUint: parsing {v:?}: invalid syntax"))
                 })?)
             }
