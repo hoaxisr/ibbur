@@ -1347,6 +1347,11 @@ fn check_config(cfg: &Config) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn shut_down(instance: tokio::runtime::Runtime) {
+    instance.shutdown_timeout(std::time::Duration::from_secs(1));
+}
+
+#[cfg(unix)]
 fn run_with_reload(args: &[String]) -> Result<()> {
     let control = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1376,7 +1381,7 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         outbounds.save_learned();
         drop(outbounds);
         instance.block_on(ibbur_outbound::portmap::release_all());
-        instance.shutdown_timeout(std::time::Duration::from_secs(5));
+        shut_down(instance);
         save_fakeip(store.as_deref(), fakeip.as_deref());
         if let Some(cache) = dns_cache {
             cache.save();
@@ -1536,6 +1541,18 @@ fn real_main(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_task_does_not_outlast_the_wait_before_a_kill() {
+        let instance = tokio::runtime::Runtime::new().unwrap();
+        let (end, held) = std::sync::mpsc::channel::<()>();
+        instance.spawn_blocking(move || held.recv());
+        let start = std::time::Instant::now();
+        shut_down(instance);
+        assert!(start.elapsed() < std::time::Duration::from_millis(1500));
+        drop(end);
+    }
 
     fn fakeip_cfg(path: &std::path::Path, store: bool) -> Config {
         Config::from_json_str(&format!(
