@@ -4,7 +4,7 @@ use ibbur_desync::v2::adaptive::{Dest, Learner, Outcome, destination_keys};
 use ibbur_desync::v2::gojson::to_compact;
 use ibbur_desync::v2::snapshot::{Snapshot, control_keys, go_time, partition};
 use ibbur_desync::v2::{decode_strategy, options};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn reference() -> Value {
     serde_json::from_str(include_str!("data/desync2_stats.json")).unwrap()
@@ -296,4 +296,158 @@ fn an_all_numeric_name_is_not_a_host() {
         Err("host must be a hostname or IP with an optional port".into())
     );
     assert!(control_keys("123.a56", 0).is_ok());
+}
+
+fn unpack(bytes: &[u8]) -> (String, Value) {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let (generation, lines) = text.split_once('\n').unwrap();
+    let entries = lines.lines().map(|l| {
+        let (k, v): (String, Value) = serde_json::from_str(l).unwrap();
+        (k, v)
+    });
+    (
+        generation.into(),
+        entries.collect::<serde_json::Map<_, _>>().into(),
+    )
+}
+
+fn pack(generation: &str, entries: &Value) -> Vec<u8> {
+    let mut out = format!("{generation}\n");
+    for entry in entries.as_object().unwrap() {
+        out += &format!("{}\n", json!(entry));
+    }
+    out.into_bytes()
+}
+
+fn entries(l: &Learner, now: SystemTime) -> Value {
+    let s = l.stats("p".into(), now).to_json();
+    let mut v: Value = serde_json::from_str(&to_compact(&s)).unwrap();
+    v["entries"].take()
+}
+
+#[test]
+fn a_restored_learner_knows_what_the_old_one_knew() {
+    let (a, u, k) = learned();
+    let now = SystemTime::now();
+    let pinned = control_keys("pinned.org", 0).unwrap();
+    a.control(&pinned[0], "pin", &a.ids[2], now).unwrap();
+    a.relearn_attempt("cursor", 1, now);
+    a.interface_updated();
+    a.interface_updated();
+    let o = opts(CFG);
+    for (old, new) in [(&a, Learner::new(&o)), (&u, Learner::new_udp(&o))] {
+        new.interface_updated();
+        new.restore(&old.learned(now).unwrap(), now);
+        let want = entries(old, now);
+        assert!(want.as_object().unwrap().len() >= 3);
+        assert_eq!(entries(&new, now), want);
+        assert_eq!(new.route_generation(), old.route_generation() + 1);
+        assert_eq!(new.ranked(&k, 3, now), old.ranked(&k, 3, now));
+    }
+    let new = Learner::new(&o);
+    assert!(new.learned(now).is_none());
+    new.interface_updated();
+    assert_eq!(new.learned(now).unwrap(), b"1\n");
+}
+
+#[test]
+fn only_usable_entries_are_restored() {
+    let o = opts(CFG);
+    let l = Learner::new(&o);
+    let now = SystemTime::now();
+    l.record(
+        &["k".into()],
+        &l.ids[0],
+        "r",
+        Outcome::Verified,
+        Duration::ZERO,
+        now,
+    );
+    let (_, good) = unpack(&l.learned(now).unwrap());
+    let entry = &good["k"];
+    let score = &entry["strategies"][&l.ids[0]];
+    let secs = entry["updated"]["secs_since_epoch"].as_u64().unwrap();
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut v = good.clone();
+        change(&mut v["k"]);
+        let l = Learner::new(&o);
+        l.restore(&pack("0", &v), now);
+        entries(&l, now)
+    };
+    let at = |s: u64| {
+        with(&|e| e["updated"] = json!({"secs_since_epoch": s, "nanos_since_epoch": 0}))
+            .as_object()
+            .unwrap()
+            .len()
+    };
+    assert_eq!(at(secs - 23 * 3600), 1);
+    assert_eq!(at(secs - 25 * 3600), 0);
+    assert_eq!(at(secs + 60), 0);
+    assert_eq!(
+        with(&|e| e["strategies"] = json!({"v2:gone": score})),
+        json!({})
+    );
+    let mixed = with(&|e| e["strategies"]["v2:gone"] = score.clone());
+    assert_eq!(mixed["k"]["strategies"].as_object().unwrap().len(), 1);
+    let pin = |id: &str| with(&|e| e["pinned"] = json!(id))["k"]["pinned"].clone();
+    assert_eq!(pin("v2:gone"), Value::Null);
+    assert_eq!(pin(&l.ids[1]), json!(l.ids[1]));
+    let cursor = |n: usize| with(&|e| e["relearn_next"] = json!(n))["k"]["relearn_next"].clone();
+    assert_eq!(cursor(l.ids.len()), Value::Null);
+    assert_eq!(cursor(l.ids.len() - 1), json!(l.ids.len() - 1));
+    let many = with(&|e| {
+        for i in 0..544 {
+            e["strategies"][format!("v2:{i}")] = score.clone();
+        }
+    });
+    assert_eq!(many, json!({}));
+    let most = with(&|e| {
+        for i in 0..543 {
+            e["strategies"][format!("v2:{i}")] = score.clone();
+        }
+    });
+    assert_eq!(most.as_object().unwrap().len(), 1);
+    let l = Learner::new(&o);
+    for bad in ["", "x", "-1\n", "1\n[\"k\",1]\n[", "1\n\n{}\n"] {
+        l.restore(bad.as_bytes(), now);
+        assert_eq!(entries(&l, now), json!({}), "{bad}");
+    }
+    let mut torn = b"0\n[\"torn\",{\"upd\n".to_vec();
+    torn.extend_from_slice(&pack("0", &good)[2..]);
+    l.restore(&torn, now);
+    assert_eq!(entries(&l, now).as_object().unwrap().len(), 1);
+}
+
+#[test]
+fn a_full_learner_saves_its_newest_entries_within_a_megabyte() {
+    let o = opts(CFG);
+    let l = Learner::new(&o);
+    let t0 = SystemTime::now() - Duration::from_secs(2000);
+    let at = |i: u64| t0 + Duration::from_secs(i);
+    let reason = "r".repeat(2000);
+    for i in 0..1000 {
+        let key = [format!("k{i}")];
+        l.record(
+            &key,
+            &l.ids[0],
+            &reason,
+            Outcome::Verified,
+            Duration::ZERO,
+            at(i),
+        );
+    }
+    let saved = l.learned(at(1000)).unwrap();
+    assert!(
+        (1_045_000..=1 << 20).contains(&saved.len()),
+        "{}",
+        saved.len()
+    );
+    let new = Learner::new(&o);
+    new.restore(&saved, at(1000));
+    let kept = entries(&new, at(1000));
+    let kept = kept.as_object().unwrap();
+    assert!((400..520).contains(&kept.len()), "{}", kept.len());
+    for i in 1000 - kept.len()..1000 {
+        assert!(kept.contains_key(&format!("k{i}")), "{i}");
+    }
 }

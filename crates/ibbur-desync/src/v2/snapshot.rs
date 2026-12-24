@@ -62,9 +62,9 @@ fn diagnostics_json(s: &Score, out: &mut Vec<(String, J)>) {
     out.push((
         "diagnostics".into(),
         J::Obj(vec![
-            ("phase".into(), J::str(d.phase)),
-            ("cause".into(), J::str(d.cause)),
-            ("outcome".into(), J::str(d.outcome)),
+            ("phase".into(), J::str(&d.phase)),
+            ("cause".into(), J::str(&d.cause)),
+            ("outcome".into(), J::str(&d.outcome)),
             ("counts".into(), J::Obj(counts)),
         ]),
     ));

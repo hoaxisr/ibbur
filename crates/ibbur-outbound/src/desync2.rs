@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -85,6 +85,14 @@ impl Desync2Outbound {
 }
 
 impl Desync2Outbound {
+    fn learners(&self) -> impl Iterator<Item = (String, &Arc<Learning>)> {
+        let p = snapshot::partition(&self.tag, &self.opts);
+        let tcp = self.learner.iter().map(|l| ("", l));
+        let udp = self.udp.iter().map(|l| ("udp:", l));
+        tcp.chain(udp)
+            .map(move |(net, l)| (format!("desync2:{net}{p}"), l))
+    }
+
     fn control(
         &self,
         action: &str,
@@ -173,6 +181,22 @@ impl Outbound for Desync2Outbound {
         network: &str,
     ) -> Option<std::result::Result<(), String>> {
         Some(self.control(action, host, strategy, network))
+    }
+
+    fn learned(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        let now = std::time::SystemTime::now();
+        self.learners()
+            .map(|(key, l)| (key, l.learner.learned(now)))
+            .collect()
+    }
+
+    fn restore_learned(&self, saved: &BTreeMap<String, Vec<u8>>) {
+        let now = std::time::SystemTime::now();
+        for (key, l) in self.learners() {
+            if let Some(state) = saved.get(&key) {
+                l.learner.restore(state, now);
+            }
+        }
     }
 
     fn on_network_change(&self) {

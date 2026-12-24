@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -251,6 +252,12 @@ pub trait Outbound: Send + Sync {
     }
 
     fn desync2_clear(&self) {}
+
+    fn learned(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        Vec::new()
+    }
+
+    fn restore_learned(&self, _saved: &BTreeMap<String, Vec<u8>>) {}
 
     fn desync2_control(
         &self,

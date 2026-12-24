@@ -1,8 +1,12 @@
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::gojson::{J, to_compact};
@@ -16,11 +20,11 @@ pub enum Outcome {
     Suspected,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostics {
-    pub phase: &'static str,
-    pub cause: &'static str,
-    pub outcome: &'static str,
+    pub phase: Cow<'static, str>,
+    pub cause: Cow<'static, str>,
+    pub outcome: Cow<'static, str>,
     pub counts: [u64; 10],
 }
 
@@ -87,25 +91,27 @@ pub fn observation_class(reason: &str) -> (&'static str, &'static str) {
 
 fn update_diagnostics(s: &mut Score, reason: &str, outcome: Outcome) {
     let mut d = s.diagnostics.take().unwrap_or_default();
-    (d.phase, d.cause) = observation_class(reason);
-    match outcome {
-        Outcome::Verified => (d.outcome, d.cause) = ("verified", "verified_transfer"),
-        Outcome::Handshake => (d.outcome, d.cause) = ("observed", "unverified_response"),
-        Outcome::Suspected => d.outcome = "suspected",
-        Outcome::Failure => d.outcome = "failure",
-    }
+    let (phase, cause) = observation_class(reason);
+    let (outcome_name, cause) = match outcome {
+        Outcome::Verified => ("verified", "verified_transfer"),
+        Outcome::Handshake => ("observed", "unverified_response"),
+        Outcome::Suspected => ("suspected", cause),
+        Outcome::Failure => ("failure", cause),
+    };
+    (d.phase, d.cause, d.outcome) = (phase.into(), cause.into(), outcome_name.into());
     if matches!(outcome, Outcome::Failure | Outcome::Suspected) {
         let i = DIAGNOSTIC_COUNTS
             .iter()
-            .position(|c| *c == d.cause)
+            .position(|c| *c == cause)
             .unwrap_or(9);
         d.counts[i] += 1;
     }
     s.diagnostics = Some(d);
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Score {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Diagnostics>,
     pub success: u64,
     pub failure: u64,
@@ -115,13 +121,21 @@ pub struct Score {
     pub verified: u64,
     pub suspected: u64,
     pub consecutive_failures: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub banned_until: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_failure: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_success: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quic: Option<Box<Score>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stun: Option<Box<Score>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub discord: Option<Box<Score>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quic_last_failure: Option<SystemTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quic_last_success: Option<SystemTime>,
 }
 
@@ -183,7 +197,7 @@ impl Score {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub updated: SystemTime,
     pub strategies: HashMap<String, Score>,
@@ -191,6 +205,43 @@ pub struct Entry {
     pub pinned: String,
     pub relearn_next: usize,
 }
+
+pub const MAX_LEARNED: usize = 1 << 20;
+
+pub(crate) fn encode_learned<E: Serialize>(
+    route_generation: u64,
+    entries: &HashMap<String, E>,
+    updated: impl Fn(&E) -> SystemTime,
+) -> Option<Vec<u8>> {
+    if route_generation == 0 && entries.is_empty() {
+        return None;
+    }
+    let mut order: Vec<(&String, &E)> = entries.iter().collect();
+    order.sort_by_key(|(key, e)| (Reverse(updated(e)), *key));
+    let mut out = format!("{route_generation}\n").into_bytes();
+    for entry in order {
+        let Ok(line) = serde_json::to_vec(&entry) else {
+            continue;
+        };
+        if out.len() + line.len() >= MAX_LEARNED {
+            break;
+        }
+        out.extend_from_slice(&line);
+        out.push(b'\n');
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_learned<'a, E: DeserializeOwned + 'a>(
+    bytes: &'a [u8],
+) -> Option<(u64, impl Iterator<Item = (String, E)> + 'a)> {
+    let mut lines = bytes.split(|b| *b == b'\n');
+    let route_generation = serde_json::from_slice(lines.next()?).ok()?;
+    let entries = lines.filter_map(|line| serde_json::from_slice(line).ok());
+    Some((route_generation, entries))
+}
+
+pub const MAX_STRATEGIES: usize = 544;
 
 #[derive(Debug, Default)]
 pub struct State {
@@ -701,6 +752,37 @@ impl Learner {
             };
             s.entries.remove(&oldest);
         }
+    }
+
+    pub fn learned(&self, now: SystemTime) -> Option<Vec<u8>> {
+        let mut s = self.lock();
+        self.prune(&mut s, now);
+        encode_learned(s.route_generation, &s.entries, |e| e.updated)
+    }
+
+    pub fn restore(&self, learned: &[u8], now: SystemTime) {
+        let Some((route_generation, entries)) = decode_learned::<Entry>(learned) else {
+            return;
+        };
+        let known: HashSet<&String> = self.ids.iter().collect();
+        let mut s = self.lock();
+        s.route_generation = s.route_generation.wrapping_add(route_generation);
+        for (key, mut e) in entries {
+            if e.updated > now || e.strategies.len() > MAX_STRATEGIES {
+                continue;
+            }
+            if !known.contains(&e.pinned) {
+                e.pinned.clear();
+            }
+            e.strategies.retain(|id, _| known.contains(id));
+            if e.relearn_next >= self.ids.len() {
+                e.relearn_next = 0;
+            }
+            if !e.strategies.is_empty() || e.relearn_next != 0 {
+                s.entries.insert(key, e);
+            }
+        }
+        self.prune(&mut s, now);
     }
 
     pub fn acquire(&self, key: &str) -> bool {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
@@ -52,6 +53,10 @@ impl DesyncV1Outbound {
             learning,
         }
     }
+}
+
+fn saved_key(l: &Learner) -> String {
+    format!("desync_v1:{}", l.partition)
 }
 
 fn setopt(fd: RawFd, level: libc::c_int, name: libc::c_int, v: libc::c_int) -> io::Result<()> {
@@ -353,6 +358,22 @@ impl Outbound for DesyncV1Outbound {
     fn desync_clear(&self) {
         if let Some(l) = &self.learning {
             l.learner.clear();
+        }
+    }
+
+    fn learned(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        let now = std::time::SystemTime::now();
+        self.learning
+            .iter()
+            .map(|l| (saved_key(&l.learner), l.learner.learned(now)))
+            .collect()
+    }
+
+    fn restore_learned(&self, saved: &BTreeMap<String, Vec<u8>>) {
+        if let Some(l) = &self.learning
+            && let Some(state) = saved.get(&saved_key(&l.learner))
+        {
+            l.learner.restore(state, std::time::SystemTime::now());
         }
     }
 

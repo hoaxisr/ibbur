@@ -1,19 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::catalogue;
 use super::options::{self, OPTIONS, Rec, V};
+use crate::v2::adaptive::{decode_learned, encode_learned};
 use crate::v2::gojson::{J, to_compact};
 use crate::v2::snapshot::go_time;
 
 pub use crate::v2::adaptive::{
-    Dest, destination_keys, possible_client_hello, replayable_client_hello,
+    Dest, MAX_STRATEGIES, destination_keys, possible_client_hello, replayable_client_hello,
 };
-
-pub const MAX_STRATEGIES: usize = 544;
 
 type Obj = Vec<(String, J)>;
 
@@ -212,7 +212,7 @@ pub fn partition(tag: &str, o: &Rec) -> String {
     hex::encode(&h.finalize()[..16])
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Score {
     pub success: u64,
     pub failure: u64,
@@ -220,7 +220,7 @@ pub struct Score {
     pub last_reason: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub updated: SystemTime,
     pub strategies: HashMap<String, Score>,
@@ -297,6 +297,31 @@ impl Learner {
             };
             s.entries.remove(&oldest);
         }
+    }
+
+    pub fn learned(&self, now: SystemTime) -> Option<Vec<u8>> {
+        let mut s = self.lock();
+        self.prune(&mut s, now);
+        encode_learned(s.route_generation, &s.entries, |e| e.updated)
+    }
+
+    pub fn restore(&self, learned: &[u8], now: SystemTime) {
+        let Some((route_generation, entries)) = decode_learned::<Entry>(learned) else {
+            return;
+        };
+        let known: HashSet<&String> = self.ids.iter().collect();
+        let mut s = self.lock();
+        s.route_generation = s.route_generation.wrapping_add(route_generation);
+        for (key, mut e) in entries {
+            if e.updated > now || e.strategies.len() > MAX_STRATEGIES {
+                continue;
+            }
+            e.strategies.retain(|id, _| known.contains(id));
+            if !e.strategies.is_empty() {
+                s.entries.insert(key, e);
+            }
+        }
+        self.prune(&mut s, now);
     }
 
     pub fn acquire(&self, key: &str) -> bool {

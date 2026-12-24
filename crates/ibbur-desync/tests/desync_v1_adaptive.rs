@@ -274,3 +274,82 @@ fn diagnostics_keep_newest_entries_within_budget() {
     let (small, _) = l.stats(now).diagnostic(10);
     assert!(value(&small)["entries"].as_object().unwrap().is_empty());
 }
+
+fn unpack(bytes: &[u8]) -> (String, Value) {
+    let text = std::str::from_utf8(bytes).unwrap();
+    let (generation, lines) = text.split_once('\n').unwrap();
+    let entries = lines.lines().map(|l| {
+        let (k, v): (String, Value) = serde_json::from_str(l).unwrap();
+        (k, v)
+    });
+    (
+        generation.into(),
+        entries.collect::<serde_json::Map<_, _>>().into(),
+    )
+}
+
+fn pack(generation: &str, entries: &Value) -> Vec<u8> {
+    let mut out = format!("{generation}\n");
+    for entry in entries.as_object().unwrap() {
+        out += &format!("{}\n", json!(entry));
+    }
+    out.into_bytes()
+}
+
+#[test]
+fn a_restored_learner_keeps_only_what_it_can_use() {
+    let o = decode(r#"{"preset":"auto"}"#).unwrap();
+    let now = SystemTime::now();
+    let old = Learner::new("tag", &o);
+    assert!(old.learned(now).is_none());
+    let keys = host("www.youtube.com");
+    let ms = Duration::from_millis(7);
+    old.observe(&keys, 1, "ok", true, ms, now);
+    old.observe(&keys, 0, "connect: refused", false, Duration::ZERO, now);
+    old.interface_updated();
+    let saved = old.learned(now).unwrap();
+    let restored = |v: &[u8]| {
+        let l = Learner::new("tag", &o);
+        l.interface_updated();
+        l.restore(v, now);
+        l
+    };
+    let new = restored(&saved);
+    assert_eq!(
+        snapshot(&new, now)["entries"],
+        snapshot(&old, now)["entries"]
+    );
+    assert_eq!(new.route_generation(), 2);
+    assert_eq!(rank(&new, &keys, now), rank(&old, &keys, now));
+    assert_eq!(new.ranked(&keys, 1, now), [1]);
+
+    let (_, saved) = unpack(&saved);
+    let first = &keys[0];
+    let secs = saved[first]["updated"]["secs_since_epoch"]
+        .as_u64()
+        .unwrap();
+    let score = &saved[first]["strategies"][&old.ids[1]];
+    let left = |change: &dyn Fn(&mut Value)| {
+        let mut v = saved.clone();
+        change(&mut v[first]);
+        snapshot(&restored(&pack("0", &v)), now)["entries"][first].clone()
+    };
+    let at = |s: u64| {
+        left(&|e| e["updated"] = json!({"secs_since_epoch": s, "nanos_since_epoch": 0})).is_null()
+    };
+    assert!(!at(secs - 23 * 3600));
+    assert!(at(secs - 25 * 3600));
+    assert!(at(secs + 60));
+    assert!(left(&|e| e["strategies"] = json!({"split:gone": score})).is_null());
+    let mixed = left(&|e| e["strategies"]["split:gone"] = score.clone());
+    assert_eq!(mixed["strategies"].as_object().unwrap().len(), 2);
+    let filled = |n: usize| {
+        left(&|e| {
+            for i in 0..n {
+                e["strategies"][format!("split:{i}")] = score.clone();
+            }
+        })
+    };
+    assert!(!filled(542).is_null());
+    assert!(filled(543).is_null());
+}

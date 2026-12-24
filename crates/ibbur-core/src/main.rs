@@ -1127,7 +1127,7 @@ async fn start_instance(
     cfg: Config,
     fakeip: Option<Arc<FakeIpPool>>,
     fakeip_store: Option<Arc<ibbur_proto::cache_file::CacheFile>>,
-) -> Result<Option<Arc<DnsCache>>> {
+) -> Result<(Arc<OutboundRegistry>, Option<Arc<DnsCache>>)> {
     let logger = start_logger(&cfg.log.clone().unwrap_or_default());
     let (router, outbounds, dns) =
         create(&cfg, fakeip.clone()).map_err(|e| anyhow::anyhow!("create service: {e:#}"))?;
@@ -1140,6 +1140,7 @@ async fn start_instance(
         "MISSING_DOMAIN_RESOLVER",
     ))?;
     cfg.check_start()?;
+    outbounds.restore_learned();
     let stats = outbounds.stats();
 
     let mut bg_tasks = Vec::new();
@@ -1283,7 +1284,7 @@ async fn start_instance(
     );
 
     drop((inbound_handles, bg_tasks));
-    Ok(dns_cache)
+    Ok((outbounds, dns_cache))
 }
 
 enum RunSignal {
@@ -1359,7 +1360,8 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         let fakeip = build_fakeip_pool(&cfg)?;
         let store = fakeip_store(&cfg);
         load_fakeip(store.as_deref(), fakeip.as_deref());
-        let dns_cache = instance.block_on(start_instance(cfg, fakeip.clone(), store.clone()))?;
+        let (outbounds, dns_cache) =
+            instance.block_on(start_instance(cfg, fakeip.clone(), store.clone()))?;
         let next = loop {
             match control.block_on(signals.next()) {
                 RunSignal::Stop => break None,
@@ -1371,6 +1373,8 @@ fn run_with_reload(args: &[String]) -> Result<()> {
                 }
             }
         };
+        outbounds.save_learned();
+        drop(outbounds);
         instance.block_on(ibbur_outbound::portmap::release_all());
         instance.shutdown_timeout(std::time::Duration::from_secs(5));
         save_fakeip(store.as_deref(), fakeip.as_deref());

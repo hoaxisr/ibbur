@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -46,15 +47,42 @@ impl CacheFile {
     }
 
     fn update(&self, bucket: &str, key: &str, value: Option<&[u8]>) -> io::Result<()> {
+        self.edit(|recs| {
+            let before = recs.len();
+            recs.retain(|(b, k, _)| !(b == bucket && k == key));
+            let removed = recs.len() != before;
+            if let Some(v) = value {
+                recs.push((bucket.to_string(), key.to_string(), v.to_vec()));
+            }
+            removed || value.is_some()
+        })
+    }
+
+    pub fn bucket(&self, bucket: &str) -> BTreeMap<String, Vec<u8>> {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        take_bucket(&mut self.load(), bucket)
+    }
+
+    pub fn edit_bucket(
+        &self,
+        bucket: &str,
+        change: impl FnOnce(&mut BTreeMap<String, Vec<u8>>),
+    ) -> io::Result<()> {
+        self.edit(|recs| {
+            let mut values = take_bucket(recs, bucket);
+            let had = !values.is_empty();
+            change(&mut values);
+            let write = had || !values.is_empty();
+            recs.extend(values.into_iter().map(|(k, v)| (bucket.to_string(), k, v)));
+            write
+        })
+    }
+
+    fn edit(&self, change: impl FnOnce(&mut Records) -> bool) -> io::Result<()> {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut recs = self.load();
-        let before = recs.len();
-        recs.retain(|(b, k, _)| !(b == bucket && k == key));
-        if value.is_none() && recs.len() == before {
+        if !change(&mut recs) {
             return Ok(());
-        }
-        if let Some(v) = value {
-            recs.push((bucket.to_string(), key.to_string(), v.to_vec()));
         }
         let mut out = MAGIC.to_vec();
         for (b, k, v) in &recs {
@@ -78,6 +106,14 @@ impl CacheFile {
             .and_then(|b| parse(&b))
             .unwrap_or_default()
     }
+}
+
+fn take_bucket(recs: &mut Records, bucket: &str) -> BTreeMap<String, Vec<u8>> {
+    let (mine, rest): (Records, Records) = std::mem::take(recs)
+        .into_iter()
+        .partition(|(b, _, _)| b == bucket);
+    *recs = rest;
+    mine.into_iter().map(|(_, k, v)| (k, v)).collect()
 }
 
 fn parse(bytes: &[u8]) -> Option<Records> {
@@ -162,6 +198,29 @@ mod tests {
                 assert!(c.get("b", &format!("{t}-{i}")).is_some(), "{t}-{i}");
             }
         }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn editing_a_bucket_leaves_the_others_alone() {
+        let p = tmp("bucket");
+        let c = CacheFile::new(&p);
+        c.edit_bucket("b", |_| ()).unwrap();
+        assert!(!p.exists());
+        c.put("a", "k", b"other").unwrap();
+        c.edit_bucket("b", |v| {
+            v.insert("one".into(), b"1".to_vec());
+            v.insert("two".into(), b"2".to_vec());
+        })
+        .unwrap();
+        c.edit_bucket("b", |v| {
+            assert_eq!(v.remove("one"), Some(b"1".to_vec()));
+        })
+        .unwrap();
+        assert_eq!(c.bucket("b"), [("two".into(), b"2".to_vec())].into());
+        c.edit_bucket("b", |v| v.clear()).unwrap();
+        assert!(c.bucket("b").is_empty());
+        assert_eq!(c.get("a", "k"), Some(b"other".to_vec()));
         let _ = std::fs::remove_file(&p);
     }
 

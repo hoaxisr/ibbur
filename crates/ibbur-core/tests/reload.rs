@@ -219,3 +219,58 @@ fn sighup_keeps_the_stored_dns_answers() {
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
+
+#[cfg(feature = "desync")]
+fn http(port: u16, method: &str, path: &str, body: &str) -> serde_json::Value {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        c,
+        "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut s = String::new();
+    c.read_to_string(&mut s).unwrap();
+    let (_, body) = s.split_once("\r\n\r\n").unwrap();
+    serde_json::from_str(body).unwrap_or_default()
+}
+
+#[cfg(feature = "desync")]
+#[test]
+fn sighup_keeps_what_desync_learned() {
+    let (a, b, c) = (free_port(), free_port(), free_port());
+    let core = start("desync", a);
+    let config = |api: u16| {
+        serde_json::json!({
+            "outbounds": [{"type": "desync2", "tag": "d", "preset": "split", "auto_tune": true}],
+            "experimental": {
+                "clash_api": {"external_controller": format!("127.0.0.1:{api}")},
+                "cache_file": {"enabled": true, "path": core.dir.join("cache.db")}
+            }
+        })
+        .to_string()
+    };
+    let reload = |api: u16| {
+        write_config(&core, &config(api));
+        signal(&core, "-HUP");
+        assert!(wait_until(|| listening(api)), "{api} never opened");
+        http(api, "GET", "/desync2", "")["outbounds"]["d"].clone()
+    };
+    let fresh = reload(b);
+    assert_eq!(fresh["entry_count"], 0);
+    let id = fresh["candidates"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    let pin = serde_json::json!({"outbound": "d", "host": "example.com", "strategy": id});
+    http(b, "POST", "/desync2/pin", &pin.to_string());
+    let kept = reload(c);
+    assert_eq!(kept["entry_count"], 1);
+    assert_eq!(
+        kept["entries"]["host:example.com:443|route:0"]["pinned"],
+        id.as_str()
+    );
+}

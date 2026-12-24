@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -73,6 +73,50 @@ pub struct OutboundRegistry {
 }
 
 const SELECTED_BUCKET: &str = "selected";
+const LEARNED_BUCKET: &str = "desync";
+const LEARNED_KEEP: u64 = 7 * 24 * 3600;
+const LEARNED_MAX: usize = 128;
+const LEARNED_BYTES: usize = 4 << 20;
+
+fn saved_at(record: &[u8]) -> u64 {
+    let stamp = record.first_chunk().copied();
+    stamp.map_or(0, u64::from_be_bytes)
+}
+
+fn update_learned(
+    saved: &mut BTreeMap<String, Vec<u8>>,
+    fresh: Vec<(String, Option<Vec<u8>>)>,
+    now: u64,
+) {
+    for (key, _) in &fresh {
+        saved.remove(key);
+    }
+    saved.retain(|_, r| now.saturating_sub(saved_at(r)) < LEARNED_KEEP);
+    let live = fresh.into_iter().filter_map(|(k, state)| Some((k, state?)));
+    let mut live: Vec<_> = live.collect();
+    live.sort_by_key(|(_, state)| state.len());
+    let mut room = LEARNED_BYTES;
+    for i in 0..live.len() {
+        let share = room / (live.len() - i);
+        let state = &mut live[i].1;
+        state.splice(..0, now.to_be_bytes());
+        if state.len() > share {
+            let line = state[..share].iter().rposition(|b| *b == b'\n');
+            state.truncate(line.map_or(0, |end| end + 1));
+        }
+        room -= state.len();
+    }
+    while saved.len() + live.len() > LEARNED_MAX
+        || saved.values().map(Vec::len).sum::<usize>() > room
+    {
+        let oldest = saved.iter().min_by_key(|(_, r)| saved_at(r));
+        let Some(key) = oldest.map(|(k, _)| k.clone()) else {
+            break;
+        };
+        saved.remove(&key);
+    }
+    saved.extend(live);
+}
 
 impl Drop for OutboundRegistry {
     fn drop(&mut self) {
@@ -521,6 +565,49 @@ impl OutboundRegistry {
             .collect()
     }
 
+    fn desync_outbounds(&self) -> Vec<OutboundRef> {
+        let map = self.map.read().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter(|ob| ob.is_desync() || ob.is_desync2())
+            .cloned()
+            .collect()
+    }
+
+    pub fn restore_learned(&self) {
+        let outbounds = self.desync_outbounds();
+        if let Some(cache) = &self.cache
+            && !outbounds.is_empty()
+        {
+            let mut saved = cache.bucket(LEARNED_BUCKET);
+            for record in saved.values_mut() {
+                record.drain(..record.len().min(8));
+            }
+            for ob in outbounds {
+                ob.restore_learned(&saved);
+            }
+        }
+    }
+
+    pub fn save_learned(&self) {
+        let Some(cache) = &self.cache else {
+            return;
+        };
+        let outbounds = self.desync_outbounds();
+        let fresh: Vec<_> = outbounds.iter().flat_map(|ob| ob.learned()).collect();
+        if fresh.is_empty() {
+            return;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let done = cache.edit_bucket(LEARNED_BUCKET, |saved| {
+            update_learned(saved, fresh, now.as_secs());
+        });
+        if let Err(e) = done {
+            log::error!("flush desync cache: {e}");
+        }
+    }
+
     pub fn desync2_stats(&self, tag: Option<&str>, clear: bool) -> Option<String> {
         self.desync_family(
             "desync2",
@@ -580,6 +667,9 @@ impl OutboundRegistry {
                 remaining -= size + key.len() + 2;
                 parts.push((key, json));
             }
+        }
+        if clear && found {
+            self.save_learned();
         }
         if tag.is_some() && !found {
             return None;
@@ -1329,6 +1419,143 @@ mod tests {
         let reg = OutboundRegistry::from_config(&cfg(true)).unwrap();
         assert_eq!(selected(&reg).as_deref(), Some("a"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(feature = "desync", target_os = "linux"))]
+    #[test]
+    fn desync_learning_lives_in_the_cache_file_until_cleared_or_a_week_old() {
+        let dir = std::env::temp_dir().join(format!("ibbur-learned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = CacheFile::new(dir.join("cache.db"));
+        let registry = |preset: &str| {
+            let cfg = serde_json::json!({
+                "outbounds": [
+                    {"type": "desync2", "tag": "d", "desync2": {"preset": preset, "auto_tune": true}},
+                    {"type": "desync", "tag": "one", "desync": {"preset": "auto"}},
+                    {"type": "direct", "tag": "direct"}
+                ],
+                "experimental": {"cache_file": {"enabled": true, "path": dir.join("cache.db")}}
+            });
+            let reg = OutboundRegistry::from_config(&serde_json::from_value(cfg).unwrap()).unwrap();
+            reg.restore_learned();
+            reg
+        };
+        let stats = |reg: &OutboundRegistry| -> serde_json::Value {
+            let all: serde_json::Value =
+                serde_json::from_str(&reg.desync2_stats(None, false).unwrap()).unwrap();
+            all["outbounds"]["d"].clone()
+        };
+        let hosts = |preset: &str| {
+            let s = stats(&registry(preset));
+            (s["entry_count"].clone(), s["udp"]["entry_count"].clone())
+        };
+        let saved = || file.bucket("desync");
+        registry("split").save_learned();
+        assert!(!dir.join("cache.db").exists());
+
+        let reg = registry("split");
+        let s = stats(&reg);
+        let id = |s: &serde_json::Value| {
+            let ids = s["candidates"].as_object().unwrap();
+            ids.keys().next().unwrap().clone()
+        };
+        let d = reg.get("d").unwrap();
+        for (host, id, net) in [
+            ("a.com", id(&s), "tcp"),
+            ("b.com", id(&s), "tcp"),
+            ("a.com", id(&s["udp"]), "udp"),
+        ] {
+            d.desync2_control("pin", host, &id, net).unwrap().unwrap();
+        }
+        reg.notify_network_change();
+        assert_eq!(stats(&reg)["entry_count"], 2);
+        assert!(!dir.join("cache.db").exists());
+        reg.save_learned();
+        assert_eq!(hosts("split"), (2.into(), 1.into()));
+        assert_eq!(hosts("tlsrec"), (0.into(), 0.into()));
+        let keys: Vec<String> = saved().into_keys().collect();
+        assert_eq!(keys.len(), 3);
+        assert!(keys[0].starts_with("desync2:") && keys[1].starts_with("desync2:udp:"));
+        assert!(keys[2].starts_with("desync_v1:"));
+        let v1: serde_json::Value =
+            serde_json::from_str(&registry("split").desync_stats(None, false).unwrap()).unwrap();
+        assert_eq!(v1["outbounds"]["one"]["route_generation"], 1);
+
+        let other = registry("tlsrec");
+        other.save_learned();
+        assert_eq!(hosts("split"), (2.into(), 1.into()));
+        reg.save_learned();
+        reg.desync2_stats(Some("d"), true);
+        let gen_only = stats(&registry("split"));
+        assert_eq!(gen_only["entry_count"], 0);
+        assert_eq!(gen_only["udp"]["entry_count"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_learning_is_dropped_by_age_count_and_size() {
+        let now = 100 * 24 * 3600;
+        let aged = |age: u64| [&(now - age).to_be_bytes()[..], b"0\n"].concat();
+        let week = 7 * 24 * 3600;
+        let mut saved: BTreeMap<String, Vec<u8>> = [
+            ("a".into(), aged(week - 1)),
+            ("b".into(), aged(week)),
+            ("c".into(), aged(5)),
+            ("cut".into(), vec![1]),
+        ]
+        .into();
+        let fresh = vec![("c".into(), None), ("d".into(), Some(b"1\n".to_vec()))];
+        update_learned(&mut saved, fresh, now);
+        assert_eq!(
+            saved,
+            [
+                ("a".into(), aged(week - 1)),
+                ("d".into(), [&now.to_be_bytes()[..], b"1\n"].concat()),
+            ]
+            .into()
+        );
+
+        let mut saved: BTreeMap<_, _> = (0..200).map(|i| (format!("{i:03}"), aged(i))).collect();
+        update_learned(&mut saved, Vec::new(), now);
+        assert_eq!(saved.len(), 128);
+        assert!(saved.contains_key("000") && !saved.contains_key("128"));
+
+        let big = |age: u64| [aged(age), vec![b'x'; (1 << 20) - 10]].concat();
+        let mut saved: BTreeMap<_, _> = (0..5).map(|i| (i.to_string(), big(i))).collect();
+        update_learned(&mut saved, Vec::new(), now);
+        assert_eq!(saved.into_keys().collect::<Vec<_>>(), ["0", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn outbounds_in_use_share_the_room_and_lose_only_their_oldest_lines() {
+        let now = 100 * 24 * 3600;
+        let line = format!("{}\n", "x".repeat(999));
+        let state = |lines: usize| Some(format!("0\n{}", line.repeat(lines)).into_bytes());
+        let removed = |stamp: u64| [&stamp.to_be_bytes()[..], b"0\n"].concat();
+        let mut saved: BTreeMap<String, Vec<u8>> = [
+            ("ahead".into(), removed(now + 999)),
+            ("c".into(), removed(now)),
+        ]
+        .into();
+        let fresh = vec![
+            ("a".into(), state(3000)),
+            ("b".into(), state(3000)),
+            ("c".into(), state(100)),
+        ];
+        update_learned(&mut saved, fresh, now);
+        assert_eq!(saved.keys().collect::<Vec<_>>(), ["a", "ahead", "b", "c"]);
+        let lines = |key: &str| (saved[key].len() - 10) / 1000;
+        assert_eq!((lines("a"), lines("b"), lines("c")), (2047, 2047, 100));
+        for r in saved.values() {
+            assert!(r[8..].starts_with(b"0\n") && r.ends_with(b"\n"));
+        }
+        assert!(saved.values().map(Vec::len).sum::<usize>() <= 4 << 20);
+
+        let many = |n: usize| (0..n).map(|i| (format!("{i:03}"), state(1))).collect();
+        update_learned(&mut saved, many(128), now);
+        assert_eq!(saved.len(), 128);
+        assert!(saved.contains_key("000") && !saved.contains_key("ahead"));
     }
 
     #[test]
