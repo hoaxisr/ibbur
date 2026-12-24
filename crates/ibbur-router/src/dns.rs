@@ -6768,28 +6768,38 @@ mod tests {
     #[tokio::test]
     async fn a_dns_server_asks_from_its_bind_address() {
         let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = udp.local_addr().unwrap();
-        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
-        for kind in ["udp", "tcp"] {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for (kind, port) in [
+            ("udp", udp.local_addr().unwrap().port()),
+            ("tcp", tcp.local_addr().unwrap().port()),
+        ] {
             let cfg: DnsConfig = serde_json::from_value(serde_json::json!({"servers": [
-                {"type": kind, "tag": "s", "server": "127.0.0.1", "server_port": addr.port(), "inet4_bind_address": "127.0.0.9"}
+                {"type": kind, "tag": "s", "server": "127.0.0.1", "server_port": port, "inet4_bind_address": "127.0.0.9"}
             ]}))
             .unwrap();
             let srv = DnsServer::from_config(&cfg, None, None).unwrap();
-            let ask = answer_of(&srv, "a.test");
-            let mut b = [0u8; 512];
-            let peer = async {
-                if kind == "udp" {
-                    udp.recv_from(&mut b).await.unwrap().1
-                } else {
-                    tcp.accept().await.unwrap().1
-                }
-            };
-            let peer = tokio::select! {
-                p = peer => p,
-                _ = ask => panic!("{kind} answered"),
-            };
-            assert_eq!(peer.ip().to_string(), "127.0.0.9", "{kind}");
+            for internal in [false, true] {
+                let ask = async {
+                    if internal {
+                        let _ = srv.resolve_host("a.test", Some("s"), None).await;
+                    } else {
+                        answer_of(&srv, "a.test").await;
+                    }
+                };
+                let mut b = [0u8; 512];
+                let peer = async {
+                    if kind == "udp" {
+                        udp.recv_from(&mut b).await.unwrap().1
+                    } else {
+                        tcp.accept().await.unwrap().1
+                    }
+                };
+                let peer = tokio::select! {
+                    p = peer => p,
+                    () = ask => panic!("{kind} answered"),
+                };
+                assert_eq!(peer.ip().to_string(), "127.0.0.9", "{kind} {internal}");
+            }
         }
     }
 
