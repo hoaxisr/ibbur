@@ -19,6 +19,7 @@ use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, connect_udp_with_fallback, dial_tcp_stream, dial_udp_via_detour};
 use crate::multiplex::{MuxOptions, MuxPool, sing_mux_target};
+use crate::uot::UotClient;
 
 const MAX_SS_PAYLOAD: usize = 0x3FFF; // 16383 bytes (Shadowsocks AEAD spec max chunk)
 const SS2022_MAX_TIME_DIFF_SECS: u64 = 30;
@@ -83,6 +84,7 @@ pub struct ShadowsocksOutbound {
     master_key: Arc<Vec<u8>>,
     dial_opts: DialOptions,
     mux: Option<Arc<MuxPool>>,
+    uot: Option<UotClient>,
     plugin: Option<crate::sip003::Plugin>,
 }
 
@@ -124,9 +126,12 @@ impl ShadowsocksOutbound {
                 .with_context(|| format!("shadowsocks '{}'", cfg.tag))?,
             );
         }
+        s.uot = UotClient::from_config(cfg.udp_over_tcp);
         s.mux = match &cfg.multiplex {
-            Some(m) => MuxOptions::from_config(m)?.map(|o| Arc::new(MuxPool::new(o))),
-            None => None,
+            Some(m) if s.uot.is_none() => {
+                MuxOptions::from_config(m)?.map(|o| Arc::new(MuxPool::new(o)))
+            }
+            _ => None,
         };
         Ok(s)
     }
@@ -147,6 +152,7 @@ impl ShadowsocksOutbound {
             master_key,
             dial_opts,
             mux: None,
+            uot: None,
             plugin: None,
         })
     }
@@ -180,7 +186,7 @@ impl Outbound for ShadowsocksOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        if self.mux.is_some() {
+        if self.mux.is_some() || self.uot.is_some() {
             return true;
         }
         if self.cipher_kind == SsCipherKind::Blake3ChaCha20Poly1305 {
@@ -220,6 +226,9 @@ impl Outbound for ShadowsocksOutbound {
                 return mux
                     .dial_udp(target, true, || self.dial_raw_ss_tcp(&mux_dst))
                     .await;
+            }
+            if let Some(uot) = self.uot {
+                return uot.wrap(self.dial_raw_ss_tcp(&uot.destination()).await?, target);
             }
             if self.cipher_kind == SsCipherKind::Blake3ChaCha20Poly1305 {
                 anyhow::bail!(
@@ -1078,6 +1087,31 @@ mod tests {
         };
         client.abort();
         (got, port)
+    }
+
+    #[tokio::test]
+    async fn udp_over_tcp_carries_packets_over_the_stream_and_turns_multiplex_off() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let outbound = |method: &str, uot: serde_json::Value| {
+            let cfg = serde_json::json!({
+                "type": "shadowsocks", "tag": "ss", "server": "127.0.0.1",
+                "server_port": l.local_addr().unwrap().port(),
+                "method": method, "password": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "multiplex": {"enabled": true}, "udp_over_tcp": uot
+            });
+            let cfg = serde_json::from_value(cfg).unwrap();
+            ShadowsocksOutbound::from_config(&cfg, DialOptions::default()).unwrap()
+        };
+        let off = outbound("aes-128-gcm", serde_json::json!({"version": 2}));
+        assert!(off.uot.is_none() && off.mux.is_some());
+
+        let ob = outbound("2022-blake3-chacha20-poly1305", serde_json::json!(true));
+        assert!(ob.mux.is_none() && ob.supports_udp());
+        let target = TargetAddr::from_host_port("192.0.2.1", 53);
+        let udp = ob.dial_udp(&target).await.unwrap();
+        udp.send_to(b"q", &target).await.unwrap();
+        let (mut srv, _) = l.accept().await.unwrap();
+        assert!(srv.read(&mut [0u8; 512]).await.unwrap() > 32);
     }
 
     #[tokio::test]

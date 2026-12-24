@@ -21,7 +21,7 @@ use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, dial_tcp_stream, parse_duration_opt};
 use crate::transport::{StreamSecurity, StreamTransport};
-use crate::uot::{UOT_V2_MAGIC_HOST, UotV2PacketStream, encode_uot_v2_request_header};
+use crate::uot::UotClient;
 
 // ---- AnyTLS v2 wire command constants (`anytls/anytls-go`) ----
 const CMD_WASTE: u8 = 0;
@@ -438,20 +438,11 @@ impl Outbound for AnytlsOutbound {
 
     fn dial_udp<'a>(
         &'a self,
-        _target: &'a TargetAddr,
+        target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
-            let uot_target = TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0);
-            let mut stream: ProxyStream = Box::new(self.open_logical_stream(&uot_target).await?);
-            let mut req_hdr = Vec::with_capacity(8);
-            encode_uot_v2_request_header(&mut req_hdr)?;
-            tokio::time::timeout(self.dial_opts.connect_timeout, async {
-                stream.write_all(&req_hdr).await?;
-                stream.flush().await
-            })
-            .await
-            .context("anytls UoT v2 header timeout")??;
-            Ok(Box::new(UotV2PacketStream::from_stream(stream)) as Box<dyn PacketStream>)
+            let stream = self.dial_tcp(&UotClient::V2.destination()).await?;
+            UotClient::V2.wrap(stream, target)
         })
     }
 }

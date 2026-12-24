@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::Ipv6Addr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -17,7 +17,7 @@ use portable_atomic::AtomicU64;
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream as QuicRecvStream, SendStream as QuicSendStream,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 
 use ibbur_crypto::quic_crypto::new_pure_endpoint_config;
@@ -28,15 +28,12 @@ use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, TargetAddr};
 
 use crate::direct::{DialOptions, bind_udp_with_opts, dial_tcp_stream, resolve_target_with_opts};
 use crate::transport::{StreamSecurity, build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
+use crate::uot::UotClient;
 
 const NUM_FIRST_PADDINGS: usize = 8;
 const MAX_NAIVE_PAD_CHUNK: usize = 16_384;
 const H3_FRAME_DATA: u64 = 0x00;
 const H3_FRAME_HEADERS: u64 = 0x01;
-const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
-const UOT_ATYP_IPV4: u8 = 0x00;
-const UOT_ATYP_IPV6: u8 = 0x01;
-const UOT_ATYP_DOMAIN: u8 = 0x02;
 
 /// NaiveProxy outbound supporting both HTTP/2 CONNECT (TLS 1.3) and HTTP/3 CONNECT (pure-Rust QUIC),
 /// Caddy `forwardproxy` / NaiveProxy Variant1 padding negotiation, connection pooling
@@ -50,7 +47,7 @@ pub struct NaiveOutbound {
     h3_dynamic_ech: Option<(UtlsClientConfig, String)>,
     quic: bool,
     quic_congestion_control: Option<String>,
-    udp_over_tcp: bool,
+    uot: Option<UotClient>,
     auth_header: Option<String>,
     extra_headers: Vec<(HeaderName, HeaderValue)>,
     dial_opts: DialOptions,
@@ -144,7 +141,6 @@ impl NaiveOutbound {
         }
 
         let concurrency = cfg.insecure_concurrency.unwrap_or(1).clamp(1, 16) as usize;
-        let udp_over_tcp = parse_uot_enabled(&cfg.udp_over_tcp);
 
         let mut h2_pool = Vec::with_capacity(concurrency);
         let mut h3_pool = Vec::with_capacity(concurrency);
@@ -162,7 +158,7 @@ impl NaiveOutbound {
             h3_dynamic_ech,
             quic: cfg.quic,
             quic_congestion_control: cfg.quic_congestion_control.clone(),
-            udp_over_tcp,
+            uot: UotClient::from_config(cfg.udp_over_tcp),
             auth_header,
             extra_headers,
             dial_opts,
@@ -616,7 +612,7 @@ impl Outbound for NaiveOutbound {
     }
 
     fn supports_udp(&self) -> bool {
-        self.udp_over_tcp
+        self.uot.is_some()
     }
 
     fn on_network_change(&self) {
@@ -649,50 +645,17 @@ impl Outbound for NaiveOutbound {
 
     fn dial_udp<'a>(
         &'a self,
-        _target: &'a TargetAddr,
+        target: &'a TargetAddr,
     ) -> BoxFuture<'a, Result<Box<dyn PacketStream>>> {
         Box::pin(async move {
-            if !self.udp_over_tcp {
+            let Some(uot) = self.uot else {
                 bail!(
                     "naive '{}' UDP is disabled (set udp_over_tcp: true for sing-box UoT v2 server)",
                     self.tag
                 );
-            }
-            let uot_target = TargetAddr::Domain(UOT_V2_MAGIC_HOST.to_string(), 0);
-            let mut stream = if self.quic {
-                self.dial_h3(&uot_target).await?
-            } else {
-                self.dial_h2(&uot_target).await?
             };
-            // sing-box UoT v2 request header: is_connect = 0 || SocksaddrSerializer(0.0.0.0:0)
-            // Note: per SagerNet/sing/common/uot, the initial Request header uses SOCKS5 ATYP (0x01=IPv4),
-            // whereas subsequent per-packet headers use uot.AddrParser ATYP (0x00=IPv4, 0x01=IPv6, 0x02=Domain).
-            let mut req_hdr = Vec::with_capacity(8);
-            encode_uot_v2_request_header(&mut req_hdr)?;
-            tokio::time::timeout(self.dial_opts.connect_timeout, async {
-                stream.write_all(&req_hdr).await?;
-                stream.flush().await
-            })
-            .await
-            .context("naive UoT v2 request header timeout")?
-            .context("naive UoT v2 request header write failed")?;
-            let (r, w) = tokio::io::split(stream);
-            Ok(Box::new(UotV2PacketStream {
-                reader: Mutex::new(r),
-                writer: Mutex::new(w),
-            }) as Box<dyn PacketStream>)
+            uot.wrap(self.dial_tcp(&uot.destination()).await?, target)
         })
-    }
-}
-
-fn parse_uot_enabled(val: &Option<serde_json::Value>) -> bool {
-    match val {
-        Some(serde_json::Value::Bool(b)) => *b,
-        Some(serde_json::Value::Object(map)) => map
-            .get("enabled")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
-        _ => false,
     }
 }
 
@@ -1349,140 +1312,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NaivePaddedStream<S> {
     }
 }
 
-// ---- Optional sing-box UoT v2 over Naive CONNECT ----
-
-struct UotV2PacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
-    reader: Mutex<R>,
-    writer: Mutex<W>,
-}
-
-/// Encodes the sing-box UoT v2 request header (`is_connect = 0` + `SocksaddrSerializer(0.0.0.0:0)`).
-/// Upstream `SagerNet/sing/common/uot/protocol.go` uses SOCKS5 ATYPs (`0x01=IPv4`) for `Request.Destination`,
-/// distinct from `uot.AddrParser` (`0x00=IPv4`) used for per-packet headers inside `UotV2PacketStream`.
-fn encode_uot_v2_request_header(out: &mut Vec<u8>) -> io::Result<()> {
-    out.push(0x00); // is_connect = 0 (multi-destination packet mode)
-    TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).encode_socks5(out)
-}
-
-/// Encodes `TargetAddr` in sing-box `SagerNet/sing/common/uot` `AddrParser` wire format
-/// (`0x00=IPv4`, `0x01=IPv6`, `0x02=Domain`, followed by `port` in big-endian).
-fn encode_uot_addr(target: &TargetAddr, out: &mut Vec<u8>) -> io::Result<()> {
-    match target {
-        TargetAddr::Ip(SocketAddr::V4(v4)) => {
-            out.push(UOT_ATYP_IPV4);
-            out.extend_from_slice(&v4.ip().octets());
-            out.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        TargetAddr::Ip(SocketAddr::V6(v6)) => {
-            out.push(UOT_ATYP_IPV6);
-            out.extend_from_slice(&v6.ip().octets());
-            out.extend_from_slice(&v6.port().to_be_bytes());
-        }
-        TargetAddr::Domain(host, port) => {
-            let b = host.as_bytes();
-            if b.is_empty() || b.len() > 255 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "UoT v2 domain must be 1..=255 bytes",
-                ));
-            }
-            out.push(UOT_ATYP_DOMAIN);
-            out.push(b.len() as u8);
-            out.extend_from_slice(b);
-            out.extend_from_slice(&port.to_be_bytes());
-        }
-    }
-    Ok(())
-}
-
-async fn decode_uot_addr_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<TargetAddr> {
-    let mut atyp = [0u8; 1];
-    r.read_exact(&mut atyp).await?;
-    match atyp[0] {
-        UOT_ATYP_IPV4 => {
-            let mut buf = [0u8; 6];
-            r.read_exact(&mut buf).await?;
-            let ip = Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]);
-            let port = u16::from_be_bytes([buf[4], buf[5]]);
-            Ok(TargetAddr::Ip(SocketAddr::new(IpAddr::V4(ip), port)))
-        }
-        UOT_ATYP_IPV6 => {
-            let mut buf = [0u8; 18];
-            r.read_exact(&mut buf).await?;
-            let mut octets = [0u8; 16];
-            octets.copy_from_slice(&buf[..16]);
-            let port = u16::from_be_bytes([buf[16], buf[17]]);
-            Ok(TargetAddr::Ip(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::from(octets)),
-                port,
-            )))
-        }
-        UOT_ATYP_DOMAIN => {
-            let mut len_b = [0u8; 1];
-            r.read_exact(&mut len_b).await?;
-            let dlen = len_b[0] as usize;
-            let mut buf = vec![0u8; dlen + 2];
-            r.read_exact(&mut buf).await?;
-            let host = String::from_utf8(buf[..dlen].to_vec()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in UoT v2 domain")
-            })?;
-            let port = u16::from_be_bytes([buf[dlen], buf[dlen + 1]]);
-            Ok(TargetAddr::Domain(host, port))
-        }
-        other => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unsupported UoT v2 ATYP {other:#04x}"),
-        )),
-    }
-}
-
-impl<R, W> PacketStream for UotV2PacketStream<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    fn send_to<'a>(
-        &'a self,
-        data: &'a [u8],
-        target: &'a TargetAddr,
-    ) -> BoxFuture<'a, io::Result<usize>> {
-        Box::pin(async move {
-            if data.len() > u16::MAX as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "UoT v2 datagram exceeds u16::MAX",
-                ));
-            }
-            let mut pkt = Vec::with_capacity(32 + data.len());
-            encode_uot_addr(target, &mut pkt)?;
-            pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
-            pkt.extend_from_slice(data);
-            let mut w = self.writer.lock().await;
-            w.write_all(&pkt).await?;
-            w.flush().await?;
-            Ok(data.len())
-        })
-    }
-
-    fn recv_from<'a>(
-        &'a self,
-        buf: &'a mut [u8],
-    ) -> BoxFuture<'a, io::Result<(usize, TargetAddr)>> {
-        Box::pin(async move {
-            let mut r = self.reader.lock().await;
-            let addr = decode_uot_addr_async(&mut *r).await?;
-            let mut len_b = [0u8; 2];
-            r.read_exact(&mut len_b).await?;
-            let len = u16::from_be_bytes(len_b) as usize;
-            let mut pkt = vec![0u8; len];
-            r.read_exact(&mut pkt).await?;
-            let n = len.min(buf.len());
-            buf[..n].copy_from_slice(&pkt[..n]);
-            Ok((n, addr))
-        })
-    }
-}
-
 // ---- QUIC Varint & QPACK static/literal helpers for HTTP/3 CONNECT ----
 
 fn write_quic_varint(out: &mut Vec<u8>, v: u64) {
@@ -1784,8 +1613,6 @@ pub(crate) fn fuzz(d: &[u8]) -> Vec<bool> {
 
 #[cfg(fuzzing)]
 pub(crate) async fn fuzz_stream(data: &[u8]) {
-    let mut s = crate::fuzz_api::feed(data);
-    while decode_uot_addr_async(&mut s).await.is_ok() {}
     let mut pos = 0;
     while qpack_read_int(data, &mut pos, 5).is_some() {}
     let mut pos = 0;
@@ -1796,6 +1623,7 @@ pub(crate) async fn fuzz_stream(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn naive_variant1_padding_roundtrip_past_8_frames() {
@@ -1846,61 +1674,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn uot_v2_addr_and_packet_stream_matches_singbox_atyp() {
-        // Verify exact sing-box UoT v2 request header: is_connect=0 + SOCKS5 ATYP 0x01 (IPv4 0.0.0.0:0)
-        let mut req_hdr = Vec::new();
-        encode_uot_v2_request_header(&mut req_hdr).unwrap();
-        assert_eq!(req_hdr, vec![0x00, 0x01, 0, 0, 0, 0, 0, 0]);
-
-        // Verify exact sing-box UoT per-packet AddrParser ATYP bytes: 0x00=IPv4, 0x01=IPv6, 0x02=Domain
-        let v4 = TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53));
-        let mut wire_v4 = Vec::new();
-        encode_uot_addr(&v4, &mut wire_v4).unwrap();
-        assert_eq!(wire_v4, vec![0x00, 8, 8, 8, 8, 0x00, 0x35]);
-
-        let v6 = TargetAddr::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443));
-        let mut wire_v6 = Vec::new();
-        encode_uot_addr(&v6, &mut wire_v6).unwrap();
-        assert_eq!(wire_v6[0], 0x01);
-        assert_eq!(wire_v6.len(), 1 + 16 + 2);
-
-        let dom = TargetAddr::Domain("dns.google".to_string(), 53);
-        let mut wire_dom = Vec::new();
-        encode_uot_addr(&dom, &mut wire_dom).unwrap();
-        assert_eq!(wire_dom[0], 0x02);
-        assert_eq!(wire_dom[1], 10);
-        assert_eq!(&wire_dom[2..12], b"dns.google");
-
-        // Empty domain must be rejected (matches TargetAddr::encode_socks5)
-        let mut empty_wire = Vec::new();
-        assert!(encode_uot_addr(&TargetAddr::Domain(String::new(), 53), &mut empty_wire).is_err());
-
-        let (a, b) = tokio::io::duplex(4096);
-        let (ar, aw) = tokio::io::split(a);
-        let (br, bw) = tokio::io::split(b);
-        let client = UotV2PacketStream {
-            reader: Mutex::new(ar),
-            writer: Mutex::new(aw),
-        };
-        let server = UotV2PacketStream {
-            reader: Mutex::new(br),
-            writer: Mutex::new(bw),
-        };
-
-        for (target, payload) in [
-            (v4.clone(), b"v4-pkt".as_slice()),
-            (v6.clone(), b"v6-pkt".as_slice()),
-            (dom.clone(), b"dom-pkt".as_slice()),
-        ] {
-            client.send_to(payload, &target).await.unwrap();
-            let mut rbuf = [0u8; 64];
-            let (n, got_addr) = server.recv_from(&mut rbuf).await.unwrap();
-            assert_eq!(&rbuf[..n], payload);
-            assert_eq!(got_addr, target);
-        }
-    }
-
-    #[tokio::test]
     async fn naive_padded_stream_handles_zero_len_read_buf_without_eof() {
         let (mut tx, rx) = tokio::io::duplex(1024);
         let mut padded = NaivePaddedStream::new(rx, true);
@@ -1929,7 +1702,7 @@ mod tests {
             TargetAddr::Ip("1.1.1.1:443".parse().unwrap()),
             TargetAddr::Ip("[2001:4860:4860::8888]:443".parse().unwrap()),
             TargetAddr::Domain("example.com".into(), 443),
-            TargetAddr::Domain(UOT_V2_MAGIC_HOST.into(), 0),
+            UotClient::V2.destination(),
         ];
         for t in ok_targets {
             assert!(

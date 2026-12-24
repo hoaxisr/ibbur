@@ -1,52 +1,67 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+use anyhow::{Result, bail};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::sync::Mutex;
 
+use ibbur_proto::config::UdpOverTcp;
 use ibbur_proto::{BoxFuture, PacketStream, ProxyStream, TargetAddr};
 
-pub const UOT_V2_MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
+const MAGIC_HOST: &str = "sp.v2.udp-over-tcp.arpa";
+const LEGACY_MAGIC_HOST: &str = "sp.udp-over-tcp.arpa";
 const UOT_ATYP_IPV4: u8 = 0x00;
 const UOT_ATYP_IPV6: u8 = 0x01;
 const UOT_ATYP_DOMAIN: u8 = 0x02;
 
-/// Bidirectional sing-box UoT v2 (`SagerNet/sing/common/uot`) packet stream over any `AsyncRead`/`AsyncWrite`.
-pub struct UotV2PacketStream<R = ReadHalf<ProxyStream>, W = WriteHalf<ProxyStream>> {
-    reader: Mutex<R>,
-    writer: Mutex<W>,
+#[derive(Debug, Clone, Copy)]
+pub struct UotClient {
+    version: u8,
 }
 
-impl UotV2PacketStream<ReadHalf<ProxyStream>, WriteHalf<ProxyStream>> {
-    pub fn from_stream(stream: ProxyStream) -> Self {
-        let (r, w) = tokio::io::split(stream);
-        Self {
-            reader: Mutex::new(r),
-            writer: Mutex::new(w),
-        }
+impl UotClient {
+    pub const V2: Self = Self { version: 2 };
+
+    pub fn from_config(cfg: UdpOverTcp) -> Option<Self> {
+        cfg.enabled.then_some(Self {
+            version: cfg.version,
+        })
     }
-}
 
-impl<R, W> UotV2PacketStream<R, W> {
-    pub fn new(reader: R, writer: W) -> Self {
-        Self {
+    pub fn destination(self) -> TargetAddr {
+        let host = match self.version {
+            0 | 2 => MAGIC_HOST,
+            _ => LEGACY_MAGIC_HOST,
+        };
+        TargetAddr::Domain(host.to_string(), 0)
+    }
+
+    pub fn wrap(self, stream: ProxyStream, target: &TargetAddr) -> Result<Box<dyn PacketStream>> {
+        let mut request = Vec::new();
+        match self.version {
+            0 | 2 => {
+                request.push(0);
+                target.encode_socks5(&mut request)?;
+            }
+            1 => {}
+            other => bail!("unknown protocol version: {other}"),
+        }
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(Box::new(UotPacketStream {
             reader: Mutex::new(reader),
-            writer: Mutex::new(writer),
-        }
+            writer: Mutex::new((writer, request)),
+        }))
     }
 }
 
-/// Encodes the sing-box UoT v2 request header (`is_connect = 0` + `SocksaddrSerializer(0.0.0.0:0)`).
-/// Upstream `SagerNet/sing/common/uot/protocol.go` uses SOCKS5 ATYPs (`0x01=IPv4`) for `Request.Destination`,
-/// distinct from `uot.AddrParser` (`0x00=IPv4`) used for per-packet headers inside `UotV2PacketStream`.
-pub fn encode_uot_v2_request_header(out: &mut Vec<u8>) -> io::Result<()> {
-    out.push(0x00); // is_connect = 0 (multi-destination packet mode)
-    TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).encode_socks5(out)
+struct UotPacketStream {
+    reader: Mutex<ReadHalf<ProxyStream>>,
+    writer: Mutex<(WriteHalf<ProxyStream>, Vec<u8>)>,
 }
 
 /// Encodes `TargetAddr` in sing-box `SagerNet/sing/common/uot` `AddrParser` wire format
 /// (`0x00=IPv4`, `0x01=IPv6`, `0x02=Domain`, followed by `port` in big-endian).
-pub fn encode_uot_addr(target: &TargetAddr, out: &mut Vec<u8>) -> io::Result<()> {
+fn encode_uot_addr(target: &TargetAddr, out: &mut Vec<u8>) -> io::Result<()> {
     match target {
         TargetAddr::Ip(SocketAddr::V4(v4)) => {
             out.push(UOT_ATYP_IPV4);
@@ -75,7 +90,7 @@ pub fn encode_uot_addr(target: &TargetAddr, out: &mut Vec<u8>) -> io::Result<()>
     Ok(())
 }
 
-pub async fn decode_uot_addr_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<TargetAddr> {
+async fn decode_uot_addr_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Result<TargetAddr> {
     let mut atyp = [0u8; 1];
     r.read_exact(&mut atyp).await?;
     match atyp[0] {
@@ -116,11 +131,7 @@ pub async fn decode_uot_addr_async<R: AsyncRead + Unpin>(r: &mut R) -> io::Resul
     }
 }
 
-impl<R, W> PacketStream for UotV2PacketStream<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+impl PacketStream for UotPacketStream {
     fn send_to<'a>(
         &'a self,
         data: &'a [u8],
@@ -133,11 +144,14 @@ where
                     "UoT v2 datagram exceeds u16::MAX",
                 ));
             }
-            let mut pkt = Vec::with_capacity(32 + data.len());
+            let mut guard = self.writer.lock().await;
+            let (w, request) = &mut *guard;
+            let mut pkt = Vec::with_capacity(request.len() + 32 + data.len());
+            pkt.extend_from_slice(request);
             encode_uot_addr(target, &mut pkt)?;
+            request.clear();
             pkt.extend_from_slice(&(data.len() as u16).to_be_bytes());
             pkt.extend_from_slice(data);
-            let mut w = self.writer.lock().await;
             w.write_all(&pkt).await?;
             w.flush().await?;
             Ok(data.len())
@@ -165,8 +179,9 @@ where
 
 #[cfg(fuzzing)]
 pub(crate) async fn fuzz_stream(data: &[u8]) {
-    let (r, w) = tokio::io::split(crate::fuzz_api::feed(data));
-    let udp = UotV2PacketStream::new(r, w);
+    let stream = crate::fuzz_api::feed(data);
+    let target = TargetAddr::Domain("a".to_string(), 1);
+    let udp = UotClient::V2.wrap(stream, &target).unwrap();
     let mut buf = [0u8; 2048];
     while udp.recv_from(&mut buf).await.is_ok() {}
 }
@@ -174,30 +189,79 @@ pub(crate) async fn fuzz_stream(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    fn client(version: u8) -> UotClient {
+        UotClient::from_config(UdpOverTcp {
+            enabled: true,
+            version,
+        })
+        .unwrap()
+    }
 
     #[tokio::test]
-    async fn uot_v2_roundtrips_ipv4_ipv6_and_domain_packets() {
-        let (srv, cli) = tokio::io::duplex(4096);
-        let client_ps = UotV2PacketStream::from_stream(Box::new(cli));
-        let server_ps = UotV2PacketStream::from_stream(Box::new(srv));
+    async fn the_request_travels_with_the_first_packet_only() {
+        let first = TargetAddr::Ip("8.8.8.8:53".parse().unwrap());
+        let second = TargetAddr::Ip("[::1]:443".parse().unwrap());
+        let third = TargetAddr::Domain("dns.google".to_string(), 53);
+        let v2 = b"\x00\x01\x08\x08\x08\x08\x00\x35".as_slice();
+        for (version, request, host) in [
+            (0, v2, "sp.v2.udp-over-tcp.arpa"),
+            (2, v2, "sp.v2.udp-over-tcp.arpa"),
+            (1, b"".as_slice(), "sp.udp-over-tcp.arpa"),
+        ] {
+            let uot = client(version);
+            assert_eq!(uot.destination(), TargetAddr::Domain(host.to_string(), 0));
+            let (near, mut far) = tokio::io::duplex(4096);
+            let udp = uot.wrap(Box::new(near), &first).unwrap();
+            udp.send_to(b"a", &first).await.unwrap();
+            udp.send_to(b"bc", &second).await.unwrap();
+            udp.send_to(b"", &third).await.unwrap();
+            let want = [
+                request,
+                b"\x00\x08\x08\x08\x08\x00\x35\x00\x01a",
+                b"\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x01\xbb\x00\x02bc",
+                b"\x02\x0adns.google\x00\x35\x00\x00",
+            ]
+            .concat();
+            let mut wire = vec![0u8; want.len()];
+            far.read_exact(&mut wire).await.unwrap();
+            assert_eq!(wire, want, "version {version}");
 
-        let targets = [
-            TargetAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
-            TargetAddr::Ip(SocketAddr::new(
-                IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
-                53,
-            )),
-            TargetAddr::Domain("dns.google".to_string(), 53),
-        ];
-
-        for (i, t) in targets.iter().enumerate() {
-            let msg = format!("pkt-{i}");
-            client_ps.send_to(msg.as_bytes(), t).await.unwrap();
+            far.write_all(&want[request.len()..]).await.unwrap();
             let mut buf = [0u8; 64];
-            let (n, got_t) = server_ps.recv_from(&mut buf).await.unwrap();
-            assert_eq!(&buf[..n], msg.as_bytes());
-            assert_eq!(&got_t, t);
+            for (data, from) in [(&b"a"[..], &first), (b"bc", &second), (b"", &third)] {
+                let (n, got) = udp.recv_from(&mut buf).await.unwrap();
+                assert_eq!((&buf[..n], &got), (data, from));
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_packet_that_cannot_be_encoded_does_not_eat_the_request() {
+        let target = TargetAddr::Ip("8.8.8.8:53".parse().unwrap());
+        let (near, mut far) = tokio::io::duplex(4096);
+        let udp = client(2).wrap(Box::new(near), &target).unwrap();
+        let nowhere = TargetAddr::Domain(String::new(), 53);
+        assert!(udp.send_to(b"a", &nowhere).await.is_err());
+        udp.send_to(b"a", &target).await.unwrap();
+        let mut head = [0u8; 9];
+        far.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"\x00\x01\x08\x08\x08\x08\x00\x35\x00");
+    }
+
+    #[test]
+    fn an_unknown_version_fails_at_the_dial() {
+        let target = TargetAddr::Ip("8.8.8.8:53".parse().unwrap());
+        let uot = client(3);
+        assert_eq!(
+            uot.destination(),
+            TargetAddr::Domain(LEGACY_MAGIC_HOST.to_string(), 0)
+        );
+        let err = uot.wrap(Box::new(tokio::io::empty()), &target);
+        assert_eq!(
+            err.err().unwrap().to_string(),
+            "unknown protocol version: 3"
+        );
+        assert!(UotClient::from_config(UdpOverTcp::default()).is_none());
     }
 }

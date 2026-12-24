@@ -741,6 +741,37 @@ pub fn parse_mark(s: &str) -> Option<u32> {
     u32::from_str_radix(&digits.replace('_', ""), radix).ok()
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "RawUdpOverTcp")]
+pub struct UdpOverTcp {
+    pub enabled: bool,
+    pub version: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawUdpOverTcp {
+    Enabled(bool),
+    Options {
+        #[serde(default)]
+        enabled: bool,
+        #[serde(default)]
+        version: u8,
+    },
+}
+
+impl From<RawUdpOverTcp> for UdpOverTcp {
+    fn from(raw: RawUdpOverTcp) -> Self {
+        match raw {
+            RawUdpOverTcp::Enabled(enabled) => Self {
+                enabled,
+                version: 0,
+            },
+            RawUdpOverTcp::Options { enabled, version } => Self { enabled, version },
+        }
+    }
+}
+
 pub fn go_base64(s: &str) -> Result<Vec<u8>> {
     let s = s.replace(['\r', '\n'], "");
     let lenient = GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true);
@@ -910,7 +941,7 @@ pub struct OutboundConfig {
     #[serde(default)]
     pub password: Option<String>,
     #[serde(default)]
-    pub udp_over_tcp: Option<serde_json::Value>,
+    pub udp_over_tcp: UdpOverTcp,
 
     // NaiveProxy
     #[serde(default, alias = "extra-headers")]
@@ -4966,6 +4997,21 @@ mod tests {
         assert!(read(serde_json::json!("AAA")).is_err());
         assert!(read(serde_json::json!("ab:cd")).is_err());
         assert!(read(serde_json::json!("-_-_")).is_err());
+    }
+
+    #[test]
+    fn udp_over_tcp_is_a_flag_or_an_object() {
+        let read = |v: serde_json::Value| serde_json::from_value::<UdpOverTcp>(v).ok();
+        let on = |enabled, version| Some(UdpOverTcp { enabled, version });
+        assert_eq!(read(serde_json::json!(true)), on(true, 0));
+        assert_eq!(read(serde_json::json!({"version": 2})), on(false, 2));
+        assert_eq!(
+            read(serde_json::json!({"enabled": true, "version": 1})),
+            on(true, 1)
+        );
+        assert_eq!(read(serde_json::json!({"version": 256})), None);
+        assert_eq!(read(serde_json::json!({"enabled": "yes"})), None);
+        assert_eq!(read(serde_json::json!("true")), None);
     }
 
     #[test]
