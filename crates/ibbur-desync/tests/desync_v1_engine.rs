@@ -1,4 +1,5 @@
 use ibbur_desync::v1::{self, engine};
+use ibbur_desync::v2::frame::{self, Path, Seq};
 use ibbur_desync::v2::tcp::Step;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -332,4 +333,38 @@ fn segments_with_their_own_ttl_never_cover_the_flight() {
     let plan = engine::plan(&o, b, true, true, 0, &mut |_| {}).unwrap();
     assert_eq!(plan.iter().filter(|s| matches!(s, Step::Raw(_))).count(), 2);
     assert!(!plan.iter().any(|s| matches!(s, Step::Covered(_))));
+}
+
+#[test]
+fn every_segment_of_an_oob_fake_is_urgent_up_to_its_own_end() {
+    let o = v1::decode_strategy(r#"{"mode":"oob","ttl":3}"#).unwrap();
+    let plan = engine::plan(&o, HTTP.to_vec(), true, true, 0, &mut |_| {}).unwrap();
+    let fake = plan
+        .iter()
+        .find_map(|s| match s {
+            Step::Raw(p) if p.fake => Some(p),
+            _ => None,
+        })
+        .unwrap();
+    let path = Path {
+        src: "192.0.2.1:40000".parse().unwrap(),
+        dst: "192.0.2.2:80".parse().unwrap(),
+        mtu: 105,
+        hop_limit: 64,
+    };
+    let frames = frame::frames(fake, &path, &Seq::default(), &mut |_| {}, &mut || 1).unwrap();
+    let urgent: Vec<(usize, u8, usize)> = frames
+        .iter()
+        .map(|f| {
+            let data = 20 + usize::from(f[32] >> 4) * 4;
+            let pointer = u16::from_be_bytes([f[38], f[39]]);
+            (f.len() - data, f[33] & 0x20, usize::from(pointer))
+        })
+        .collect();
+    let last = fake.payload.len() % 25;
+    assert!(frames.len() > 1 && last > 0);
+    for (i, got) in urgent.iter().enumerate() {
+        let n = if i + 1 == frames.len() { last } else { 25 };
+        assert_eq!(*got, (n, 0x20, n));
+    }
 }

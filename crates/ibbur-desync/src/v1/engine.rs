@@ -768,6 +768,7 @@ pub fn plan(
         fragment: ipfrag as usize,
         window: wsize as u16,
         urgent: matches!(mode, "oob" | "disoob"),
+        urgent_each_segment: matches!(mode, "oob" | "disoob"),
         ..RawPacket::default()
     };
     let send_fake = |out: &mut Out| {

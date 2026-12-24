@@ -22,6 +22,7 @@ pub struct RawPacket {
     pub ipv6_ext: String,
     pub urgent: bool,
     pub urgent_pointer: usize,
+    pub urgent_each_segment: bool,
     pub application: bool,
     pub fake: bool,
     pub fake_length: usize,
@@ -448,7 +449,10 @@ pub fn frames(
                 payload: p.payload[off..(off + max_payload).min(p.payload.len())].to_vec(),
                 offset: p.offset + off as i64,
                 urgent: urgent > off,
-                urgent_pointer: urgent.saturating_sub(off),
+                urgent_pointer: match p.urgent_each_segment {
+                    true => 0,
+                    false => urgent.saturating_sub(off),
+                },
                 ..p.clone()
             };
             out.extend(frames(&part, path, seq, rng, next_id)?);
