@@ -9,8 +9,8 @@ use ibbur_proto::config::InboundConfig;
 use ibbur_proto::{LogId, TargetAddr};
 
 use crate::manager::{listen_addr, listen_inbound, log_started};
-use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp};
-use crate::tproxy::{UdpReply, UdpSessions, serve_udp};
+use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp, udp_nat_max};
+use crate::udp::{Share, UdpFlow, UdpInbound, UdpReply, UdpSessions, serve_udp};
 
 pub async fn run_direct_inbound(
     cfg: InboundConfig,
@@ -90,7 +90,14 @@ async fn serve_datagrams(
     rt: &Arc<InboundRuntime>,
 ) {
     let sock = Arc::new(sock);
-    let mut table = UdpSessions::new(cfg);
+    let inbound = Arc::new(UdpInbound {
+        kind: cfg.inbound_type.clone(),
+        tag: cfg.tag.clone(),
+        timeout: cfg
+            .udp_timeout
+            .unwrap_or(std::time::Duration::from_secs(300)),
+    });
+    let mut table = UdpSessions::new(udp_nat_max(cfg));
     let mut buf = vec![0u8; 65_535];
     loop {
         let (n, raw) = match sock.recv_from(&mut buf).await {
@@ -102,14 +109,21 @@ async fn serve_datagrams(
             }
         };
         let peer = normalize_sockaddr(raw);
-        let Some(session) = table.feed((peer, own), buf[..n].to_vec()) else {
+        if table.push(peer, own, &buf[..n]) {
+            continue;
+        }
+        let Some(session) = table.open(peer, own, Share::Peer, &buf[..n]) else {
             continue;
         };
         let reply = UdpReply::Listener(Arc::clone(&sock), raw);
-        let (cfg, rt) = (Arc::clone(cfg), Arc::clone(rt));
-        let target = destination(&cfg, own);
-        let serve = serve_udp(rt, cfg, peer, target, session, move || Ok(reply));
-        tokio::spawn(LogId::new().scope(serve));
+        let flow = UdpFlow {
+            peer,
+            dst: own,
+            target: destination(cfg, own),
+            to_dns: false,
+        };
+        let (rt, inbound) = (Arc::clone(rt), Arc::clone(&inbound));
+        tokio::spawn(LogId::new().scope(serve_udp(rt, inbound, flow, session, reply)));
     }
 }
 

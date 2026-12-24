@@ -43,7 +43,8 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           B=$(cargo test -q -p ibbur-inbound --no-run --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | head -1)
           for t in tun::tests::external_configuration_brings_the_tun_up_with_its_mtu_and_no_address \
-                   tproxy::tests::replies_leave_from_the_original_destination_through_an_isolated_socket; do
+                   tproxy::tests::replies_leave_from_the_original_destination_through_an_isolated_socket \
+                   tproxy::tests::each_reply_leaves_from_the_address_of_its_sender; do
             IBBUR_TUN_TESTS=1 unshare -Urn "$B" "$t" --exact | tee out.log
             grep -q "1 passed" out.log
           done

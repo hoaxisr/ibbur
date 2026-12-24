@@ -13,12 +13,10 @@ use ibbur_proto::{L3Channel, LogId, Network, OutboundRef, TargetAddr};
 use ibbur_router::{MatchContext, RouteAction, RouteDecision, RouteStep};
 
 use crate::l3_nat::{L3NatTable, OutboundNatAction};
-use crate::relay::{
-    InboundRuntime, Tracked, dial_target, log_inbound_packets, normalize_sockaddr, open_udp, track,
-    udp_dial_target,
-};
+use crate::relay::{Answers, InboundRuntime, Tracked, route_udp, track};
 #[cfg(target_os = "linux")]
 use crate::tunloop::Engine;
+use crate::udp::{Share, UdpFlow, UdpInbound, UdpReply, UdpSessions, serve_udp};
 
 pub(crate) const MAX_L3_PINNED_FLOWS: usize = 4096;
 #[cfg(target_os = "linux")]
@@ -169,14 +167,13 @@ pub(crate) async fn serve(
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     let tag = opts.tag.clone();
-    let udp_opts = opts.clone();
+    let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
+    let mut udp = UdpRelay::new(&opts, udp_tx_pkt);
     let fd = async_fd.as_raw_fd();
     let mut engine = Engine::new(fd, mtu, opts, Arc::clone(&rt));
     let engine_ready = engine.ready();
     let mut engine_tick = tokio::time::interval(crate::tunloop::TICK);
-    let mut udp_flows: HashMap<FlowKey, UdpFlowEntry> = HashMap::new();
     let mut l3_mgr = L3BypassManager::new(mtu);
-    let (udp_tx_pkt, mut udp_rx_pkt) = mpsc::channel::<Vec<u8>>(512);
     let mut pkt_buf = vec![0u8; mtu + 128];
     let mut housekeeping = tokio::time::interval(Duration::from_secs(2));
     let mut defrag = ibbur_outbound::frag::Defrag::default();
@@ -188,9 +185,7 @@ pub(crate) async fn serve(
 
         tokio::select! {
             _ = housekeeping.tick() => {
-                udp_flows.retain(|_, v| {
-                    !v.tx.is_closed()
-                });
+                udp.table.sweep();
                 l3_mgr.prune_expired(Instant::now());
             }
             _ = engine_ready.notify.notified() => engine.woken(),
@@ -238,11 +233,9 @@ pub(crate) async fn serve(
                         fd,
                         mtu,
                         &tag,
-                        &udp_opts,
                         &rt,
-                        &mut udp_flows,
+                        &mut udp,
                         &mut l3_mgr,
-                        &udp_tx_pkt,
                         &mut engine,
                     );
                 })?;
@@ -258,9 +251,28 @@ struct FlowKey {
     dst: SocketAddr,
 }
 
-struct UdpFlowEntry {
-    tx: mpsc::Sender<Vec<u8>>,
-    last_active: Instant,
+#[cfg(target_os = "linux")]
+struct UdpRelay {
+    table: UdpSessions,
+    inbound: Arc<UdpInbound>,
+    dns_hijack: Vec<IpAddr>,
+    replies: mpsc::Sender<Vec<u8>>,
+}
+
+#[cfg(target_os = "linux")]
+impl UdpRelay {
+    fn new(opts: &crate::tunloop::Opts, replies: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            table: UdpSessions::new(opts.udp_nat_max),
+            inbound: Arc::new(UdpInbound {
+                kind: "tun".into(),
+                tag: opts.tag.clone(),
+                timeout: opts.udp_timeout,
+            }),
+            dns_hijack: opts.dns_hijack.clone(),
+            replies,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -904,6 +916,37 @@ fn select_l3_bypass_leaf(
 }
 
 #[cfg(target_os = "linux")]
+enum Judged {
+    Forward(OutboundRef, RouteDecision),
+    Relay(Share),
+}
+
+#[cfg(target_os = "linux")]
+fn judge_udp(rt: &InboundRuntime, tag: &str, key: FlowKey, payload: &[u8]) -> Judged {
+    if let Some((leaf, dec)) = select_l3_bypass_leaf(rt, tag, Network::Udp, key.src.ip(), key.dst) {
+        return Judged::Forward(leaf, dec);
+    }
+    let first = [payload];
+    let target = TargetAddr::Ip(key.dst);
+    let answers = Answers::default();
+    Judged::Relay(
+        match route_udp(
+            &rt.router,
+            tag,
+            None,
+            key.src.ip(),
+            &target,
+            &first,
+            true,
+            &answers,
+        ) {
+            Ok(d) if d.action != RouteAction::Route => Share::Nothing,
+            _ => Share::of(rt, key.dst),
+        },
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn track_l3_flow(
     rt: &InboundRuntime,
     tag: &str,
@@ -934,11 +977,9 @@ fn handle_incoming_ip_packet(
     tun_fd: libc::c_int,
     mtu: usize,
     tag: &str,
-    udp_opts: &crate::tunloop::Opts,
     rt: &Arc<InboundRuntime>,
-    udp_flows: &mut HashMap<FlowKey, UdpFlowEntry>,
+    udp: &mut UdpRelay,
     l3_mgr: &mut L3BypassManager,
-    udp_tx_pkt: &mpsc::Sender<Vec<u8>>,
     engine: &mut Engine,
 ) {
     let Some(parsed) = parse_ip_packet(pkt) else {
@@ -1061,199 +1102,54 @@ fn handle_incoming_ip_packet(
                 l3_mgr.unpin(17, key);
             }
 
-            // 2. Existing L4 UDP flow
             let payload = &ip_pkt[l4 + 8..l4 + udp_len];
-            if let Some(entry) = udp_flows.get_mut(&key) {
-                if !entry.tx.is_closed() {
-                    entry.last_active = now;
-                    let _ = entry.tx.try_send(payload.to_vec());
-                    return;
-                }
-                udp_flows.remove(&key);
-            }
-
-            let to_dns = udp_opts.dns_hijack.contains(&dst_ip);
-
-            // 3. New UDP flow -> prefer direct L3-bypass when targeting WG/AWG/MASQUE (and not HijackDns/FakeIP)
-            if !to_dns
-                && let Some((leaf_ob, dec)) =
-                    select_l3_bypass_leaf(rt, tag, Network::Udp, src_ip, key.dst)
-                && l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now)
-            {
-                l3_mgr.make_room(now);
-                let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
-                let conn = track_l3_flow(rt, tag, "udp", key, &leaf_tag, &dec);
-                conn.add_upload(ip_pkt.len());
-                let idle = dec.udp_timeout.unwrap_or(udp_opts.udp_timeout);
-                l3_mgr.pinned_flows.insert(
-                    (17, key),
-                    L3PinnedFlow::new(Arc::clone(&leaf_tag), now, Some(idle), conn),
-                );
-                l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
+            if udp.table.push(key.src, key.dst, payload) {
                 return;
             }
 
-            // 4. L4 UDP relay (HijackDns, FakeIP, VLESS/Trojan/Hy2/TUIC/SS/Direct)
-            if udp_flows.len() >= udp_opts.udp_nat_max {
-                udp_flows.retain(|_, v| !v.tx.is_closed());
-            }
-            while udp_flows.len() >= udp_opts.udp_nat_max.max(1) {
-                let Some(oldest) = udp_flows
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_active)
-                    .map(|(k, _)| *k)
-                else {
-                    break;
-                };
-                udp_flows.remove(&oldest);
-            }
-
-            let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
-            let _ = tx.try_send(payload.to_vec());
-            udp_flows.insert(
-                key,
-                UdpFlowEntry {
-                    tx,
-                    last_active: now,
-                },
-            );
-
-            let rt_c = Arc::clone(rt);
-            let tag_s = tag.to_string();
-            let reply_tx = udp_tx_pkt.clone();
-            let ip_hdr_overhead = if parsed.is_v6 { 48 } else { 28 };
-            let max_udp_payload = if parsed.is_v6 {
-                mtu.min(65_535).saturating_sub(ip_hdr_overhead)
-            } else {
-                65_507
+            let to_dns = udp.dns_hijack.contains(&dst_ip);
+            let judged = match to_dns {
+                true => Judged::Relay(Share::Nothing),
+                false => judge_udp(rt, tag, key, payload),
             };
-            let inbound_idle = udp_opts.udp_timeout;
-            tokio::spawn(LogId::new().scope(async move {
-                let target = TargetAddr::Ip(key.dst);
-                if !to_dns {
-                    log_inbound_packets("tun", &tag_s, key.src, &target);
-                }
-                let mut rx = crate::relay::UdpInbox::new(rx);
-                let dec = match to_dns {
-                    true => None,
-                    false => Some(rx.route(&rt_c, &tag_s, key.src.ip(), &target).await),
-                };
-                if dec
-                    .as_ref()
-                    .is_some_and(|d| d.action == RouteAction::Reject)
+            let share = match judged {
+                Judged::Forward(leaf_ob, dec)
+                    if l3_mgr.can_use_l3(leaf_ob.as_ref(), parsed.is_v6, now) =>
                 {
-                    if !dec.is_some_and(|d| d.drop)
-                        && let Some(data) = rx.recv().await
-                        && let Some(asked) =
-                            build_ip_udp_packet(src_ip, src_port, dst_ip, dst_port, &data)
-                        && let Some(answer) = crate::l3_nat::port_unreachable(&asked)
-                    {
-                        let _ = reply_tx.send(answer).await;
-                    }
+                    l3_mgr.make_room(now);
+                    let leaf_tag: Arc<str> = Arc::from(leaf_ob.tag());
+                    let conn = track_l3_flow(rt, tag, "udp", key, &leaf_tag, &dec);
+                    conn.add_upload(ip_pkt.len());
+                    let idle = dec.udp_timeout.unwrap_or(udp.inbound.timeout);
+                    l3_mgr.pinned_flows.insert(
+                        (17, key),
+                        L3PinnedFlow::new(Arc::clone(&leaf_tag), now, Some(idle), conn),
+                    );
+                    l3_mgr.send_outbound(&leaf_tag, leaf_ob, ip_pkt.to_vec(), now, tun_fd);
                     return;
                 }
-                let Some(dec) = dec.filter(|d| d.action != RouteAction::HijackDns) else {
-                    if let Some(dns) = &rt_c.dns {
-                        while let Ok(Some(data)) =
-                            tokio::time::timeout(Duration::from_secs(10), rx.recv()).await
-                        {
-                            let answer = async {
-                                if to_dns {
-                                    log::info!(
-                                        "inbound/tun[{tag_s}]: inbound DNS packet from {}",
-                                        key.src
-                                    );
-                                }
-                                dns.handle_udp_query(&data, Some(key.src.ip())).await
-                            };
-                            let reply = match to_dns {
-                                true => LogId::new().scope(answer).await,
-                                false => answer.await,
-                            };
-                            if let Some(reply) = reply
-                                && reply.len() <= max_udp_payload
-                                && let Some(ip_pkt) =
-                                    build_ip_udp_packet(dst_ip, dst_port, src_ip, src_port, &reply)
-                                && reply_tx.send(ip_pkt).await.is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    return;
-                };
-                let dial_target = dial_target(&dec, target);
-                let Some(link) =
-                    open_udp(&rt_c, "tun", &tag_s, key.src, dial_target.clone(), &dec).await
-                else {
-                    return;
-                };
-                let dial_target = udp_dial_target(&dec, &dial_target);
-                let idle = dec.udp_timeout.unwrap_or(inbound_idle);
-                let pkt_arc = Arc::new(link);
-                let pkt_rx = Arc::clone(&pkt_arc);
-                let expected_target = dial_target.clone();
-                let (down_tx, mut down_rx) = mpsc::channel::<()>(8);
-                let mut rx_task = tokio::spawn(async move {
-                    let mut rbuf = vec![0u8; 65_535];
-                    while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
-                        // M8: Reject off-path spoofed UDP packets whose sender does not match the
-                        // flow destination before forging `(dst_ip, dst_port)` into the TUN.
-                        let sender_ok = match &expected_target {
-                            TargetAddr::Ip(exp) => match from_addr {
-                                TargetAddr::Ip(got) => {
-                                    normalize_sockaddr(got) == normalize_sockaddr(*exp)
-                                }
-                                TargetAddr::Domain(_, p) => p == exp.port(),
-                            },
-                            TargetAddr::Domain(exp_d, exp_p) => match from_addr {
-                                TargetAddr::Domain(ref got_d, p) => {
-                                    p == *exp_p && got_d.eq_ignore_ascii_case(exp_d)
-                                }
-                                TargetAddr::Ip(got) => got.port() == *exp_p,
-                            },
-                        };
-                        if !sender_ok || rn > max_udp_payload {
-                            continue;
-                        }
-                        let _ = down_tx.try_send(());
-                        if let Some(ip_pkt) =
-                            build_ip_udp_packet(dst_ip, dst_port, src_ip, src_port, &rbuf[..rn])
-                            && reply_tx.send(ip_pkt).await.is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-                // M3: Tear down immediately when either upstream RX terminates or TX fails so
-                // the TUN loop drops the dead flow and recreates it cleanly on next packet.
-                let deadline = tokio::time::sleep(idle);
-                let closed = pkt_arc.closed();
-                tokio::pin!(deadline, closed);
-                loop {
-                    tokio::select! {
-                        _ = &mut closed => break,
-                        _ = &mut rx_task => break,
-                        _ = &mut deadline => break,
-                        act = down_rx.recv() => {
-                            if act.is_none() {
-                                break;
-                            }
-                            deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                        }
-                        res = rx.recv() => {
-                            let Some(data) = res else {
-                                break;
-                            };
-                            deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                            if pkt_arc.send_to(&data, &dial_target).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                rx_task.abort();
-            }));
+                Judged::Forward(..) => Share::Peer,
+                Judged::Relay(share) => share,
+            };
+            let Some(session) = udp.table.open(key.src, key.dst, share, payload) else {
+                return;
+            };
+            let reply = UdpReply::Tun {
+                tx: udp.replies.clone(),
+                peer: key.src,
+                max: match parsed.is_v6 {
+                    true => mtu.min(65_535).saturating_sub(48),
+                    false => 65_507,
+                },
+            };
+            let flow = UdpFlow {
+                peer: key.src,
+                dst: key.dst,
+                target: TargetAddr::Ip(key.dst),
+                to_dns,
+            };
+            let (rt, inbound) = (Arc::clone(rt), Arc::clone(&udp.inbound));
+            tokio::spawn(LogId::new().scope(serve_udp(rt, inbound, flow, session, reply)));
         }
         // Native ICMPv4 Echo Request (type 8) / ICMPv6 Echo Request (type 128) via L3-bypass
         1 if !parsed.is_v6 && ip_pkt.len() >= l4 + 8 && ip_pkt[l4] == 8 => {
@@ -2086,11 +1982,9 @@ mod tests {
                 -1,
                 1400,
                 "tun-in",
-                &self.opts,
                 &self.rt,
-                &mut HashMap::new(),
+                &mut UdpRelay::new(&self.opts, udp_tx),
                 &mut self.mgr,
-                &udp_tx,
                 &mut self.engine,
             );
             let sent = self.sent.try_recv().ok()?;

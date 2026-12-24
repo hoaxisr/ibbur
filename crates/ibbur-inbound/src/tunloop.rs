@@ -2340,7 +2340,8 @@ pub(crate) mod tests {
         let fake = IpAddr::V4(pool.allocate_v4(name));
         let cfg = ibbur_proto::Config::from_json_str(&format!(
             r#"{{"dns":{{"servers":[{{"type":"local","tag":"l"}}],
-                "rules":[{{"domain":["r.test"],"action":"predefined","answer":["r.test. IN A 127.0.0.1"]}},{{"action":"reject"}}]}},
+                "rules":[{{"domain":["r.test"],"action":"predefined","answer":["r.test. IN A 127.0.0.1"]}},
+                    {{"domain":["s.test"],"action":"predefined","answer":["s.test. IN A 127.0.0.1"]}},{{"action":"reject"}}]}},
                 "outbounds":[{{"type":"direct","tag":"direct"}}],"route":{{"rules":{rules}}}}}"#
         ))
         .unwrap();
@@ -2711,6 +2712,209 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         send_udp(&peer, a, addr, b"a2");
         assert_ne!(sender(&echo).await, first);
+    }
+
+    async fn recv_udp(peer: &Peer, wait_ms: u64) -> Option<(SocketAddr, Vec<u8>)> {
+        let mut b = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_millis(wait_ms), async {
+            loop {
+                let mut g = peer.fd.readable().await.unwrap();
+                let n = unsafe { libc::read(peer.fd.as_raw_fd(), b.as_mut_ptr().cast(), b.len()) };
+                if n > 0 {
+                    return n as usize;
+                }
+                g.clear_ready();
+            }
+        })
+        .await
+        .ok()?;
+        let ip = &b[VNET_LEN..n];
+        assert_eq!((ip[0], ip[9]), (0x45, 17));
+        let from = SocketAddr::from((
+            <[u8; 4]>::try_from(&ip[12..16]).unwrap(),
+            u16::from_be_bytes([ip[20], ip[21]]),
+        ));
+        Some((from, ip[28..].to_vec()))
+    }
+
+    async fn echo_on(addr: &str) -> (tokio::net::UdpSocket, SocketAddr) {
+        let s = tokio::net::UdpSocket::bind(addr).await.unwrap();
+        let a = s.local_addr().unwrap();
+        (s, a)
+    }
+
+    #[tokio::test]
+    async fn one_client_port_keeps_one_outer_port_and_hears_every_sender() {
+        for rules in ["[]", r#"[{"action":"sniff"}]"#] {
+            let (a, a_addr) = echo_on("127.0.0.1:0").await;
+            let (b, b_addr) = echo_on("127.0.0.2:0").await;
+            let (c, c_addr) = echo_on("127.0.0.3:0").await;
+            let rt = udp_rt(rules);
+            let peer = spawn_opts(Arc::clone(&rt), a_addr, udp_opts(300_000, 1024));
+            let client = peer.key.0;
+            send_udp(&peer, client, a_addr, b"a");
+            let outer = sender(&a).await;
+            for _ in 0..2 {
+                send_udp(&peer, client, b_addr, b"b");
+                assert_eq!(sender(&b).await, outer);
+            }
+            send_udp(&peer, client, a_addr, b"a2");
+            assert_eq!(sender(&a).await, outer);
+            for (s, from) in [(&b, b_addr), (&a, a_addr), (&c, c_addr)] {
+                s.send_to(b"hi", outer).await.unwrap();
+                assert_eq!(recv_udp(&peer, 5000).await, Some((from, b"hi".to_vec())));
+            }
+            assert_eq!(listed(&rt, 1).await.len(), 1);
+            let other = SocketAddr::new(client.ip(), client.port() + 1);
+            send_udp(&peer, other, a_addr, b"o");
+            assert_ne!(sender(&a).await, outer);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_destination_of_a_live_client_port_still_meets_the_reject_rules() {
+        let (a, a_addr) = echo_on("127.0.0.1:0").await;
+        for (sniff, port) in [("", 9), (r#"{"action":"sniff"},"#, 9)] {
+            let rules = format!(r#"[{sniff}{{"port":[{port}],"action":"reject"}}]"#);
+            let peer = spawn_opts(udp_rt(&rules), a_addr, udp_opts(300_000, 1024));
+            send_udp(&peer, peer.key.0, a_addr, b"a");
+            let outer = sender(&a).await;
+            for _ in 0..2 {
+                let r = refused_udp(&peer, "127.0.0.2:9".parse().unwrap(), b"ping");
+                let r = r.await.unwrap();
+                assert_eq!((r[9], &r[20..22]), (1, &[3, 3][..]));
+            }
+            send_udp(&peer, peer.key.0, a_addr, b"a");
+            assert_eq!(sender(&a).await, outer);
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_from_a_live_client_port_is_answered_and_not_relayed() {
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"dns":{"servers":[{"tag":"local","address":"udp://127.0.0.1:9"}],
+                "rules":[{"action":"reject"}],"final":"local"},
+            "outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"rules":[{"action":"sniff"},{"protocol":"dns","action":"hijack-dns"}],
+                "final":"direct"}}"#,
+        )
+        .unwrap();
+        let dns = ibbur_router::DnsServer::from_config(cfg.dns.as_ref().unwrap(), None, None);
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: Some(Arc::new(dns.unwrap())),
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let (a, a_addr) = echo_on("127.0.0.1:0").await;
+        let own: SocketAddr = "192.0.2.202:5353".parse().unwrap();
+        let peer = spawn_with(rt, a_addr, vec![own.ip()]);
+        send_udp(&peer, peer.key.0, a_addr, b"a");
+        let outer = sender(&a).await;
+        for server in [own, "192.0.2.77:5300".parse().unwrap()] {
+            send_udp(&peer, peer.key.0, server, &ads_query());
+            let (from, answer) = recv_udp(&peer, 5000).await.unwrap();
+            assert_eq!((from, &answer[..2]), (server, &[0x12, 0x34][..]));
+        }
+        send_udp(&peer, peer.key.0, a_addr, b"a");
+        assert_eq!(sender(&a).await, outer);
+    }
+
+    #[tokio::test]
+    async fn a_client_port_first_refused_can_still_reach_another_destination() {
+        let (a, a_addr) = echo_on("127.0.0.1:0").await;
+        let rules = r#"[{"port":[9],"action":"reject","method":"drop"}]"#;
+        let peer = spawn_opts(udp_rt(rules), a_addr, udp_opts(300_000, 1024));
+        send_udp(&peer, peer.key.0, "127.0.0.2:9".parse().unwrap(), b"x");
+        send_udp(&peer, peer.key.0, a_addr, b"a");
+        sender(&a).await;
+    }
+
+    #[tokio::test]
+    async fn each_fake_address_of_one_client_port_answers_as_itself() {
+        let (a, a_addr) = echo_on("127.0.0.1:0").await;
+        let (b, b_addr) = echo_on("127.0.0.2:0").await;
+        let (c, _) = echo_on("127.0.0.3:0").await;
+        let (rt, one) = fake_rt("r.test", r#"[{"action":"resolve"}]"#);
+        let pool = Arc::clone(rt.router.fakeip().unwrap());
+        let two = IpAddr::V4(pool.allocate_v4("s.test"));
+        let (one, two) = (
+            SocketAddr::new(one, a_addr.port()),
+            SocketAddr::new(two, a_addr.port()),
+        );
+        let peer = spawn(rt, one);
+        let client = peer.key.0;
+        send_udp(&peer, client, one, b"1");
+        let outer = sender(&a).await;
+        send_udp(&peer, client, b_addr, b"b");
+        assert_eq!(sender(&b).await, outer);
+        for (s, from) in [
+            (&a, one),
+            (&b, b_addr),
+            (
+                &c,
+                SocketAddr::new(one.ip(), c.local_addr().unwrap().port()),
+            ),
+        ] {
+            s.send_to(b"hi", outer).await.unwrap();
+            assert_eq!(recv_udp(&peer, 5000).await, Some((from, b"hi".to_vec())));
+        }
+        let (d, d_addr) = echo_on("127.0.0.1:0").await;
+        let one_more = SocketAddr::new(one.ip(), d_addr.port());
+        send_udp(&peer, client, one_more, b"d");
+        assert_eq!(sender(&d).await, outer);
+        d.send_to(b"d", outer).await.unwrap();
+        assert_eq!(recv_udp(&peer, 5000).await, Some((one_more, b"d".to_vec())));
+        send_udp(&peer, client, two, b"2");
+        let second = sender(&a).await;
+        assert_ne!(second, outer);
+        a.send_to(b"2", second).await.unwrap();
+        assert_eq!(recv_udp(&peer, 5000).await, Some((two, b"2".to_vec())));
+    }
+
+    #[tokio::test]
+    async fn an_outbound_with_one_target_per_stream_gets_a_stream_per_destination() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = ibbur_proto::Config::from_json_str(&format!(
+            r#"{{"outbounds":[{{"type":"vless","tag":"v","server":"127.0.0.1","server_port":{},
+            "uuid":"11111111-2222-3333-4444-555555555555","packet_encoding":""}}],"route":{{"final":"v"}}}}"#,
+            l.local_addr().unwrap().port()
+        ))
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let dst = |n: u8| SocketAddr::from(([192, 0, 2, n], 3000 + u16::from(n)));
+        let peer = spawn(rt, dst(1));
+        for n in [1, 2] {
+            let mut up = None;
+            for _ in 0..20 {
+                send_udp(&peer, peer.key.0, dst(n), &[n; 3]);
+                send_udp(&peer, peer.key.0, dst(3 - n), &[9; 3]);
+                send_udp(&peer, peer.key.0, dst(n), &[n; 3]);
+                let wait = Duration::from_millis(200);
+                if let Ok(s) = tokio::time::timeout(wait, l.accept()).await {
+                    up = Some(s.unwrap().0);
+                    break;
+                }
+            }
+            let mut up = up.expect("no stream for the destination");
+            let mut h = [0u8; 26 + 5 + 5];
+            within(up.read_exact(&mut h)).await.unwrap();
+            assert_eq!((h[17], h[18]), (0, 2));
+            let port = dst(n).port().to_be_bytes();
+            assert_eq!(h[19..26], [port[0], port[1], 1, 192, 0, 2, n]);
+            assert_eq!(h[26..], [0, 3, n, n, n, 0, 3, n, n, n]);
+            up.write_all(&[0, 0, 0, 2, b'o', b'k']).await.unwrap();
+            assert_eq!(recv_udp(&peer, 5000).await, Some((dst(n), b"ok".to_vec())));
+            tokio::spawn(async move {
+                let mut b = [0u8; 64];
+                while up.read(&mut b).await.is_ok_and(|n| n > 0) {}
+            });
+        }
     }
 
     #[tokio::test]

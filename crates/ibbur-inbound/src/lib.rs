@@ -12,6 +12,7 @@ pub mod tproxy;
 pub mod tun;
 #[cfg(target_os = "linux")]
 mod tunloop;
+mod udp;
 
 pub use manager::start_inbounds;
 pub use relay::InboundRuntime;

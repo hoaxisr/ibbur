@@ -1,23 +1,16 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Result;
-use portable_atomic::AtomicU64;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::mpsc;
 
 use ibbur_proto::config::InboundConfig;
 use ibbur_proto::{LogId, TargetAddr};
-use ibbur_router::RouteAction;
 
-use crate::relay::{
-    InboundRuntime, UdpInbox, dial_target, log_inbound_packets, normalize_sockaddr, open_udp,
-    relay_tcp, udp_dial_target,
-};
+use crate::relay::{InboundRuntime, normalize_sockaddr, relay_tcp, udp_nat_max};
+use crate::udp::{Share, UdpFlow, UdpInbound, UdpReply, UdpSessions, serve_udp};
 
 pub async fn run_tproxy_inbound(
     cfg: InboundConfig,
@@ -107,198 +100,6 @@ async fn run_tproxy_tcp(
     }
 }
 
-pub(crate) type UdpKey = (SocketAddr, SocketAddr);
-
-struct UdpEntry {
-    tx: mpsc::Sender<Vec<u8>>,
-    last_active_secs: Arc<AtomicU64>,
-}
-
-pub(crate) struct UdpSession {
-    rx: mpsc::Receiver<Vec<u8>>,
-    last_active_secs: Arc<AtomicU64>,
-    epoch: Instant,
-}
-
-pub(crate) struct UdpSessions {
-    map: HashMap<UdpKey, UdpEntry>,
-    max: usize,
-    epoch: Instant,
-    last_sweep: Instant,
-}
-
-impl UdpSessions {
-    pub(crate) fn new(cfg: &InboundConfig) -> Self {
-        Self {
-            map: HashMap::new(),
-            max: crate::relay::udp_nat_max(cfg),
-            epoch: Instant::now(),
-            last_sweep: Instant::now(),
-        }
-    }
-
-    fn make_room(&mut self) {
-        if self.map.len() < self.max {
-            return;
-        }
-        self.map.retain(|_, s| !s.tx.is_closed());
-        if self.map.len() >= self.max
-            && let Some(oldest) = self
-                .map
-                .iter()
-                .min_by_key(|(_, v)| v.last_active_secs.load(Ordering::Relaxed))
-                .map(|(k, _)| *k)
-        {
-            self.map.remove(&oldest);
-        }
-    }
-
-    pub(crate) fn feed(&mut self, key: UdpKey, payload: Vec<u8>) -> Option<UdpSession> {
-        let now_secs = self.epoch.elapsed().as_secs();
-        if self.last_sweep.elapsed() >= Duration::from_secs(10) {
-            self.map.retain(|_, s| !s.tx.is_closed());
-            self.last_sweep = Instant::now();
-        }
-        if let Some(entry) = self.map.get(&key) {
-            if !entry.tx.is_closed() {
-                entry.last_active_secs.store(now_secs, Ordering::Relaxed);
-                let _ = entry.tx.try_send(payload);
-                return None;
-            }
-            self.map.remove(&key);
-        }
-        self.make_room();
-        let (tx, rx) = mpsc::channel(32);
-        let _ = tx.try_send(payload);
-        let last_active_secs = Arc::new(AtomicU64::new(now_secs));
-        let entry = UdpEntry {
-            tx,
-            last_active_secs: Arc::clone(&last_active_secs),
-        };
-        self.map.insert(key, entry);
-        Some(UdpSession {
-            rx,
-            last_active_secs,
-            epoch: self.epoch,
-        })
-    }
-}
-
-pub(crate) enum UdpReply {
-    Spoofed(ReplySock),
-    Listener(Arc<UdpSocket>, SocketAddr),
-}
-
-impl UdpReply {
-    async fn send(&self, data: &[u8]) -> std::io::Result<()> {
-        match self {
-            Self::Spoofed(s) => s.send(data).await,
-            Self::Listener(s, peer) => s.send_to(data, peer).await.map(|_| ()),
-        }
-    }
-}
-
-pub(crate) async fn serve_udp(
-    rt: Arc<InboundRuntime>,
-    cfg: Arc<InboundConfig>,
-    peer: SocketAddr,
-    target: TargetAddr,
-    session: UdpSession,
-    reply: impl FnOnce() -> Result<UdpReply>,
-) {
-    let (kind, tag) = (&cfg.inbound_type, &cfg.tag);
-    log_inbound_packets(kind, tag, peer, &target);
-    let touch = || {
-        let now = session.epoch.elapsed().as_secs();
-        session.last_active_secs.store(now, Ordering::Relaxed);
-    };
-    let mut rx = UdpInbox::new(session.rx);
-    let dec = rx.route(&rt, tag, peer.ip(), &target).await;
-    if dec.action == RouteAction::Reject
-        || (dec.action == RouteAction::HijackDns && rt.dns.is_none())
-    {
-        return;
-    }
-    let reply = match reply() {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            log::debug!("{kind} udp bind reply socket for {peer} failed: {e:#}");
-            return;
-        }
-    };
-    if let (RouteAction::HijackDns, Some(dns)) = (&dec.action, &rt.dns) {
-        while let Ok(Some(pkt)) = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
-            touch();
-            if let Some(answer) = dns.handle_udp_query(&pkt, Some(peer.ip())).await
-                && reply.send(&answer).await.is_err()
-            {
-                break;
-            }
-        }
-        return;
-    }
-
-    let dial_target = dial_target(&dec, target);
-    let Some(link) = open_udp(&rt, kind, tag, peer, dial_target.clone(), &dec).await else {
-        return;
-    };
-    let dial_target = udp_dial_target(&dec, &dial_target);
-    let pkt_arc = Arc::new(link);
-    let pkt_rx = Arc::clone(&pkt_arc);
-    let reply_rx = Arc::clone(&reply);
-    let expected_target = dial_target.clone();
-    let (down_act_tx, mut down_act_rx) = mpsc::channel::<()>(8);
-
-    let mut rx_task = tokio::spawn(async move {
-        let mut rbuf = vec![0u8; 65_535];
-        while let Ok((rn, from_addr)) = pkt_rx.recv_from(&mut rbuf).await {
-            if matches!(*reply_rx, UdpReply::Spoofed(_))
-                && !sender_matches_expected(&expected_target, &from_addr)
-            {
-                continue;
-            }
-            let _ = down_act_tx.try_send(());
-            if reply_rx.send(&rbuf[..rn]).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let idle = dec
-        .udp_timeout
-        .or(cfg.udp_timeout)
-        .unwrap_or(Duration::from_secs(300));
-    let deadline = tokio::time::sleep(idle);
-    let closed = pkt_arc.closed();
-    tokio::pin!(deadline, closed);
-
-    loop {
-        tokio::select! {
-            _ = &mut closed => break,
-            _ = &mut rx_task => break,
-            _ = &mut deadline => break,
-            act = down_act_rx.recv() => {
-                if act.is_none() {
-                    break;
-                }
-                touch();
-                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-            }
-            res = rx.recv() => {
-                let Some(data) = res else {
-                    break;
-                };
-                touch();
-                deadline.as_mut().reset(tokio::time::Instant::now() + idle);
-                if pkt_arc.send_to(&data, &dial_target).await.is_err() {
-                    break;
-                }
-            }
-        }
-    }
-    rx_task.abort();
-}
-
 #[cfg(target_os = "linux")]
 fn listen_tproxy_udp(addr: SocketAddr, iface: Option<&str>) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
@@ -332,7 +133,12 @@ async fn run_tproxy_udp(
     crate::manager::log_started(&cfg, "udp", listener.local_addr()?);
     let reply_mark = cfg.routing_mark.or_else(|| rt.router.default_mark());
 
-    let mut table = UdpSessions::new(&cfg);
+    let inbound = Arc::new(UdpInbound {
+        kind: cfg.inbound_type.clone(),
+        tag: cfg.tag.clone(),
+        timeout: cfg.udp_timeout.unwrap_or(Duration::from_secs(300)),
+    });
+    let mut table = UdpSessions::new(udp_nat_max(&cfg));
     let mut buf = vec![0u8; 65_535];
 
     loop {
@@ -355,16 +161,28 @@ async fn run_tproxy_udp(
         if peer.is_ipv6() != orig_dst.is_ipv6() {
             continue;
         }
-        let Some(session) = table.feed((peer, orig_dst), buf[..n].to_vec()) else {
+        if table.push(peer, orig_dst, &buf[..n]) {
+            continue;
+        }
+        let share = Share::of(&rt, orig_dst);
+        let Some(session) = table.open(peer, orig_dst, share, &buf[..n]) else {
             continue;
         };
-        let iface = cfg.bind_interface.clone();
-        let reply = move || {
-            ReplySock::bind(orig_dst, peer, reply_mark, iface.as_deref()).map(UdpReply::Spoofed)
+        let reply = UdpReply::Spoofed(SpoofedReply {
+            peer,
+            mark: reply_mark,
+            iface: cfg.bind_interface.clone(),
+            first: None,
+            other: None,
+        });
+        let flow = UdpFlow {
+            peer,
+            dst: orig_dst,
+            target: TargetAddr::Ip(orig_dst),
+            to_dns: false,
         };
-        let target = TargetAddr::Ip(orig_dst);
-        let (rt, cfg) = (Arc::clone(&rt), Arc::clone(&cfg));
-        tokio::spawn(LogId::new().scope(serve_udp(rt, cfg, peer, target, session, reply)));
+        let (rt, inbound) = (Arc::clone(&rt), Arc::clone(&inbound));
+        tokio::spawn(LogId::new().scope(serve_udp(rt, inbound, flow, session, reply)));
     }
 }
 
@@ -378,35 +196,57 @@ async fn run_tproxy_udp(
     anyhow::bail!("TPROXY UDP is only supported on Linux")
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn sender_matches_expected(expected: &TargetAddr, from: &TargetAddr) -> bool {
-    match expected {
-        TargetAddr::Ip(exp) => match from {
-            TargetAddr::Ip(got) => normalize_sockaddr(*got) == normalize_sockaddr(*exp),
-            TargetAddr::Domain(_, p) => *p == exp.port(),
-        },
-        TargetAddr::Domain(exp_d, exp_p) => match from {
-            TargetAddr::Domain(got_d, p) => *p == *exp_p && got_d.eq_ignore_ascii_case(exp_d),
-            TargetAddr::Ip(got) => got.port() == *exp_p,
-        },
+#[cfg(target_os = "linux")]
+pub(crate) struct SpoofedReply {
+    peer: SocketAddr,
+    mark: Option<u32>,
+    iface: Option<String>,
+    first: Option<ReplySock>,
+    other: Option<ReplySock>,
+}
+
+#[cfg(target_os = "linux")]
+impl SpoofedReply {
+    pub(crate) async fn send(&mut self, data: &[u8], from: SocketAddr) -> std::io::Result<()> {
+        if from.is_ipv6() != self.peer.is_ipv6() {
+            return Ok(());
+        }
+        let slot = match &self.first {
+            Some(s) if s.port != from.port() => &mut self.other,
+            _ => &mut self.first,
+        };
+        if slot.as_ref().is_none_or(|s| s.port != from.port()) {
+            *slot = None;
+            let sock = ReplySock::bind(from, self.peer, self.mark, self.iface.as_deref());
+            *slot = Some(sock.map_err(|e| {
+                log::debug!(
+                    "tproxy udp bind reply socket {from} for {} failed: {e:#}",
+                    self.peer
+                );
+                std::io::Error::other(e)
+            })?);
+        }
+        match slot {
+            Some(s) => s.send(data, from.ip()).await,
+            None => Ok(()),
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) struct ReplySock {
+struct ReplySock {
     sock: UdpSocket,
-    src: SocketAddr,
+    port: u16,
     peer: SocketAddr,
 }
 
 impl ReplySock {
     fn bind(
-        orig_dst: SocketAddr,
+        src: SocketAddr,
         peer: SocketAddr,
         mark: Option<u32>,
         iface: Option<&str>,
     ) -> Result<Self> {
-        let src = SocketAddr::new(orig_dst.ip().to_canonical(), orig_dst.port());
         let ipv6 = src.is_ipv6();
         let bind_ip: std::net::IpAddr = if ipv6 {
             std::net::Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 1).into()
@@ -434,16 +274,16 @@ impl ReplySock {
         let std_udp: std::net::UdpSocket = sock.into();
         Ok(Self {
             sock: UdpSocket::from_std(std_udp)?,
-            src,
-            peer: SocketAddr::new(peer.ip().to_canonical(), peer.port()),
+            port: src.port(),
+            peer,
         })
     }
 
-    async fn send(&self, data: &[u8]) -> std::io::Result<()> {
+    async fn send(&self, data: &[u8], src: std::net::IpAddr) -> std::io::Result<()> {
         use std::os::fd::AsRawFd;
         self.sock
             .async_io(tokio::io::Interest::WRITABLE, || {
-                send_from(self.sock.as_raw_fd(), data, self.src.ip(), self.peer)
+                send_from(self.sock.as_raw_fd(), data, src, self.peer)
             })
             .await
             .map(|_| ())
@@ -698,8 +538,8 @@ mod tests {
                 assert_eq!(s.sock.local_addr().unwrap(), bound.parse().unwrap());
                 assert!(s.sock.peer_addr().is_err());
             }
-            a.send(b"one").await.unwrap();
-            b.send(b"two").await.unwrap();
+            a.send(b"one", orig.ip()).await.unwrap();
+            b.send(b"two", orig.ip()).await.unwrap();
             let mut buf = [0u8; 16];
             for want in [&b"one"[..], &b"two"[..]] {
                 let (n, from) = client.recv_from(&mut buf).await.unwrap();
@@ -708,6 +548,48 @@ mod tests {
         }
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn each_reply_leaves_from_the_address_of_its_sender() {
+        if std::env::var_os("IBBUR_TUN_TESTS").is_none() {
+            return;
+        }
+        assert!(
+            std::process::Command::new("ip")
+                .args(["link", "set", "lo", "up"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut reply = SpoofedReply {
+            peer: client.local_addr().unwrap(),
+            mark: None,
+            iface: None,
+            first: None,
+            other: None,
+        };
+        let mut buf = [0u8; 16];
+        for from in [
+            "203.0.113.5:53",
+            "203.0.113.6:53",
+            "203.0.113.6:54",
+            "203.0.113.7:54",
+            "203.0.113.5:53",
+            "203.0.113.7:55",
+        ] {
+            let from: SocketAddr = from.parse().unwrap();
+            reply
+                .send(b"x", "[2001:db8::5]:53".parse().unwrap())
+                .await
+                .unwrap();
+            reply.send(from.to_string().as_bytes(), from).await.unwrap();
+            let (n, got) = client.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], got), (from.to_string().as_bytes(), from));
+        }
+        assert_eq!(reply.first.unwrap().port, 53);
+    }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -756,103 +638,6 @@ mod tests {
             .await;
             assert!(matches!(res, Ok(Err(_))), "{net}");
         }
-    }
-
-    fn session(last: u64) -> (UdpEntry, mpsc::Receiver<Vec<u8>>) {
-        let (tx, rx) = mpsc::channel(1);
-        let s = UdpEntry {
-            tx,
-            last_active_secs: Arc::new(AtomicU64::new(last)),
-        };
-        (s, rx)
-    }
-
-    fn tproxy_cfg(extra: &str) -> InboundConfig {
-        serde_json::from_str(&format!(
-            r#"{{"type":"tproxy","tag":"tp","listen_port":1{extra}}}"#
-        ))
-        .unwrap()
-    }
-
-    fn key(port: u16) -> (SocketAddr, SocketAddr) {
-        (
-            SocketAddr::from(([10, 0, 0, 1], port)),
-            "1.1.1.1:53".parse().unwrap(),
-        )
-    }
-
-    #[test]
-    fn udp_nat_max_caps_the_sessions_and_evicts_the_least_recent() {
-        let mut t = UdpSessions::new(&tproxy_cfg(r#","udp_nat_max":2"#));
-        let (old, old_rx) = session(1);
-        let (new, _new_rx) = session(5);
-        t.map.insert(key(1), old);
-        t.map.insert(key(2), new);
-        t.make_room();
-        assert_eq!(t.map.len(), 1);
-        assert!(t.map.contains_key(&key(2)));
-        assert!(old_rx.is_closed());
-    }
-
-    #[test]
-    fn a_new_peer_over_the_cap_takes_the_place_of_an_old_one() {
-        let mut t = UdpSessions::new(&tproxy_cfg(r#","udp_nat_max":1"#));
-        let mut first = t.feed(key(1), vec![1]).unwrap();
-        let second = t.feed(key(2), vec![2]);
-        assert!(second.is_some());
-        assert_eq!(t.map.len(), 1);
-        assert_eq!(first.rx.try_recv(), Ok(vec![1]));
-        assert!(first.rx.is_closed());
-    }
-
-    #[test]
-    fn without_udp_nat_max_tproxy_keeps_as_many_sessions_as_tun() {
-        let mut t = UdpSessions::new(&tproxy_cfg(""));
-        let mut rxs = Vec::new();
-        for p in 0..1023 {
-            let (s, rx) = session(p as u64);
-            t.map.insert(key(p), s);
-            rxs.push(rx);
-        }
-        t.make_room();
-        assert_eq!(t.map.len(), 1023);
-        let (s, rx) = session(2000);
-        t.map.insert(key(5000), s);
-        rxs.push(rx);
-        t.make_room();
-        assert_eq!(t.map.len(), 1023);
-        assert!(!t.map.contains_key(&key(0)));
-    }
-
-    #[test]
-    fn sender_matches_expected_handles_v4_v6_and_domain() {
-        let exp_ip = TargetAddr::Ip("8.8.8.8:53".parse().unwrap());
-        assert!(sender_matches_expected(
-            &exp_ip,
-            &TargetAddr::Ip("8.8.8.8:53".parse().unwrap())
-        ));
-        assert!(sender_matches_expected(
-            &exp_ip,
-            &TargetAddr::Ip("[::ffff:8.8.8.8]:53".parse().unwrap())
-        ));
-        assert!(!sender_matches_expected(
-            &exp_ip,
-            &TargetAddr::Ip("1.1.1.1:53".parse().unwrap())
-        ));
-        assert!(!sender_matches_expected(
-            &exp_ip,
-            &TargetAddr::Ip("8.8.8.8:5353".parse().unwrap())
-        ));
-
-        let exp_dom = TargetAddr::Domain("dns.google".to_string(), 53);
-        assert!(sender_matches_expected(
-            &exp_dom,
-            &TargetAddr::Domain("DNS.GOOGLE".to_string(), 53)
-        ));
-        assert!(!sender_matches_expected(
-            &exp_dom,
-            &TargetAddr::Domain("evil.test".to_string(), 53)
-        ));
     }
 
     #[cfg(target_os = "linux")]

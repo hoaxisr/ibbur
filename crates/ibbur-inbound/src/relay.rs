@@ -27,6 +27,7 @@ use ibbur_router::{
 };
 
 use crate::sniff::{self, Peek};
+use crate::udp::Datagram;
 
 const RELAY_BUF_SIZE: usize = 64 * 1024;
 const DNS_STREAM_IDLE: Duration = Duration::from_secs(10);
@@ -239,23 +240,24 @@ pub(crate) fn resolve(
 }
 
 pub(crate) struct UdpInbox {
-    held: VecDeque<Vec<u8>>,
-    rx: mpsc::Receiver<Vec<u8>>,
+    held: VecDeque<Datagram>,
+    rx: mpsc::UnboundedReceiver<Datagram>,
 }
 
 impl UdpInbox {
-    pub(crate) fn new(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+    pub(crate) fn new(rx: mpsc::UnboundedReceiver<Datagram>) -> Self {
         Self {
             held: VecDeque::new(),
             rx,
         }
     }
 
-    pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
-        match self.held.pop_front() {
-            Some(p) => Some(p),
+    pub(crate) async fn recv(&mut self) -> Option<Datagram> {
+        let next = match self.held.pop_front() {
+            Some(d) => Some(d),
             None => self.rx.recv().await,
-        }
+        };
+        next.map(Datagram::taken)
     }
 
     pub(crate) async fn route(
@@ -273,7 +275,7 @@ impl UdpInbox {
         let mut may_wait = true;
         let mut answers = Answers::default();
         loop {
-            let pkts: Vec<&[u8]> = self.held.iter().map(Vec::as_slice).collect();
+            let pkts: Vec<&[u8]> = self.held.iter().map(|d| d.data.as_slice()).collect();
             match route_udp(
                 &rt.router,
                 inbound_tag,
@@ -536,6 +538,7 @@ pub(crate) fn dial_upstream(
 pub(crate) struct UdpLink {
     stream: Box<dyn PacketStream>,
     conn: Tracked,
+    pub(crate) multi: bool,
 }
 
 impl UdpLink {
@@ -584,7 +587,11 @@ pub(crate) fn open_udp(
                 log::error!("connection: listen packet connection using {label}: {e:#}")
             })
             .ok()?;
-        Some(UdpLink { stream, conn })
+        Some(UdpLink {
+            stream,
+            conn,
+            multi: ob.udp_multiplexes_targets(),
+        })
     }
 }
 
