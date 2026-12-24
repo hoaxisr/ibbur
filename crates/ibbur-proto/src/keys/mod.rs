@@ -501,13 +501,7 @@ const UNMODELLED_DNS: &[&str] = &[
     "source_mac_address",
 ];
 
-fn mark_in(
-    rules: Option<&mut Value>,
-    path: &str,
-    extra: &[&str],
-    dns: bool,
-    out: &mut Vec<String>,
-) {
+fn mark_in(rules: Option<&mut Value>, path: &str, extra: &[&str], out: &mut Vec<String>) {
     let Some(Value::Array(rules)) = rules else {
         return;
     };
@@ -515,14 +509,10 @@ fn mark_in(
         let Value::Object(rule) = rule else {
             continue;
         };
-        let hit = rule.iter().find(|(k, v)| {
-            UNMODELLED_EVERYWHERE.contains(&k.as_str())
-                || extra.contains(&k.as_str())
-                || (dns
-                    && *k == "type"
-                    && v.as_str().is_some_and(|t| !t.is_empty() && t != "default"))
-        });
-        if let Some((k, _)) = hit {
+        let hit = rule
+            .keys()
+            .find(|k| UNMODELLED_EVERYWHERE.contains(&k.as_str()) || extra.contains(&k.as_str()));
+        if let Some(k) = hit {
             out.push(format!("{path}[{i}].{k}"));
             let k = Value::String(k.clone());
             rule.insert(UNMODELLED_MARK.to_string(), k);
@@ -531,7 +521,6 @@ fn mark_in(
             rule.get_mut("rules"),
             &format!("{path}[{i}].rules"),
             extra,
-            dns,
             out,
         );
     }
@@ -545,14 +534,12 @@ pub fn mark_unmodelled_rules(root: &mut Value) -> Vec<String> {
         root.pointer_mut("/route/rules"),
         "route.rules",
         &[],
-        false,
         &mut out,
     );
     mark_in(
         root.pointer_mut("/dns/rules"),
         "dns.rules",
         UNMODELLED_DNS,
-        true,
         &mut out,
     );
     out
@@ -599,10 +586,64 @@ fn unknown_action(raw: &serde_json::Value) -> Option<String> {
     None
 }
 
+const ROUTE_ACTION_KEYS: &[&str] = &[
+    "action",
+    "fallback_delay",
+    "network_strategy",
+    "outbound",
+    "override_address",
+    "override_port",
+    "tls_fragment",
+    "tls_fragment_fallback_delay",
+    "tls_record_fragment",
+    "tls_spoof",
+    "tls_spoof_method",
+    "udp_connect",
+    "udp_disable_domain_unmapping",
+    "udp_timeout",
+];
+
+const DNS_ACTION_KEYS: &[&str] = &[
+    "action",
+    "client_subnet",
+    "disable_cache",
+    "disable_optimistic_cache",
+    "race",
+    "remove_client_subnet",
+    "rewrite_ttl",
+    "server",
+    "speculative",
+    "strategy",
+    "tag",
+    "timeout",
+];
+
+fn nested_action(rules: Option<&Value>, path: &str, keys: &[&str], deep: bool) -> Option<String> {
+    let rules = rules?.as_array()?;
+    rules.iter().enumerate().find_map(|(i, rule)| {
+        let path = format!("{path}[{i}]");
+        if deep && rule.as_object()?.keys().any(|k| keys.contains(&k.as_str())) {
+            return Some(path);
+        }
+        let logical = rule.get("type").and_then(Value::as_str) == Some("logical");
+        let rules = rule.get("rules").filter(|_| logical);
+        nested_action(rules, &format!("{path}.rules"), keys, true)
+    })
+}
+
 pub fn unknown_key(raw: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(raw).ok()?;
     if let Some(e) = unknown_action(&value) {
         return Some(e);
+    }
+    for (section, keys, what) in [
+        ("dns", DNS_ACTION_KEYS, "DNS rule action"),
+        ("route", ROUTE_ACTION_KEYS, "rule action"),
+    ] {
+        let rules = value.pointer(&format!("/{section}/rules"));
+        if let Some(path) = nested_action(rules, &format!("{section}.rules"), keys, false) {
+            return Some(format!("{path}: {what} is not supported in nested rules"));
+        }
     }
     let mut doc: Doc = serde_json::from_str(raw).ok()?;
     doc.prune();
@@ -623,7 +664,7 @@ mod tests {
         let (hits, v) = mark(
             r#"{"route":{"rules":[{"domain":["a"],"outbound":"d"},{"source_port":[53],"outbound":"block"},
             {"type":"logical","mode":"and","rules":[{"domain":["a"]},{"process_name":["x"]}],"outbound":"d"}]},
-            "dns":{"rules":[{"port":[53],"server":"s"},{"type":"logical","mode":"or","rules":[{"domain":["a"]}],"server":"s"}]}}"#,
+            "dns":{"rules":[{"port":[53],"server":"s"},{"type":"logical","mode":"or","rules":[{"domain":["a"]},{"inbound":["i"]}],"server":"s"}]}}"#,
         );
         assert_eq!(
             hits,
@@ -631,7 +672,7 @@ mod tests {
                 "route.rules[1].source_port",
                 "route.rules[2].rules[1].process_name",
                 "dns.rules[0].port",
-                "dns.rules[1].type"
+                "dns.rules[1].rules[1].inbound"
             ]
         );
         assert_eq!(v.pointer("/route/rules/0/__unmodelled"), None);
@@ -645,7 +686,7 @@ mod tests {
             Some(&"process_name".into())
         );
         assert_eq!(v.pointer("/dns/rules/0/__unmodelled"), Some(&"port".into()));
-        assert_eq!(v.pointer("/dns/rules/1/__unmodelled"), Some(&"type".into()));
+        assert_eq!(v.pointer("/dns/rules/1/__unmodelled"), None);
         for ok in [
             r#"{"route":{"rules":[{"type":"logical","mode":"or","rules":[{"port":[53]}],"outbound":"d"}]}}"#,
             r#"{"dns":{"rules":[{"type":"default","domain":["a"],"server":"s"},{"match_response":true,"response_answer":["a. IN A 1.1.1.1"],"action":"respond"}]}}"#,
@@ -762,6 +803,35 @@ mod tests {
         ] {
             accepts(ok);
         }
+    }
+
+    #[test]
+    fn an_action_inside_a_logical_rule_is_refused_like_in_sing_box() {
+        for (section, what, bad) in [
+            ("dns", "DNS rule action", "server"),
+            ("dns", "DNS rule action", "race"),
+            ("route", "rule action", "outbound"),
+            ("route", "rule action", "action"),
+        ] {
+            let leaf = format!(r#"{{"domain":["a"],"{bad}":"x"}}"#);
+            let logical =
+                |rules: &str| format!(r#"{{"type":"logical","mode":"or","rules":[{rules}]}}"#);
+            let config = |rule: &str| format!(r#"{{"{section}":{{"rules":[{rule}]}}}}"#);
+            rejects(
+                &config(&logical(&format!(r#"{{"domain":["a"]}},{leaf}"#))),
+                &format!("{section}.rules[0].rules[1]: {what} is not supported in nested rules"),
+            );
+            rejects(
+                &config(&logical(&logical(&leaf))),
+                &format!(
+                    "{section}.rules[0].rules[0].rules[0]: {what} is not supported in nested rules"
+                ),
+            );
+        }
+        rejects(
+            r#"{"route":{"rules":[{"domain":["a"],"rules":[{"outbound":"x"}],"outbound":"d"}]}}"#,
+            r#"route.rules[0].rules: json: unknown field "rules""#,
+        );
     }
 
     #[test]

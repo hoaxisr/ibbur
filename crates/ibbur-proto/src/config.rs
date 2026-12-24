@@ -557,6 +557,12 @@ pub struct DnsRuleConfig {
         skip_serializing_if = "Option::is_none"
     )]
     pub unmodelled: Option<String>,
+    #[serde(default, rename = "type")]
+    pub rule_type: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub rules: Vec<DnsRuleConfig>,
     #[serde(default)]
     pub domain: StringOrVec,
     #[serde(default)]
