@@ -4,8 +4,9 @@ use std::sync::Mutex;
 
 pub struct CacheFile {
     path: PathBuf,
-    lock: Mutex<()>,
 }
+
+static LOCK: Mutex<()> = Mutex::new(());
 
 const MAGIC: &[u8] = b"awgm-cache 1\n";
 
@@ -13,10 +14,7 @@ type Records = Vec<(String, String, Vec<u8>)>;
 
 impl CacheFile {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: path.into(),
-            lock: Mutex::new(()),
-        }
+        Self { path: path.into() }
     }
 
     pub fn from_config(cfg: &crate::config::Config) -> Option<Self> {
@@ -32,7 +30,7 @@ impl CacheFile {
     }
 
     pub fn get(&self, bucket: &str, key: &str) -> Option<Vec<u8>> {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         self.load()
             .into_iter()
             .find(|(b, k, _)| b == bucket && k == key)
@@ -48,9 +46,13 @@ impl CacheFile {
     }
 
     fn update(&self, bucket: &str, key: &str, value: Option<&[u8]>) -> io::Result<()> {
-        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut recs = self.load();
+        let before = recs.len();
         recs.retain(|(b, k, _)| !(b == bucket && k == key));
+        if value.is_none() && recs.len() == before {
+            return Ok(());
+        }
         if let Some(v) = value {
             recs.push((bucket.to_string(), key.to_string(), v.to_vec()));
         }
@@ -138,6 +140,36 @@ mod tests {
         std::fs::write(&p, &bytes).unwrap();
         assert_eq!(c.get("rule_set", "geo"), None);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn two_handles_of_one_file_do_not_lose_each_others_writes() {
+        let p = tmp("handles");
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let p = &p;
+                s.spawn(move || {
+                    let c = CacheFile::new(p);
+                    for i in 0..50 {
+                        c.put("b", &format!("{t}-{i}"), b"v").unwrap();
+                    }
+                });
+            }
+        });
+        let c = CacheFile::new(&p);
+        for t in 0..4 {
+            for i in 0..50 {
+                assert!(c.get("b", &format!("{t}-{i}")).is_some(), "{t}-{i}");
+            }
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn removing_an_absent_value_does_not_touch_the_file() {
+        let p = tmp("absent");
+        CacheFile::new(&p).remove("b", "k").unwrap();
+        assert!(!p.exists());
     }
 
     #[test]
