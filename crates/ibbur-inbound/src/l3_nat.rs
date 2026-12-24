@@ -31,6 +31,7 @@ struct NatFlowKey {
 #[derive(Debug, Clone, Copy)]
 struct NatEntry {
     key: NatFlowKey,
+    flows: u32,
     last_active: Instant,
 }
 
@@ -58,6 +59,7 @@ pub struct L3NatTable {
     info: L3TunnelInfo,
     fwd: HashMap<NatFlowKey, u16>,
     rev: HashMap<(u8, u16), NatEntry>,
+    udp_clients: HashMap<(IpAddr, u16), u16>,
     next_port: u16,
 }
 
@@ -67,6 +69,7 @@ impl L3NatTable {
             info,
             fwd: HashMap::new(),
             rev: HashMap::new(),
+            udp_clients: HashMap::new(),
             next_port: info.nat_port_min,
         }
     }
@@ -112,12 +115,42 @@ impl L3NatTable {
             dst_ip,
             dst_port,
         };
-        if let Some(nat_port) = self.fwd.remove(&key) {
-            self.rev.remove(&(proto, nat_port));
-            true
-        } else {
-            false
+        let Some(nat_port) = self.fwd.remove(&key) else {
+            return false;
+        };
+        if let Some(entry) = self.rev.get_mut(&(proto, nat_port)) {
+            entry.flows -= 1;
+            if entry.flows == 0 {
+                self.rev.remove(&(proto, nat_port));
+                if proto == IPPROTO_UDP {
+                    self.udp_clients.remove(&(client_ip, client_port));
+                }
+            } else if entry.key == key {
+                let mut rest = self.fwd.iter();
+                if let Some((k, _)) = rest.find(|(k, p)| k.proto == proto && **p == nat_port) {
+                    entry.key = *k;
+                }
+            }
         }
+        true
+    }
+
+    pub fn udp_anchor(&self, client_ip: IpAddr, client_port: u16) -> Option<(IpAddr, u16)> {
+        let nat_port = self.udp_clients.get(&(client_ip, client_port))?;
+        let key = self.rev.get(&(IPPROTO_UDP, *nat_port))?.key;
+        Some((key.dst_ip, key.dst_port))
+    }
+
+    fn quoted_client(
+        &self,
+        proto: u8,
+        nat_port: u16,
+        dst_ip: IpAddr,
+        dst_port: u16,
+    ) -> Option<(IpAddr, u16)> {
+        let mut key = self.rev.get(&(proto, nat_port))?.key;
+        (key.dst_ip, key.dst_port) = (dst_ip, dst_port);
+        (self.fwd.get(&key) == Some(&nat_port)).then_some((key.client_ip, key.client_port))
     }
 
     fn evict_oldest(&mut self) {
@@ -134,6 +167,13 @@ impl L3NatTable {
         for (_, k) in &order[..n] {
             if let Some(e) = self.rev.remove(k) {
                 self.fwd.remove(&e.key);
+                if k.0 == IPPROTO_UDP {
+                    let client = (e.key.client_ip, e.key.client_port);
+                    self.udp_clients.remove(&client);
+                }
+                if e.flows > 1 {
+                    self.fwd.retain(|f, p| (f.proto, *p) != *k);
+                }
             }
         }
     }
@@ -147,8 +187,19 @@ impl L3NatTable {
             self.fwd.remove(&key);
         }
 
-        if self.rev.len() >= MAX_L3_NAT_ENTRIES {
+        if self.fwd.len() >= MAX_L3_NAT_ENTRIES {
             self.evict_oldest();
+        }
+
+        let client = (key.client_ip, key.client_port);
+        if key.proto == IPPROTO_UDP
+            && let Some(&nat_port) = self.udp_clients.get(&client)
+            && let Some(entry) = self.rev.get_mut(&(IPPROTO_UDP, nat_port))
+        {
+            entry.flows += 1;
+            entry.last_active = now;
+            self.fwd.insert(key, nat_port);
+            return Some(nat_port);
         }
 
         if self.info.nat_port_min > self.info.nat_port_max {
@@ -168,10 +219,14 @@ impl L3NatTable {
             if !self.rev.contains_key(&(key.proto, candidate)) {
                 self.next_port = port;
                 self.fwd.insert(key, candidate);
+                if key.proto == IPPROTO_UDP {
+                    self.udp_clients.insert(client, candidate);
+                }
                 self.rev.insert(
                     (key.proto, candidate),
                     NatEntry {
                         key,
+                        flows: 1,
                         last_active: now,
                     },
                 );
@@ -616,14 +671,10 @@ impl L3NatTable {
                 if udp_len < 8 || ihl + udp_len > total_len {
                     return false;
                 }
-                let remote_port = u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]);
                 let nat_port = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
                 let Some(entry) = self.rev.get_mut(&(IPPROTO_UDP, nat_port)) else {
                     return false;
                 };
-                if entry.key.dst_ip != IpAddr::V4(src_ip) || entry.key.dst_port != remote_port {
-                    return false;
-                }
                 let IpAddr::V4(client_v4) = entry.key.client_ip else {
                     return false;
                 };
@@ -724,15 +775,10 @@ impl L3NatTable {
                             ),
                             _ => return false,
                         };
-                        let Some(entry) = self.rev.get(&(inner_proto, nat_port)).copied() else {
-                            return false;
-                        };
-                        if entry.key.dst_ip != IpAddr::V4(inner_dst)
-                            || (!is_icmp_echo && entry.key.dst_port != inner_dst_port)
-                        {
-                            return false;
-                        }
-                        let IpAddr::V4(client_v4) = entry.key.client_ip else {
+                        let inner_dst = IpAddr::V4(inner_dst);
+                        let Some((IpAddr::V4(client_v4), client_port)) =
+                            self.quoted_client(inner_proto, nat_port, inner_dst, inner_dst_port)
+                        else {
                             return false;
                         };
                         let client_bytes = client_v4.octets();
@@ -761,10 +807,10 @@ impl L3NatTable {
                         // 3. Rewrite inner src_port / Echo ID
                         if is_icmp_echo {
                             pkt[inner_off + inner_ihl + 4..inner_off + inner_ihl + 6]
-                                .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                                .copy_from_slice(&client_port.to_be_bytes());
                         } else {
                             pkt[inner_off + inner_ihl..inner_off + inner_ihl + 2]
-                                .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                                .copy_from_slice(&client_port.to_be_bytes());
                         }
 
                         // 4. Recompute outer ICMPv4 checksum cleanly over the small ICMP error body
@@ -847,14 +893,10 @@ impl L3NatTable {
                 if old_udp_csum == 0 {
                     return false;
                 }
-                let remote_port = u16::from_be_bytes([pkt[40], pkt[41]]);
                 let nat_port = u16::from_be_bytes([pkt[42], pkt[43]]);
                 let Some(entry) = self.rev.get_mut(&(IPPROTO_UDP, nat_port)) else {
                     return false;
                 };
-                if entry.key.dst_ip != IpAddr::V6(src_ip) || entry.key.dst_port != remote_port {
-                    return false;
-                }
                 let IpAddr::V6(client_v6) = entry.key.client_ip else {
                     return false;
                 };
@@ -924,15 +966,10 @@ impl L3NatTable {
                             ),
                             _ => return false,
                         };
-                        let Some(entry) = self.rev.get(&(inner_proto, nat_port)).copied() else {
-                            return false;
-                        };
-                        if entry.key.dst_ip != IpAddr::V6(inner_dst)
-                            || (!is_icmp_echo && entry.key.dst_port != inner_dst_port)
-                        {
-                            return false;
-                        }
-                        let IpAddr::V6(client_v6) = entry.key.client_ip else {
+                        let inner_dst = IpAddr::V6(inner_dst);
+                        let Some((IpAddr::V6(client_v6), client_port)) =
+                            self.quoted_client(inner_proto, nat_port, inner_dst, inner_dst_port)
+                        else {
                             return false;
                         };
                         let client_bytes = client_v6.octets();
@@ -940,10 +977,10 @@ impl L3NatTable {
                         pkt[inner_off + 8..inner_off + 24].copy_from_slice(&client_bytes);
                         if is_icmp_echo {
                             pkt[inner_off + 44..inner_off + 46]
-                                .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                                .copy_from_slice(&client_port.to_be_bytes());
                         } else {
                             pkt[inner_off + 40..inner_off + 42]
-                                .copy_from_slice(&entry.key.client_port.to_be_bytes());
+                                .copy_from_slice(&client_port.to_be_bytes());
                         }
                         // Recompute ICMPv6 checksum over IPv6 pseudo-header + ICMPv6 body
                         pkt[42..44].fill(0);
@@ -1136,6 +1173,7 @@ fn build_icmpv6_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     #[test]
     fn oversized_ipv4_without_df_is_natted_then_fragmented_to_the_tunnel_mtu() {
@@ -1202,6 +1240,188 @@ mod tests {
             .filter(|i| !nat.fwd.contains_key(&key(*i)))
             .collect();
         assert_eq!(gone, (0..256).map(|i| i * 2).collect::<Vec<u32>>());
+    }
+
+    fn udp(src: &str, dst: &str) -> Vec<u8> {
+        let (src, dst): (SocketAddr, SocketAddr) = (src.parse().unwrap(), dst.parse().unwrap());
+        let (from, to) = (src.ip(), dst.ip());
+        let mut pkt =
+            crate::tun::build_ip_udp_packet(from, src.port(), to, dst.port(), b"hi").unwrap();
+        if src.is_ipv4() {
+            pkt[4..6].fill(0);
+            pkt[10..12].fill(0);
+            let csum = fold_checksum(checksum_sum(&pkt[..20]));
+            pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+        }
+        pkt
+    }
+
+    fn sent_from(nat: &mut L3NatTable, src: &str, dst: &str) -> u16 {
+        let mut pkt = udp(src, dst);
+        let action = nat.translate_outbound(&mut pkt, Instant::now(), false);
+        assert_eq!(action, OutboundNatAction::Forward);
+        let l4 = if pkt[0] >> 4 == 4 { 20 } else { 40 };
+        u16::from_be_bytes([pkt[l4], pkt[l4 + 1]])
+    }
+
+    fn forget(nat: &mut L3NatTable, src: &str, dst: &str) -> bool {
+        let (src, dst): (SocketAddr, SocketAddr) = (src.parse().unwrap(), dst.parse().unwrap());
+        nat.remove_flow(IPPROTO_UDP, src.ip(), src.port(), dst.ip(), dst.port())
+    }
+
+    #[test]
+    fn a_udp_client_keeps_one_port_and_hears_any_sender() {
+        for (client, other, local, [a, b, a2, stranger]) in [
+            (
+                "192.168.1.10:5000",
+                "192.168.1.10:5001",
+                "172.16.0.2",
+                ["1.1.1.1:3478", "2.2.2.2:3478", "1.1.1.1:99", "3.3.3.3:7"],
+            ),
+            (
+                "[fd00::a]:5000",
+                "[fd00::b]:5000",
+                "[fd01::2]",
+                [
+                    "[2001::1]:3478",
+                    "[2001::2]:3478",
+                    "[2001::1]:99",
+                    "[2001::3]:7",
+                ],
+            ),
+        ] {
+            let mut nat = L3NatTable::new(test_info());
+            let port = sent_from(&mut nat, client, a);
+            assert_eq!(sent_from(&mut nat, client, b), port);
+            assert_eq!(sent_from(&mut nat, client, a2), port);
+            assert_ne!(sent_from(&mut nat, other, a), port);
+            assert_eq!(nat.len(), 2);
+
+            let answer = udp(stranger, &format!("{local}:{port}"));
+            let mut pkt = answer.clone();
+            assert!(nat.translate_inbound(&mut pkt, Instant::now()));
+            assert_eq!(pkt, udp(stranger, client));
+
+            for dst in [a, b] {
+                assert!(forget(&mut nat, client, dst));
+                assert!(!forget(&mut nat, client, dst));
+                assert!(nat.translate_inbound(&mut answer.clone(), Instant::now()));
+            }
+            assert_eq!(sent_from(&mut nat, client, b), port);
+            assert!(forget(&mut nat, client, b) && forget(&mut nat, client, a2));
+            assert!(!nat.translate_inbound(&mut answer.clone(), Instant::now()));
+            assert_eq!(nat.udp_clients.len(), 1);
+            assert_ne!(sent_from(&mut nat, client, a), port);
+            assert_eq!(nat.len(), 2);
+        }
+    }
+
+    #[test]
+    fn an_icmp_error_reaches_a_udp_client_only_about_its_own_destinations() {
+        let (client, a, b) = ("192.168.1.10:5000", "1.1.1.1:3478", "2.2.2.2:3478");
+        let (client6, a6, b6) = ("[fd00::a]:5000", "[2001::1]:3478", "[2001::2]:3478");
+        let mut nat = L3NatTable::new(test_info());
+        for (client, local, asked, others) in [
+            (client, "172.16.0.2", [a, b], ["2.2.2.2:1", "3.3.3.3:3478"]),
+            (
+                client6,
+                "[fd01::2]",
+                [a6, b6],
+                ["[2001::2]:1", "[2001::3]:3478"],
+            ),
+        ] {
+            let port = asked.map(|dst| sent_from(&mut nat, client, dst))[0];
+            let mut error = |dst: &str| {
+                let sent = udp(&format!("{local}:{port}"), dst);
+                let mut pkt = port_unreachable(&sent).unwrap();
+                nat.translate_inbound(&mut pkt, Instant::now())
+                    .then_some(pkt)
+            };
+            for dst in asked {
+                let checksums = if local.starts_with('[') {
+                    [42, 94]
+                } else {
+                    [22, 54]
+                };
+                let mut quoted = error(dst).unwrap();
+                let mut want = port_unreachable(&udp(client, dst)).unwrap();
+                for at in checksums {
+                    quoted[at..at + 2].fill(0);
+                    want[at..at + 2].fill(0);
+                }
+                assert_eq!(quoted, want);
+            }
+            for dst in others {
+                assert!(error(dst).is_none(), "{dst}");
+            }
+        }
+    }
+
+    #[test]
+    fn tcp_from_the_port_of_a_udp_client_keeps_its_own_flows() {
+        let now = Instant::now();
+        let client = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let dst = |i: u8| IpAddr::V4(Ipv4Addr::new(1, 1, 1, i));
+        let key = |proto, client_port, i| NatFlowKey {
+            proto,
+            client_ip: client,
+            client_port,
+            dst_ip: dst(i),
+            dst_port: 443,
+        };
+        let (tcp, udp) = (IPPROTO_TCP, IPPROTO_UDP);
+        for _ in 0..20 {
+            let mut nat = L3NatTable::new(test_info());
+            let port = nat.get_or_alloc(key(udp, 5000, 0), now).unwrap();
+            nat.next_port = port;
+            let ports = [0, 1, 2].map(|i| nat.get_or_alloc(key(tcp, 5000, i), now).unwrap());
+            assert_eq!(ports, [port, port + 1, port + 2]);
+            nat.get_or_alloc(key(udp, 5001, 1), now).unwrap();
+            assert_eq!(nat.get_or_alloc(key(udp, 5000, 9), now), Some(port));
+            assert!(nat.remove_flow(udp, client, 5000, dst(0), 443));
+            assert_eq!(nat.udp_anchor(client, 5000), Some((dst(9), 443)));
+            for i in 0..3 {
+                assert!(nat.remove_flow(tcp, client, 5000, dst(i), 443));
+            }
+            assert_eq!(nat.get_or_alloc(key(udp, 5000, 3), now), Some(port));
+            assert_eq!((nat.fwd.len(), nat.rev.len()), (3, 2));
+        }
+    }
+
+    #[test]
+    fn an_evicted_udp_client_takes_all_its_flows_along() {
+        let mut nat = L3NatTable::new(test_info());
+        let now = Instant::now();
+        let key = |client: u32, dst: u32| NatFlowKey {
+            proto: IPPROTO_UDP,
+            client_ip: IpAddr::V4(Ipv4Addr::from(client)),
+            client_port: 7,
+            dst_ip: IpAddr::V4(Ipv4Addr::from(dst)),
+            dst_port: 443,
+        };
+        for dst in 0..10 {
+            nat.get_or_alloc(key(0, dst), now).unwrap();
+        }
+        nat.get_or_alloc(key(2, 0), now).unwrap();
+        let tcp = NatFlowKey {
+            proto: IPPROTO_TCP,
+            ..key(2, 0)
+        };
+        nat.get_or_alloc(tcp, now).unwrap();
+        let later = now + Duration::from_secs(1);
+        nat.get_or_alloc(key(2, 1), later).unwrap();
+        for client in 13..MAX_L3_NAT_ENTRIES as u32 {
+            let at = now + Duration::from_millis(500);
+            nat.get_or_alloc(key(client, 0), at).unwrap();
+        }
+        assert_eq!(nat.fwd.len(), MAX_L3_NAT_ENTRIES);
+        nat.get_or_alloc(key(1, 0), later).unwrap();
+        assert!((0..10).all(|dst| !nat.fwd.contains_key(&key(0, dst))));
+        assert!((0..2).all(|dst| nat.fwd.contains_key(&key(2, dst))));
+        assert!(!nat.fwd.contains_key(&tcp));
+        let clients = MAX_L3_NAT_ENTRIES - 10 - EVICT_BATCH + 1;
+        assert_eq!((nat.len(), nat.fwd.len()), (clients, clients + 1));
+        assert_eq!(nat.udp_clients.len(), clients);
     }
 
     #[test]

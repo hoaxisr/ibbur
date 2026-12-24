@@ -617,19 +617,39 @@ impl L3BypassManager {
             ),
             _ => return,
         };
-        let key = FlowKey {
+        let mut key = FlowKey {
             src: SocketAddr::new(parsed.dst_ip, client_port),
             dst: SocketAddr::new(parsed.src_ip, remote_port),
         };
-        if let Some(pinned) = self.pinned_flows.get_mut(&(parsed.proto, key))
-            && pinned.leaf_tag.as_ref() == leaf_tag
+        if !self.pin_received(leaf_tag, key, &parsed, now)
+            && parsed.proto == 17
+            && let Some(att) = self.attached.get(leaf_tag)
+            && let Some(anchor) = att.nat.udp_anchor(parsed.dst_ip, client_port)
         {
-            pinned.last_active = now;
-            pinned.conn.add_download(parsed.ip_pkt.len());
-            if parsed.proto == 6 {
-                pinned.tcp_received(parsed.ip_pkt[l4 + 13]);
-            }
+            key.dst = anchor.into();
+            self.pin_received(leaf_tag, key, &parsed, now);
         }
+    }
+
+    fn pin_received(
+        &mut self,
+        leaf_tag: &str,
+        key: FlowKey,
+        parsed: &ParsedIpPacket<'_>,
+        now: Instant,
+    ) -> bool {
+        let Some(pinned) = self.pinned_flows.get_mut(&(parsed.proto, key)) else {
+            return false;
+        };
+        if pinned.leaf_tag.as_ref() != leaf_tag {
+            return false;
+        }
+        pinned.last_active = now;
+        pinned.conn.add_download(parsed.ip_pkt.len());
+        if parsed.proto == 6 {
+            pinned.tcp_received(parsed.ip_pkt[parsed.l4_offset + 13]);
+        }
+        true
     }
 
     fn unpin(&mut self, proto: u8, key: FlowKey) {
@@ -1892,6 +1912,7 @@ mod tests {
         )
         .unwrap();
         mgr.sync_inbound_pin("wg0", &udp_reply, t0 + Duration::from_secs(40));
+        mgr.sync_inbound_pin("wg1", &udp_reply, t0 + Duration::from_secs(400));
         let received = |k| {
             let c = &mgr.pinned_flows.get(&k).unwrap().conn;
             c.download.load(std::sync::atomic::Ordering::Relaxed)
@@ -2204,6 +2225,64 @@ mod tests {
         seg[2..4].copy_from_slice(&1600u16.to_be_bytes());
         rig.mgr.handle_inbound_packet("wg0", seg, tun.as_raw_fd());
         assert_eq!(read().len(), 1600);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unasked_l3_sender_keeps_the_first_udp_flow_of_the_client_alive() {
+        let mut rig = L3Rig::new("[]");
+        let other = Ipv4Addr::new(192, 0, 2, 10);
+        let ask = |dst| build_ipv4_udp_packet(L3_CLIENT, 6000, dst, 4500, b"ask").unwrap();
+        let stranger = Ipv4Addr::new(192, 0, 2, 11);
+        let news = build_ipv4_udp_packet(stranger, 9, L3_CLIENT, 6000, b"news").unwrap();
+        let start = Instant::now();
+        let port = rig.out(&ask(L3_SERVER)).unwrap();
+        assert_eq!(rig.out(&ask(other)), Some(port));
+        rig.mgr
+            .sync_inbound_pin("wg0", &news, start + Duration::from_secs(150));
+        let answer = build_ipv4_udp_packet(other, 4500, L3_CLIENT, 6000, b"yes").unwrap();
+        rig.mgr
+            .sync_inbound_pin("wg0", &answer, start + Duration::from_secs(5));
+        let left = |rig: &L3Rig| {
+            let flows = rig.mgr.pinned_flows.iter();
+            let flows = flows.map(|((_, k), f)| {
+                let got = f.conn.download.load(std::sync::atomic::Ordering::Relaxed);
+                (k.dst.ip(), got)
+            });
+            flows.collect::<Vec<_>>()
+        };
+        assert_eq!(rig.alive(203), (2, 1, 2));
+        assert_eq!(rig.alive(210), (1, 1, 1));
+        assert_eq!(left(&rig), [(L3_SERVER.into(), 32)]);
+
+        assert_eq!(rig.out(&ask(other)), Some(port));
+        let first = FlowKey {
+            src: SocketAddr::new(L3_CLIENT.into(), 6000),
+            dst: SocketAddr::new(L3_SERVER.into(), 4500),
+        };
+        rig.mgr.unpin(17, first);
+        rig.mgr
+            .sync_inbound_pin("wg0", &news, start + Duration::from_secs(300));
+        assert_eq!(rig.alive(400), (1, 1, 1));
+        assert_eq!(left(&rig), [(other.into(), 32)]);
+        assert_eq!(rig.alive(510), (0, 0, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_unasked_tcp_segment_does_not_touch_the_flow_of_a_udp_anchor() {
+        let mut rig = L3Rig::new("[]");
+        let ask = build_ipv4_udp_packet(L3_CLIENT, 6000, L3_SERVER, 4500, b"ask").unwrap();
+        rig.out(&ask).unwrap();
+        rig.out(&tcp_segment(L3_CLIENT, 6000, L3_SERVER, 4500, 0x02))
+            .unwrap();
+        let stranger = Ipv4Addr::new(192, 0, 2, 11);
+        let reset = tcp_segment(stranger, 9, L3_CLIENT, 6000, 0x04);
+        rig.mgr.sync_inbound_pin("wg0", &reset, Instant::now());
+        for f in rig.mgr.pinned_flows.values() {
+            let got = f.conn.download.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(got, 0);
+        }
     }
 
     #[cfg(target_os = "linux")]
