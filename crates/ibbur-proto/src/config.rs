@@ -315,6 +315,8 @@ pub struct CacheFileConfig {
     pub path: Option<String>,
     #[serde(default)]
     pub store_fakeip: bool,
+    #[serde(default)]
+    pub store_dns: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

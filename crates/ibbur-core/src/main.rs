@@ -20,7 +20,7 @@ use ibbur_proto::config::LogConfig;
 use ibbur_proto::{
     Config, DomainResolver, LogBroadcaster, LogFormat, OutboundLookup, std_format, std_log,
 };
-use ibbur_router::{DnsServer, FakeIpPool, Router};
+use ibbur_router::{DnsCache, DnsServer, FakeIpPool, Router};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -1080,6 +1080,15 @@ fn fakeip_store(cfg: &Config) -> Option<Arc<ibbur_proto::cache_file::CacheFile>>
         .map(Arc::new)
 }
 
+fn dns_store(cfg: &Config) -> Option<Arc<ibbur_proto::cache_file::CacheFile>> {
+    let experimental = cfg.experimental.as_ref()?;
+    let stored = experimental.cache_file.as_ref()?.store_dns;
+    stored
+        .then(|| ibbur_proto::cache_file::CacheFile::from_config(cfg))
+        .flatten()
+        .map(Arc::new)
+}
+
 fn load_fakeip(store: Option<&ibbur_proto::cache_file::CacheFile>, pool: Option<&FakeIpPool>) {
     if let (Some(store), Some(pool)) = (store, pool)
         && let Some(bytes) = store.get("fakeip", "pool")
@@ -1118,7 +1127,7 @@ async fn start_instance(
     cfg: Config,
     fakeip: Option<Arc<FakeIpPool>>,
     fakeip_store: Option<Arc<ibbur_proto::cache_file::CacheFile>>,
-) -> Result<()> {
+) -> Result<Option<Arc<DnsCache>>> {
     let logger = start_logger(&cfg.log.clone().unwrap_or_default());
     let (router, outbounds, dns) =
         create(&cfg, fakeip.clone()).map_err(|e| anyhow::anyhow!("create service: {e:#}"))?;
@@ -1179,6 +1188,11 @@ async fn start_instance(
     } else {
         None
     };
+
+    let dns_cache = dns
+        .as_ref()
+        .zip(dns_store(&cfg))
+        .and_then(|(dns, store)| dns.persist_cache(store));
 
     // Start background health probes for urltest/fallback groups after DNS resolver is wired
     bg_tasks.extend(outbounds.start_background_tasks());
@@ -1269,7 +1283,7 @@ async fn start_instance(
     );
 
     drop((inbound_handles, bg_tasks));
-    Ok(())
+    Ok(dns_cache)
 }
 
 enum RunSignal {
@@ -1345,7 +1359,7 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         let fakeip = build_fakeip_pool(&cfg)?;
         let store = fakeip_store(&cfg);
         load_fakeip(store.as_deref(), fakeip.as_deref());
-        instance.block_on(start_instance(cfg, fakeip.clone(), store.clone()))?;
+        let dns_cache = instance.block_on(start_instance(cfg, fakeip.clone(), store.clone()))?;
         let next = loop {
             match control.block_on(signals.next()) {
                 RunSignal::Stop => break None,
@@ -1360,6 +1374,9 @@ fn run_with_reload(args: &[String]) -> Result<()> {
         instance.block_on(ibbur_outbound::portmap::release_all());
         instance.shutdown_timeout(std::time::Duration::from_secs(5));
         save_fakeip(store.as_deref(), fakeip.as_deref());
+        if let Some(cache) = dns_cache {
+            cache.save();
+        }
         match next {
             Some(c) => cfg = c,
             None => return Ok(()),
@@ -1554,6 +1571,21 @@ mod tests {
         pool.as_ref().unwrap().allocate_v4("x.test");
         save_fakeip(fakeip_store(&cfg).as_deref(), pool.as_deref());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_dns_cache_is_stored_only_when_the_cache_file_and_store_dns_are_on() {
+        for (cache_file, want) in [
+            (r#"{"enabled":true,"path":"x","store_dns":true}"#, true),
+            (r#"{"enabled":true,"path":"x"}"#, false),
+            (r#"{"enabled":false,"path":"x","store_dns":true}"#, false),
+        ] {
+            let cfg = Config::from_json_str(&format!(
+                r#"{{"experimental":{{"cache_file":{cache_file}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(dns_store(&cfg).is_some(), want, "{cache_file}");
+        }
     }
 
     #[test]

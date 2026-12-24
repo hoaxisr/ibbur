@@ -1,5 +1,6 @@
 pub mod autolist;
 pub mod dns;
+mod dns_cache;
 pub mod fakeip;
 mod neighbor;
 pub mod router;
@@ -13,6 +14,7 @@ pub use autolist::{
     normalize_and_validate_domain,
 };
 pub use dns::{DnsServer, LookupOptions, join_ips};
+pub use dns_cache::DnsCache;
 pub use fakeip::FakeIpPool;
 pub use router::{
     MatchContext, ResolveRequest, Resume, RouteAction, RouteDecision, RouteStep, Router, RuleInfo,

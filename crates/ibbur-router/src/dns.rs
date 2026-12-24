@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
-use lru::LruCache;
 use rustls::pki_types::ServerName;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,6 +18,7 @@ use tokio_rustls::TlsConnector;
 use ibbur_crypto::quic_detour::DetourUdp;
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config};
+use ibbur_proto::cache_file::CacheFile;
 use ibbur_proto::config::{
     DnsConfig, DnsOptimistic, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr,
 };
@@ -27,6 +27,7 @@ use ibbur_proto::{
 };
 
 use crate::autolist::unwrap_v4_mapped;
+use crate::dns_cache::{CachedDnsReply, DnsCache, DnsCacheKey};
 use crate::fakeip::FakeIpPool;
 use crate::ruleset::{
     DESTINATION_ADDRESS, Flow, Groups, RuleSetMap, RuleSets, SOURCE_ADDRESS, matches_suffix_set,
@@ -883,14 +884,6 @@ impl CompiledDnsRule {
     }
 }
 
-struct CachedDnsReply {
-    wire: Vec<u8>,
-    expires_at: Instant,
-}
-
-type DnsCacheKey = (String, String, u16, Option<EdnsClientSubnet>);
-type DnsCache = Mutex<LruCache<DnsCacheKey, CachedDnsReply>>;
-
 /// Built-in DNS server with sing-box `dns.rules`, shared `.srs` `rule_set` matching,
 /// rule-scoped FakeIP synthesis, bounded TTL LRU caching, EDNS0 Client Subnet (`client_subnet`),
 /// and UDP/TCP/DoT/DoH/DoQ/DoH3 + `detour` upstreams.
@@ -911,7 +904,7 @@ pub struct DnsServer {
     default_mark: SockMark,
     default_strategy: Option<String>,
     default_client_subnet: Option<EdnsClientSubnet>,
-    cache: Option<DnsCache>,
+    cache: Option<Arc<DnsCache>>,
     forward_sem: Arc<Semaphore>,
     net_epoch: AtomicU32,
     timeout: Duration,
@@ -1124,7 +1117,7 @@ impl DnsServer {
         let cache = if cfg.disable_cache {
             None
         } else {
-            Some(Mutex::new(LruCache::new(
+            Some(Arc::new(DnsCache::new(
                 NonZeroUsize::new(cache_cap).unwrap(),
             )))
         };
@@ -1199,7 +1192,7 @@ impl DnsServer {
             },
             default_strategy: None,
             default_client_subnet: None,
-            cache: Some(Mutex::new(LruCache::new(
+            cache: Some(Arc::new(DnsCache::new(
                 NonZeroUsize::new(DNS_CACHE_CAPACITY).unwrap(),
             ))),
             forward_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_DNS_FORWARDS)),
@@ -1224,8 +1217,18 @@ impl DnsServer {
 
     pub fn clear_cache(&self) {
         if let Some(cache) = &self.cache {
-            cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            cache.clear();
         }
+    }
+
+    pub fn persist_cache(&self, file: Arc<CacheFile>) -> Option<Arc<DnsCache>> {
+        let cache = self.cache.as_ref()?;
+        let local = self.servers.iter();
+        let local = local.filter(|s| matches!(s.upstream, DnsUpstream::Local));
+        let mut local: Vec<String> = local.map(|s| s.tag.clone()).collect();
+        local.push("__local__".to_string());
+        cache.persist(file, self.optimistic.unwrap_or_default(), local);
+        Some(Arc::clone(cache))
     }
 
     pub async fn run(self: Arc<Self>) -> Result<()> {
@@ -7534,6 +7537,167 @@ mod tests {
         for (_, v) in srv.cache.as_ref().unwrap().lock().unwrap().iter_mut() {
             v.expires_at = Instant::now() - by;
         }
+    }
+
+    struct CacheDir(std::path::PathBuf);
+
+    impl CacheDir {
+        fn new(name: &str) -> Self {
+            let p = std::env::temp_dir().join(format!("ibbur-dns-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+
+        fn file(&self) -> Arc<CacheFile> {
+            Arc::new(CacheFile::new(self.0.join("cache.db")))
+        }
+    }
+
+    impl Drop for CacheDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stored_answer_outlives_a_restart_with_the_time_it_has_left() {
+        let dir = CacheDir::new("restart");
+        let (port, hits) = counting_upstream().await;
+        let srv = optimistic_server(port, None);
+        let cache = srv.persist_cache(dir.file()).unwrap();
+        ask(&srv).await;
+        for (_, v) in srv.cache.as_ref().unwrap().lock().unwrap().iter_mut() {
+            v.expires_at = Instant::now() + Duration::from_secs(100);
+        }
+        drop(srv);
+        cache.save();
+        let srv = optimistic_server(port, None);
+        srv.persist_cache(dir.file());
+        let (a, ttl, _) = ask(&srv).await;
+        assert_eq!(a, vec![1, 1, 1, 1]);
+        assert!((97..=100).contains(&ttl), "{ttl}");
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_stored_answer_past_its_ttl_comes_back_only_inside_the_optimistic_window() {
+        let minute = Some(serde_json::json!({"enabled": true, "timeout": "60s"}));
+        for (age, before, after, want) in [
+            (30, &minute, &minute, vec![1, 1, 1, 1]),
+            (30, &minute, &None, vec![2, 2, 2, 2]),
+            (
+                90,
+                &minute,
+                &Some(serde_json::json!(true)),
+                vec![2, 2, 2, 2],
+            ),
+        ] {
+            let dir = CacheDir::new("stale");
+            let (port, _) = counting_upstream().await;
+            let srv = optimistic_server(port, before.clone());
+            let cache = srv.persist_cache(dir.file()).unwrap();
+            ask(&srv).await;
+            age_cache(&srv, Duration::from_secs(age));
+            cache.save();
+            let srv = optimistic_server(port, after.clone());
+            srv.persist_cache(dir.file());
+            for (_, v) in srv.cache.as_ref().unwrap().lock().unwrap().iter() {
+                assert!(v.expires_at <= Instant::now() - Duration::from_secs(age));
+            }
+            assert_eq!(ask(&srv).await.0, want, "{age} {after:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_flushed_cache_is_gone_from_the_file_too() {
+        let dir = CacheDir::new("flush");
+        let (port, _) = counting_upstream().await;
+        let srv = optimistic_server(port, None);
+        let cache = srv.persist_cache(dir.file()).unwrap();
+        ask(&srv).await;
+        cache.save();
+        srv.clear_cache();
+        let srv = optimistic_server(port, None);
+        srv.persist_cache(dir.file());
+        assert_eq!(ask(&srv).await.0, vec![2, 2, 2, 2]);
+    }
+
+    fn put_reply(srv: &DnsServer, tag: &str, name: &str, ecs: Option<&str>) {
+        srv.cache.as_ref().unwrap().lock().unwrap().put(
+            (
+                tag.to_string(),
+                name.to_string(),
+                QTYPE_A,
+                ecs.map(|e| parse_edns_client_subnet(e).unwrap()),
+            ),
+            CachedDnsReply {
+                wire: vec![7; 20],
+                expires_at: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
+    fn cached_keys(srv: &DnsServer) -> Vec<DnsCacheKey> {
+        let cache = srv.cache.as_ref().unwrap().lock().unwrap();
+        cache.iter().map(|(k, _)| k.clone()).collect()
+    }
+
+    #[test]
+    fn stored_answers_keep_their_subnet_and_order_and_local_servers_are_left_out() {
+        let dir = CacheDir::new("keys");
+        let server = || {
+            let cfg = serde_json::json!({"servers": [
+                {"type": "udp", "tag": "u", "server": "127.0.0.1"},
+                {"type": "local", "tag": "sys"}
+            ]});
+            DnsServer::from_config(&serde_json::from_value(cfg).unwrap(), None, None).unwrap()
+        };
+        let srv = server();
+        let cache = srv.persist_cache(dir.file()).unwrap();
+        put_reply(&srv, "u", "a.test", Some("192.0.2.0/24"));
+        put_reply(&srv, "u", "a.test", Some("2001:db8::/56"));
+        put_reply(&srv, "u", "a.test", None);
+        let want = cached_keys(&srv);
+        put_reply(&srv, "sys", "a.test", None);
+        put_reply(&srv, "__local__", "a.test", None);
+        cache.save();
+        let srv = server();
+        srv.persist_cache(dir.file());
+        assert_eq!(want.len(), 3);
+        assert_eq!(cached_keys(&srv), want);
+    }
+
+    #[test]
+    fn a_cut_or_foreign_snapshot_is_ignored() {
+        let dir = CacheDir::new("cut");
+        let srv = optimistic_server(1, None);
+        let cache = srv.persist_cache(dir.file()).unwrap();
+        put_reply(&srv, "u", "a.test", Some("192.0.2.0/24"));
+        cache.save();
+        let whole = dir.file().get("dns_cache", "replies").unwrap();
+        let loaded = |bytes: &[u8]| {
+            dir.file().put("dns_cache", "replies", bytes).unwrap();
+            let srv = optimistic_server(1, None);
+            srv.persist_cache(dir.file());
+            cached_keys(&srv).len()
+        };
+        assert_eq!(loaded(&whole), 1);
+        for cut in 0..whole.len() {
+            assert_eq!(loaded(&whole[..cut]), 0, "{cut}");
+        }
+        let expires = whole.len() - 20 - 4 - 8;
+        for secs in [u64::MAX, i64::MAX as u64, 1 << 40] {
+            let mut far = whole.clone();
+            far[expires..expires + 8].copy_from_slice(&secs.to_be_bytes());
+            assert_eq!(loaded(&far), 0, "{secs}");
+        }
+        for (_, v) in srv.cache.as_ref().unwrap().lock().unwrap().iter_mut() {
+            v.wire.truncate(11);
+        }
+        cache.save();
+        let headless = dir.file().get("dns_cache", "replies").unwrap();
+        assert_eq!(loaded(&headless), 0);
     }
 
     async fn ask(srv: &DnsServer) -> (Vec<u8>, u32, Duration) {

@@ -1,8 +1,9 @@
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 struct Core {
@@ -154,4 +155,67 @@ fn sigterm_exits_cleanly() {
     assert!(wait_until(|| !alive(&mut core)));
     let status = core.child.wait().unwrap();
     assert!(status.success(), "{status}: {}", stderr_of(core));
+}
+
+fn counting_dns() -> (u16, Arc<AtomicU32>) {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicU32::new(0));
+    let seen = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1500];
+        while let Ok((_, from)) = sock.recv_from(&mut buf) {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut reply = buf[..2].to_vec();
+            reply.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
+            reply.extend_from_slice(QUESTION);
+            reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
+            let _ = sock.send_to(&reply, from);
+        }
+    });
+    (port, hits)
+}
+
+const QUESTION: &[u8] = b"\x01a\x04test\x00\x00\x01\x00\x01";
+
+fn ask_a(port: u16) -> Vec<u8> {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut query = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    query.extend_from_slice(QUESTION);
+    sock.send_to(&query, ("127.0.0.1", port)).unwrap();
+    let mut buf = [0u8; 1500];
+    let n = sock.recv(&mut buf).unwrap();
+    buf[n - 4..n].to_vec()
+}
+
+#[test]
+fn sighup_keeps_the_stored_dns_answers() {
+    let (a, b, c, dns) = (free_port(), free_port(), free_port(), free_port());
+    let (upstream, hits) = counting_dns();
+    let core = start("dns", a);
+    let config = |port: u16| {
+        serde_json::json!({
+            "inbounds": [
+                {"type": "direct", "tag": "dns", "listen": "127.0.0.1", "listen_port": dns, "network": "udp"},
+                {"type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": port}
+            ],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "dns": {"servers": [
+                {"type": "udp", "tag": "u", "server": "127.0.0.1", "server_port": upstream}
+            ]},
+            "route": {"rules": [{"inbound": ["dns"], "action": "hijack-dns"}]},
+            "experimental": {"cache_file": {
+                "enabled": true, "path": core.dir.join("cache.db"), "store_dns": true
+            }}
+        })
+        .to_string()
+    };
+    for port in [b, c] {
+        write_config(&core, &config(port));
+        signal(&core, "-HUP");
+        assert!(wait_until(|| listening(port)), "{port} never opened");
+        assert_eq!(ask_a(dns), [192, 0, 2, 1]);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }
