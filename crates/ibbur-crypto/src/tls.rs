@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
+use ibbur_proto::config::{StringOrVec, TlsConfig, go_base64};
 use p256::ecdsa::{
     Signature as P256Signature, SigningKey as P256SigningKey, signature::Signer as _,
 };
@@ -16,8 +17,10 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, Signer as RustlsSigner, SigningKey as RustlsSigningKey};
 use rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, RootCertStore, SignatureAlgorithm,
-    SignatureScheme,
+    SignatureScheme, SupportedProtocolVersion,
+    version::{TLS12, TLS13},
 };
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -71,21 +74,13 @@ pub fn pure_rust_provider() -> Arc<CryptoProvider> {
     crypto_provider()
 }
 
-/// Builds a `quinn_proto::crypto::ClientConfig` (for Hysteria2 / TUIC / Naive H3).
-pub fn build_quic_client_config(
+pub fn quic_client_config(
+    tls: Option<&TlsConfig>,
     alpn: &[String],
-    insecure: bool,
+    client_key: Option<&P256SigningKey>,
+    pinned_p256_point: Option<[u8; 65]>,
 ) -> Result<Arc<crate::quic_crypto::PureQuicClientConfig>> {
-    build_quic_client_config_with_ca(alpn, insecure, &[])
-}
-
-/// Builds a `quinn_proto::crypto::ClientConfig` with optional extra PEM CA certificates.
-pub fn build_quic_client_config_with_ca(
-    alpn: &[String],
-    insecure: bool,
-    extra_ca_pems: &[String],
-) -> Result<Arc<crate::quic_crypto::PureQuicClientConfig>> {
-    let tls_cfg = build_tls_client_config_with_ca(alpn, insecure, extra_ca_pems)?;
+    let tls_cfg = tls_client_config(tls, alpn, client_key, pinned_p256_point)?;
     Ok(Arc::new(crate::quic_crypto::PureQuicClientConfig::new(
         tls_cfg,
     )?))
@@ -191,7 +186,11 @@ pub fn parse_pem_certificates(pem: &str) -> Result<Vec<CertificateDer<'static>>>
 }
 
 pub fn build_tls_client_config(alpn: &[String], insecure: bool) -> Result<Arc<ClientConfig>> {
-    build_tls_client_config_with_ca(alpn, insecure, &[])
+    let tls = TlsConfig {
+        insecure,
+        ..TlsConfig::default()
+    };
+    tls_client_config(Some(&tls), alpn, None, None)
 }
 
 /// Builds a `ServerCertVerifier` supporting `insecure`, ECDSA P-256 SPKI pinning (Cloudflare WARP),
@@ -336,40 +335,120 @@ pub fn build_utls_quic_client_config(
     Arc::new(crate::quic_crypto::UtlsQuicClientConfig::new(cfg))
 }
 
-/// Builds a `rustls::ClientConfig`, pinning custom PEM root certificates when provided.
-pub fn build_tls_client_config_with_ca(
-    alpn: &[String],
-    insecure: bool,
-    extra_ca_pems: &[String],
-) -> Result<Arc<ClientConfig>> {
-    let provider = pure_rust_provider();
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .context("failed to build rustls protocol versions")?;
-
-    let mut cfg = if insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier { provider }))
-            .with_no_client_auth()
-    } else if !extra_ca_pems.is_empty() {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(build_server_cert_verifier(
-                false,
-                extra_ca_pems,
-                None,
-            )?)
-            .with_no_client_auth()
-    } else {
-        builder
-            .with_root_certificates(root_cert_store())
-            .with_no_client_auth()
-    };
-
-    if !alpn.is_empty() {
-        cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+/// Loads inline `tls.certificate` PEM entries (supporting both multi-block arrays and sing-box
+/// line-split PEM arrays) and optional `tls.certificate_path` file.
+pub fn load_tls_ca_pems(tls: &TlsConfig) -> Result<Vec<String>> {
+    let mut pems = Vec::new();
+    let inline_parts: Vec<&str> = tls
+        .certificate
+        .0
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !inline_parts.is_empty() {
+        pems.push(inline_parts.join("\n"));
     }
+    if let Some(path) = tls
+        .certificate_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read tls.certificate_path '{path}'"))?;
+        if content.trim().is_empty() {
+            bail!("tls.certificate_path '{path}' is empty");
+        }
+        pems.push(content);
+    }
+    Ok(pems)
+}
+
+fn protocol_versions(tls: &TlsConfig) -> Result<Vec<&'static SupportedProtocolVersion>> {
+    let bound = |field: &str, value: &Option<String>| match value.as_deref().unwrap_or("") {
+        "" => Ok(None),
+        "1.0" | "1.1" | "1.2" => Ok(Some(12)),
+        "1.3" => Ok(Some(13)),
+        other => bail!("parse {field}: unknown tls version:{other}"),
+    };
+    let min = bound("min_version", &tls.min_version)?.unwrap_or(12);
+    let max = bound("max_version", &tls.max_version)?.unwrap_or(13);
+    Ok([(12, &TLS12), (13, &TLS13)]
+        .into_iter()
+        .filter(|(v, _)| (min..=max).contains(v))
+        .map(|(_, version)| version)
+        .collect())
+}
+
+fn certificate_pins(tls: &TlsConfig) -> Result<Option<PinnedHashVerifier>> {
+    let decode = |list: &StringOrVec| list.0.iter().map(|p| go_base64(p)).collect::<Result<_>>();
+    let pins = PinnedHashVerifier {
+        provider: crypto_provider(),
+        certificates: decode(&tls.certificate_sha256)?,
+        public_keys: decode(&tls.certificate_public_key_sha256)?,
+    };
+    if pins.certificates.is_empty() && pins.public_keys.is_empty() {
+        return Ok(None);
+    }
+    if !tls.certificate.0.is_empty()
+        || tls
+            .certificate_path
+            .as_deref()
+            .is_some_and(|p| !p.is_empty())
+    {
+        bail!(
+            "certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path"
+        );
+    }
+    Ok(Some(pins))
+}
+
+pub fn check_tls_options(tls: &TlsConfig) -> Result<()> {
+    certificate_pins(tls)?;
+    protocol_versions(tls)?;
+    Ok(())
+}
+
+pub fn server_cert_verifier(
+    tls: Option<&TlsConfig>,
+    pinned_p256_point: Option<[u8; 65]>,
+) -> Result<Arc<dyn ServerCertVerifier>> {
+    let Some(tls) = tls else {
+        return build_server_cert_verifier(false, &[], pinned_p256_point);
+    };
+    check_tls_options(tls)?;
+    match certificate_pins(tls)? {
+        Some(pins) => Ok(Arc::new(pins)),
+        None => {
+            build_server_cert_verifier(tls.insecure, &load_tls_ca_pems(tls)?, pinned_p256_point)
+        }
+    }
+}
+
+pub fn tls_client_config(
+    tls: Option<&TlsConfig>,
+    alpn: &[String],
+    client_key: Option<&P256SigningKey>,
+    pinned_p256_point: Option<[u8; 65]>,
+) -> Result<Arc<ClientConfig>> {
+    let verifier = server_cert_verifier(tls, pinned_p256_point)?;
+    let versions = match tls {
+        Some(tls) => protocol_versions(tls)?,
+        None => rustls::DEFAULT_VERSIONS.to_vec(),
+    };
+    let builder = ClientConfig::builder_with_provider(pure_rust_provider())
+        .with_protocol_versions(&versions)
+        .context("failed to build rustls protocol versions")?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier);
+    let mut cfg = match client_key {
+        Some(key) => builder.with_client_cert_resolver(build_p256_client_cert_resolver(key)),
+        None => builder.with_no_client_auth(),
+    };
+    cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
+    cfg.enable_sni = !tls.is_some_and(|t| t.disable_sni);
     Ok(Arc::new(cfg))
 }
 
@@ -865,78 +944,73 @@ impl ServerCertVerifier for PinnedSpkiServerCertVerifier {
     }
 }
 
-/// Builds a `rustls::ClientConfig` for MASQUE (HTTP/2 or HTTP/3), supporting
-/// optional ECDSA P-256 self-signed mTLS client authentication and optional ECDSA P-256
-/// endpoint SPKI pinning (Cloudflare WARP / `usque`), custom CA PEMs, or `insecure`.
-pub fn build_masque_tls_client_config(
-    alpn: &[String],
-    client_key: Option<&P256SigningKey>,
-    pinned_p256_point: Option<[u8; 65]>,
-    insecure: bool,
-    extra_ca_pems: &[String],
-) -> Result<Arc<ClientConfig>> {
-    let provider = pure_rust_provider();
-    let builder = ClientConfig::builder_with_provider(Arc::clone(&provider))
-        .with_safe_default_protocol_versions()
-        .context("failed to build rustls protocol versions for MASQUE")?;
-
-    let wants_auth = if insecure {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(InsecureServerCertVerifier { provider }))
-    } else if let Some(expected_p256_point) = pinned_p256_point {
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedSpkiServerCertVerifier {
-                provider,
-                expected_p256_point,
-            }))
-    } else if !extra_ca_pems.is_empty() {
-        let mut store = RootCertStore::empty();
-        let mut added = 0usize;
-        for pem in extra_ca_pems {
-            let parsed = parse_pem_certificates(pem)?;
-            let (ok, _) = store.add_parsable_certificates(parsed);
-            added += ok;
-        }
-        if added == 0 {
-            bail!("custom MASQUE TLS CA list contained no valid certificates");
-        }
-        builder.with_root_certificates(store)
-    } else {
-        builder.with_root_certificates(root_cert_store())
-    };
-
-    let mut cfg = if let Some(key) = client_key {
-        wants_auth
-            .with_client_cert_resolver(Arc::new(DynamicP256ClientCertResolver { key: key.clone() }))
-    } else {
-        wants_auth.with_no_client_auth()
-    };
-    if !alpn.is_empty() {
-        cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
-    }
-    Ok(Arc::new(cfg))
+#[derive(Debug)]
+struct PinnedHashVerifier {
+    provider: Arc<CryptoProvider>,
+    certificates: Vec<Vec<u8>>,
+    public_keys: Vec<Vec<u8>>,
 }
 
-/// Builds a `quinn_proto::crypto::ClientConfig` for MASQUE over HTTP/3 (QUIC).
-pub fn build_masque_quic_client_config(
-    alpn: &[String],
-    client_key: Option<&P256SigningKey>,
-    pinned_p256_point: Option<[u8; 65]>,
-    insecure: bool,
-    extra_ca_pems: &[String],
-) -> Result<Arc<crate::quic_crypto::PureQuicClientConfig>> {
-    let tls_cfg = build_masque_tls_client_config(
-        alpn,
-        client_key,
-        pinned_p256_point,
-        insecure,
-        extra_ca_pems,
-    )?;
-    Ok(Arc::new(crate::quic_crypto::PureQuicClientConfig::new(
-        tls_cfg,
-    )?))
+impl ServerCertVerifier for PinnedHashVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        let certificate = Sha256::digest(end_entity);
+        if self.certificates.iter().any(|p| p[..] == certificate[..]) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let public_key = extract_x509_spki_der(end_entity)
+            .map(Sha256::digest)
+            .map_err(|e| TlsError::General(format!("parse leaf certificate: {e}")))?;
+        if self.public_keys.iter().any(|p| p[..] == public_key[..]) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        let b64 = base64::engine::general_purpose::STANDARD;
+        Err(TlsError::General(format!(
+            "unrecognized peer certificate: sha256 {}, public key sha256 {}",
+            b64.encode(certificate),
+            b64.encode(public_key)
+        )))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
 const MAX_FRAGMENT_CH_LEN: usize = 16_384;
@@ -1312,6 +1386,32 @@ pub async fn probe_tls_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::ProtocolVersion;
+
+    fn with_ca(pem: &str) -> TlsConfig {
+        TlsConfig {
+            certificate: StringOrVec(vec![pem.to_string()]),
+            ..TlsConfig::default()
+        }
+    }
+
+    #[test]
+    fn load_tls_ca_pems_handles_singbox_line_split_certificate_array() {
+        let tls = TlsConfig {
+            enabled: true,
+            certificate: StringOrVec(vec![
+                "-----BEGIN CERTIFICATE-----".to_string(),
+                "AQIDBA==".to_string(),
+                "-----END CERTIFICATE-----".to_string(),
+            ]),
+            ..Default::default()
+        };
+        let pems = load_tls_ca_pems(&tls).unwrap();
+        assert_eq!(pems.len(), 1);
+        let certs = parse_pem_certificates(&pems[0]).unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].as_ref(), &[1, 2, 3, 4]);
+    }
 
     fn verify_with_ca(ca: &str, presented: &str, name: &str) -> Result<(), TlsError> {
         let v = build_server_cert_verifier(false, &[ca.to_string()], None).unwrap();
@@ -1348,7 +1448,7 @@ mod tests {
             tls.write_all(b"ok").await.unwrap();
             tls.flush().await.unwrap();
         });
-        let cfg = build_tls_client_config_with_ca(&[], false, &[pem.to_string()]).unwrap();
+        let cfg = tls_client_config(Some(&with_ca(pem)), &[], None, None).unwrap();
         let name = ServerName::try_from("anchor.test".to_string()).unwrap();
         let mut tls = tokio_rustls::TlsConnector::from(cfg)
             .connect(name, c)
@@ -1358,6 +1458,117 @@ mod tests {
         tls.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"ok");
         srv.await.unwrap();
+    }
+
+    async fn anchor_handshake(tls: serde_json::Value) -> Result<ProtocolVersion> {
+        let cert = parse_pem_certificates(include_str!("testdata/anchor.pem"))?.remove(0);
+        let mut sec1 = vec![0x30, 0x31, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1.extend_from_slice(&[0u8; 31]);
+        sec1.push(11);
+        sec1.extend_from_slice(&[
+            0xa0, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+        ]);
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert],
+                rustls::pki_types::PrivateKeyDer::Sec1(sec1.into()),
+            )?;
+        let (c, s) = tokio::io::duplex(65_536);
+        tokio::spawn(tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg)).accept(s));
+        let cfg = tls_client_config(Some(&serde_json::from_value(tls)?), &[], None, None)?;
+        let tls = TlsConnector::from(cfg)
+            .connect(ServerName::try_from("elsewhere.test")?, c)
+            .await?;
+        Ok(tls.get_ref().1.protocol_version().unwrap())
+    }
+
+    const ANCHOR_CERT_PIN: &str = "0wSEZji97LFbr0TxneWiW8eVKfmjeAjXqWz8ntcD8KE=";
+    const ANCHOR_KEY_PIN: &str = "Ia8RCqPqO5cFzGN0gwzlvaUh2QHFIV+IYEzHg4WEXcA=";
+
+    #[tokio::test]
+    async fn a_pinned_certificate_or_key_is_trusted_without_roots_or_name() {
+        for tls in [
+            serde_json::json!({"certificate_sha256": ANCHOR_CERT_PIN}),
+            serde_json::json!({"certificate_public_key_sha256": ["AAAA", ANCHOR_KEY_PIN]}),
+        ] {
+            anchor_handshake(tls).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_pin_refuses_the_server_even_with_insecure() {
+        for tls in [
+            serde_json::json!({"insecure": true, "certificate_sha256": ANCHOR_KEY_PIN}),
+            serde_json::json!({"insecure": true, "certificate_public_key_sha256": ANCHOR_CERT_PIN}),
+        ] {
+            let err = anchor_handshake(tls).await.unwrap_err().to_string();
+            assert!(
+                err.contains(&format!(
+                    "unrecognized peer certificate: sha256 {ANCHOR_CERT_PIN}, public key sha256 {ANCHOR_KEY_PIN}"
+                )),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn version_bounds_pick_the_negotiated_version() {
+        use ProtocolVersion::{TLSv1_2, TLSv1_3};
+        for (min, max, want) in [
+            ("", "", TLSv1_3),
+            ("1.0", "1.2", TLSv1_2),
+            ("1.2", "1.3", TLSv1_3),
+            ("1.3", "", TLSv1_3),
+            ("", "1.2", TLSv1_2),
+        ] {
+            let tls = serde_json::json!({"insecure": true, "min_version": min, "max_version": max});
+            assert_eq!(anchor_handshake(tls).await.unwrap(), want, "{min}..{max}");
+        }
+        let tls = TlsConfig {
+            min_version: Some("1.3".to_string()),
+            ..TlsConfig::default()
+        };
+        assert_eq!(protocol_versions(&tls).unwrap(), [&TLS13]);
+    }
+
+    #[test]
+    fn disable_sni_keeps_the_name_out_of_the_hello() {
+        for disable_sni in [false, true] {
+            let tls = TlsConfig {
+                disable_sni,
+                ..TlsConfig::default()
+            };
+            let cfg = tls_client_config(Some(&tls), &[], None, None).unwrap();
+            assert_eq!(cfg.enable_sni, !disable_sni);
+        }
+        assert!(tls_client_config(None, &[], None, None).unwrap().enable_sni);
+    }
+
+    #[test]
+    fn unusable_tls_options_are_refused() {
+        for (tls, want) in [
+            (
+                serde_json::json!({"min_version": "1.4"}),
+                "parse min_version: unknown tls version:1.4",
+            ),
+            (
+                serde_json::json!({"max_version": "tls1.2"}),
+                "parse max_version: unknown tls version:tls1.2",
+            ),
+            (
+                serde_json::json!({"certificate_sha256": "AAAA", "certificate": "x"}),
+                "certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path",
+            ),
+            (
+                serde_json::json!({"certificate_public_key_sha256": "AAAA", "certificate_path": "/x"}),
+                "certificate_sha256 or certificate_public_key_sha256 is conflict with certificate or certificate_path",
+            ),
+        ] {
+            let tls = serde_json::from_value(tls).unwrap();
+            assert_eq!(check_tls_options(&tls).unwrap_err().to_string(), want);
+        }
     }
 
     #[test]
@@ -1440,7 +1651,7 @@ mod tests {
         assert_eq!(certs[0].as_ref(), &[1, 2, 3]);
         assert_eq!(certs[1].as_ref(), &[4, 5, 6]);
         assert!(parse_pem_certificates("-----BEGIN CERTIFICATE-----\nAQID").is_err());
-        assert!(build_tls_client_config_with_ca(&[], false, &["not-a-pem".to_string()]).is_err());
+        assert!(tls_client_config(Some(&with_ca("not-a-pem")), &[], None, None).is_err());
     }
 
     #[tokio::test]
@@ -1533,22 +1744,8 @@ mod tests {
         );
 
         // Full TLS & QUIC client config builders succeed with client auth + SPKI pin
-        let _tls = build_masque_tls_client_config(
-            &["h2".to_string()],
-            Some(&sk),
-            Some(pinned),
-            false,
-            &[],
-        )
-        .unwrap();
-        let _quic = build_masque_quic_client_config(
-            &["h3".to_string()],
-            Some(&sk),
-            Some(pinned),
-            false,
-            &[],
-        )
-        .unwrap();
+        let _tls = tls_client_config(None, &["h2".to_string()], Some(&sk), Some(pinned)).unwrap();
+        let _quic = quic_client_config(None, &["h3".to_string()], Some(&sk), Some(pinned)).unwrap();
 
         // Regression test (M6): edge-case random serial bytes starting with [0x00, 0x80, ...]
         // must always produce a strictly positive minimal DER INTEGER (first value byte in 0x01..=0x7f).

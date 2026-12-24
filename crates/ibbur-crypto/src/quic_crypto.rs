@@ -1466,8 +1466,8 @@ mod tests {
     fn quic_session_initial_keys_and_rfc9001_retry_integrity_roundtrip() {
         use quinn_proto::crypto::ClientConfig as _;
 
-        let quic_cfg =
-            crate::tls::build_quic_client_config(&["h3".to_string()], false).expect("quic cfg");
+        let quic_cfg = crate::tls::quic_client_config(None, &["h3".to_string()], None, None)
+            .expect("quic cfg");
         let params = TransportParameters::read(Side::Client, &mut io::Cursor::new(&[][..]))
             .expect("empty transport parameters");
         let session = quic_cfg

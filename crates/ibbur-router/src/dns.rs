@@ -17,7 +17,7 @@ use tokio_rustls::TlsConnector;
 
 use ibbur_crypto::quic_detour::DetourUdp;
 use ibbur_crypto::random_bytes;
-use ibbur_crypto::tls::{build_quic_client_config_with_ca, build_tls_client_config};
+use ibbur_crypto::tls::{build_tls_client_config, quic_client_config, tls_client_config};
 use ibbur_proto::cache_file::CacheFile;
 use ibbur_proto::config::{
     DnsConfig, DnsOptimistic, DnsRuleConfig, DnsServerConfig, parse_ip_or_cidr,
@@ -1221,7 +1221,8 @@ impl DnsServer {
         let mut has_explicit_fakeip_server = false;
 
         for (idx, srv_cfg) in cfg.servers.iter().enumerate() {
-            let upstream = parse_dns_server_config(srv_cfg)?;
+            let upstream = parse_dns_server_config(srv_cfg)
+                .with_context(|| format!("initialize DNS server[{idx}]"))?;
             let client_subnet = srv_cfg
                 .client_subnet
                 .as_deref()
@@ -2724,7 +2725,14 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
     if let Some(ref sni) = tls_sni {
         validate_dns_token_chars("DNS TLS server_name", sni)?;
     }
-    let tls_insecure = cfg.tls.as_ref().map(|t| t.insecure).unwrap_or(false);
+    let tls = cfg.tls.as_ref();
+    let tls_config = |alpn: &[String]| tls_client_config(tls, alpn, None, None);
+    let quic_config = |alpn: &[String]| quic_client_config(tls, alpn, None, None);
+    let own_alpn = tls.map_or(&[][..], |t| &t.alpn.0);
+    let doq_alpn = match own_alpn {
+        [] => vec!["doq".to_string()],
+        own => own.to_vec(),
+    };
 
     // sing-box 1.12 typed server format (`type` + `server` + `server_port`)
     if let Some(stype) = cfg
@@ -2796,7 +2804,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 let authority = cleaned.split('/').next().unwrap_or(cleaned);
                 let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(853))?;
                 let sni = tls_sni.unwrap_or_else(|| h.clone());
-                let tls_cfg = build_tls_client_config(&[], tls_insecure)?;
+                let tls_cfg = tls_config(own_alpn)?;
                 return Ok(DnsUpstream::Dot {
                     target: TargetAddr::from_host_port(&h, p),
                     server_name: sni,
@@ -2829,7 +2837,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 let sni = tls_sni.unwrap_or_else(|| h.clone());
                 let host_header = format_host_header(&sni, p, 443);
                 validate_dns_token_chars("DoH Host header", &host_header)?;
-                let tls_cfg = build_tls_client_config(&["http/1.1".to_string()], tls_insecure)?;
+                let tls_cfg = tls_config(&["http/1.1".to_string()])?;
                 return Ok(DnsUpstream::Doh {
                     target: TargetAddr::from_host_port(&h, p),
                     host_header,
@@ -2850,8 +2858,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 let authority = cleaned.split('/').next().unwrap_or(cleaned);
                 let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(853))?;
                 let sni = tls_sni.unwrap_or_else(|| h.clone());
-                let quic_cfg =
-                    build_quic_client_config_with_ca(&["doq".to_string()], tls_insecure, &[])?;
+                let quic_cfg = quic_config(&doq_alpn)?;
                 return Ok(DnsUpstream::Doq {
                     target: TargetAddr::from_host_port(&h, p),
                     server_name: sni,
@@ -2888,8 +2895,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
                 let sni = tls_sni.unwrap_or_else(|| h.clone());
                 let host_header = format_host_header(&sni, p, 443);
                 validate_dns_token_chars("DoH3 Host header", &host_header)?;
-                let quic_cfg =
-                    build_quic_client_config_with_ca(&["h3".to_string()], tls_insecure, &[])?;
+                let quic_cfg = quic_config(&["h3".to_string()])?;
                 return Ok(DnsUpstream::Doh3 {
                     target: TargetAddr::from_host_port(&h, p),
                     host_header,
@@ -2937,7 +2943,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
         let sni = tls_sni.unwrap_or_else(|| h.clone());
         let host_header = format_host_header(&sni, p, 443);
         validate_dns_token_chars("DoH3 Host header", &host_header)?;
-        let quic_cfg = build_quic_client_config_with_ca(&["h3".to_string()], tls_insecure, &[])?;
+        let quic_cfg = quic_config(&["h3".to_string()])?;
         return Ok(DnsUpstream::Doh3 {
             target: TargetAddr::from_host_port(&h, p),
             host_header,
@@ -2952,7 +2958,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
         let authority = rest.split('/').next().unwrap_or(rest);
         let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(853))?;
         let sni = tls_sni.unwrap_or_else(|| h.clone());
-        let quic_cfg = build_quic_client_config_with_ca(&["doq".to_string()], tls_insecure, &[])?;
+        let quic_cfg = quic_config(&doq_alpn)?;
         return Ok(DnsUpstream::Doq {
             target: TargetAddr::from_host_port(&h, p),
             server_name: sni,
@@ -2971,7 +2977,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
         let sni = tls_sni.unwrap_or_else(|| h.clone());
         let host_header = format_host_header(&sni, p, 443);
         validate_dns_token_chars("DoH Host header", &host_header)?;
-        let tls_cfg = build_tls_client_config(&["http/1.1".to_string()], tls_insecure)?;
+        let tls_cfg = tls_config(&["http/1.1".to_string()])?;
         return Ok(DnsUpstream::Doh {
             target: TargetAddr::from_host_port(&h, p),
             host_header,
@@ -2985,7 +2991,7 @@ fn parse_dns_server_config(cfg: &DnsServerConfig) -> Result<DnsUpstream> {
         let authority = rest.split('/').next().unwrap_or(rest);
         let (h, p) = parse_host_port_default(authority, cfg.server_port.unwrap_or(853))?;
         let sni = tls_sni.unwrap_or_else(|| h.clone());
-        let tls_cfg = build_tls_client_config(&[], tls_insecure)?;
+        let tls_cfg = tls_config(own_alpn)?;
         return Ok(DnsUpstream::Dot {
             target: TargetAddr::from_host_port(&h, p),
             server_name: sni,
@@ -7867,14 +7873,14 @@ mod tests {
         assert_eq!(upstream_timeout(), Duration::from_secs(10));
     }
 
-    fn doq_server(alpn: &[u8]) -> quinn::Endpoint {
+    fn self_signed_server(alpn: &[u8]) -> rustls::ServerConfig {
         use p256::pkcs8::EncodePrivateKey;
         let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
         let cert = ibbur_crypto::tls::generate_self_signed_p256_cert(&key).unwrap();
         let pkcs8 = key.to_pkcs8_der().unwrap().as_bytes().to_vec();
         let mut tls =
             rustls::ServerConfig::builder_with_provider(ibbur_crypto::tls::crypto_provider())
-                .with_protocol_versions(&[&rustls::version::TLS13])
+                .with_protocol_versions(rustls::DEFAULT_VERSIONS)
                 .unwrap()
                 .with_no_client_auth()
                 .with_single_cert(
@@ -7883,6 +7889,78 @@ mod tests {
                 )
                 .unwrap();
         tls.alpn_protocols = vec![alpn.to_vec()];
+        tls
+    }
+
+    const SELF_SIGNED_KEY_PIN: &str = "zpfsINQ2YaGbIVyy43ammNC0qiqltMeFTpFr0FCC/O4=";
+
+    #[test]
+    fn a_bad_tls_option_names_its_dns_server() {
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({"servers": [
+            {"type": "local", "tag": "l"},
+            {"type": "https", "tag": "d", "server": "192.0.2.1", "tls": {"min_version": "2"}}
+        ]}))
+        .unwrap();
+        let err = DnsServer::from_config(&cfg, None, None).err().unwrap();
+        assert_eq!(
+            format!("{err:#}"),
+            "initialize DNS server[1]: parse min_version: unknown tls version:2"
+        );
+    }
+
+    #[tokio::test]
+    async fn dns_over_tls_honours_alpn_versions_and_pins() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(self_signed_server(b"awgm-dot")));
+        tokio::spawn(async move {
+            loop {
+                let (c, _) = l.accept().await.unwrap();
+                let Ok(mut tls) = acceptor.accept(c).await else {
+                    continue;
+                };
+                let conn = tls.get_ref().1;
+                let alpn = conn.alpn_protocol().map(<[u8]>::to_vec);
+                tx.send((alpn, conn.protocol_version())).unwrap();
+                let mut lb = [0u8; 2];
+                tls.read_exact(&mut lb).await.unwrap();
+                let mut q = vec![0u8; u16::from_be_bytes(lb) as usize];
+                tls.read_exact(&mut q).await.unwrap();
+                let (_, _, qend) = parse_dns_question(&q).unwrap();
+                let rep = build_address_response(&q, qend, QTYPE_A, &[8, 8, 4, 4]);
+                tls.write_all(&(rep.len() as u16).to_be_bytes())
+                    .await
+                    .unwrap();
+                tls.write_all(&rep).await.unwrap();
+                tls.flush().await.unwrap();
+            }
+        });
+        let ask = async |pin: &str| {
+            let cfg: DnsConfig = serde_json::from_value(serde_json::json!({"servers": [{
+                "type": "tls", "tag": "d", "server": "127.0.0.1", "server_port": port,
+                "tls": {
+                    "alpn": "awgm-dot", "max_version": "1.2",
+                    "certificate_public_key_sha256": [pin]
+                }
+            }]}))
+            .unwrap();
+            let srv = DnsServer::from_config(&cfg, None, None).unwrap();
+            answer_of(&srv, "pin.test").await
+        };
+        assert_eq!(ask(SELF_SIGNED_KEY_PIN).await, Some((0, vec![8, 8, 4, 4])));
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            (
+                Some(b"awgm-dot".to_vec()),
+                Some(rustls::ProtocolVersion::TLSv1_2)
+            )
+        );
+        assert_ne!(ask("AAAA").await, Some((0, vec![8, 8, 4, 4])));
+    }
+
+    fn doq_server(alpn: &[u8]) -> quinn::Endpoint {
+        let tls = self_signed_server(alpn);
         let qcfg = quinn_proto::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
         quinn::Endpoint::new(
             ibbur_crypto::quic_crypto::new_pure_endpoint_config().unwrap(),
@@ -7961,8 +8039,8 @@ mod tests {
         _lookup: Arc<dyn OutboundLookup>,
     }
 
-    fn doq_via_detour() -> DoqVia {
-        let server = doq_server(b"doq");
+    fn doq_via_detour(server_alpn: &str, own_alpn: &[&str]) -> DoqVia {
+        let server = doq_server(server_alpn.as_bytes());
         let port = server.local_addr().unwrap().port();
         tokio::spawn(async move {
             while let Some(inc) = server.accept().await {
@@ -7990,7 +8068,7 @@ mod tests {
         let lookup: Arc<dyn OutboundLookup> = Arc::new(DetLookup(ob.clone()));
         let cfg: DnsConfig = serde_json::from_value(serde_json::json!({
             "servers": [{"type": "quic", "tag": "q", "server": "192.0.2.7", "server_port": port,
-                "detour": "det", "tls": {"enabled": true, "insecure": true}}],
+                "detour": "det", "tls": {"enabled": true, "alpn": own_alpn, "certificate_public_key_sha256": SELF_SIGNED_KEY_PIN}}],
             "final": "q"
         }))
         .unwrap();
@@ -8017,7 +8095,7 @@ mod tests {
             srv,
             port,
             _lookup,
-        } = doq_via_detour();
+        } = doq_via_detour("doq", &[]);
         let got = answer_of(&srv, "x.test").await;
         assert_eq!(got.map(|(_, a)| a), Some(vec![9, 9, 9, 9]));
         assert!(
@@ -8029,8 +8107,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn doq_offers_the_alpn_of_the_config() {
+        let via = doq_via_detour("awgm-doq", &["awgm-doq"]);
+        let got = answer_of(&via.srv, "x.test").await;
+        assert_eq!(got.map(|(_, a)| a), Some(vec![9, 9, 9, 9]));
+    }
+
+    #[tokio::test]
     async fn a_pooled_doq_connection_is_dropped_when_the_detour_group_switches() {
-        let via = doq_via_detour();
+        let via = doq_via_detour("doq", &[]);
         let dials_after = async |name: &str| {
             assert!(answer_of(&via.srv, name).await.is_some());
             via.ob.seen.lock().unwrap().len()

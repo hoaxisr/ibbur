@@ -3,6 +3,7 @@ use std::net::IpAddr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
+use base64::engine::{GeneralPurpose, GeneralPurposeConfig};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Accepts either a single string or a list of strings (sing-box JSON idiom).
@@ -738,6 +739,21 @@ pub fn parse_mark(s: &str) -> Option<u32> {
         return None;
     }
     u32::from_str_radix(&digits.replace('_', ""), radix).ok()
+}
+
+pub fn go_base64(s: &str) -> Result<Vec<u8>> {
+    let s = s.replace(['\r', '\n'], "");
+    let lenient = GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true);
+    let decoded = GeneralPurpose::new(&base64::alphabet::STANDARD, lenient).decode(&s);
+    decoded.map_err(|e| anyhow!("illegal base64 data in {s:?}: {e}"))
+}
+
+fn base64_list<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<StringOrVec, D::Error> {
+    let list = StringOrVec::deserialize(d)?;
+    for item in &list.0 {
+        go_base64(item).map_err(serde::de::Error::custom)?;
+    }
+    Ok(list)
 }
 
 fn mark<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
@@ -1672,6 +1688,14 @@ pub struct TlsConfig {
     pub certificate: StringOrVec,
     #[serde(default)]
     pub certificate_path: Option<String>,
+    #[serde(default)]
+    pub min_version: Option<String>,
+    #[serde(default)]
+    pub max_version: Option<String>,
+    #[serde(default, deserialize_with = "base64_list")]
+    pub certificate_sha256: StringOrVec,
+    #[serde(default, deserialize_with = "base64_list")]
+    pub certificate_public_key_sha256: StringOrVec,
     #[serde(default)]
     pub fragment: bool,
     #[serde(default)]
@@ -4925,6 +4949,23 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn certificate_pins_must_be_padded_base64() {
+        let read = |pin: serde_json::Value| {
+            serde_json::from_value::<TlsConfig>(serde_json::json!({
+                "certificate_public_key_sha256": pin
+            }))
+        };
+        let pins = read(serde_json::json!(["AAAA", "AQ\n=="])).unwrap();
+        let pins = pins.certificate_public_key_sha256.0;
+        assert_eq!(go_base64(&pins[0]).unwrap(), [0, 0, 0]);
+        assert_eq!(go_base64(&pins[1]).unwrap(), [1]);
+        assert_eq!(go_base64("AR==").unwrap(), [1]);
+        assert!(read(serde_json::json!("AAA")).is_err());
+        assert!(read(serde_json::json!("ab:cd")).is_err());
+        assert!(read(serde_json::json!("-_-_")).is_err());
     }
 
     #[test]

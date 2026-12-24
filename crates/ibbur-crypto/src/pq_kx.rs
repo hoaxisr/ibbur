@@ -142,8 +142,13 @@ mod tests {
             tls.write_all(b"ok").await.unwrap();
             tls.flush().await.unwrap();
         });
-        let cfg =
-            crate::tls::build_tls_client_config_with_ca(&[], false, &[PEM.to_string()]).unwrap();
+        let cfg = {
+            let tls = ibbur_proto::config::TlsConfig {
+                certificate: ibbur_proto::config::StringOrVec(vec![PEM.to_string()]),
+                ..Default::default()
+            };
+            crate::tls::tls_client_config(Some(&tls), &[], None, None).unwrap()
+        };
         let name = rustls::pki_types::ServerName::try_from("anchor.test").unwrap();
         let mut tls = tokio_rustls::TlsConnector::from(cfg)
             .connect(name, c)

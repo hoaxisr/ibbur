@@ -1182,6 +1182,7 @@ dependencies = [
  "rustls-rustcrypto",
  "rustls-webpki",
  "ruzstd",
+ "serde_json",
  "sha1",
  "sha2 0.10.9",
  "subtle",

@@ -19,9 +19,9 @@ use tokio_rustls::TlsConnector;
 use ibbur_crypto::random_bytes;
 use ibbur_crypto::reality::{Fingerprint, RealityClientConfig, Tls13Stream};
 use ibbur_crypto::tls::{
-    FragmentedTlsStream, build_masque_quic_client_config, build_masque_tls_client_config,
-    build_p256_client_cert_resolver, build_quic_client_config_with_ca, build_server_cert_verifier,
-    build_tls_client_config_with_ca, build_utls_quic_client_config, load_ech_config_list,
+    FragmentedTlsStream, build_p256_client_cert_resolver, build_utls_quic_client_config,
+    check_tls_options, load_ech_config_list, quic_client_config, server_cert_verifier,
+    tls_client_config,
 };
 use ibbur_crypto::utls::{UtlsClientConfig, UtlsFingerprint, connect_utls};
 use ibbur_crypto::{decode_reality_key, decode_short_id};
@@ -510,8 +510,7 @@ pub fn build_utls_client_config_from_tls(
     client_key: Option<&p256::ecdsa::SigningKey>,
     pinned_spki: Option<[u8; 65]>,
 ) -> Result<(UtlsClientConfig, Option<String>)> {
-    let ca_pems = load_tls_ca_pems(tls)?;
-    let verifier = build_server_cert_verifier(tls.insecure, &ca_pems, pinned_spki)?;
+    let verifier = server_cert_verifier(Some(tls), pinned_spki)?;
     let client_cert = client_key.map(build_p256_client_cert_resolver);
     let fp = tls
         .utls
@@ -583,18 +582,10 @@ pub fn build_outbound_quic_crypto(
             dynamic_ech,
         ));
     }
-    let insecure = tls.is_some_and(|t| t.insecure);
-    let ca_pems = match tls {
-        Some(t) => load_tls_ca_pems(t)?,
-        None => Vec::new(),
-    };
-    let quic_cfg: Arc<dyn quinn::crypto::ClientConfig> =
-        if client_key.is_some() || pinned_spki.is_some() {
-            build_masque_quic_client_config(alpn, client_key, pinned_spki, insecure, &ca_pems)?
-        } else {
-            build_quic_client_config_with_ca(alpn, insecure, &ca_pems)?
-        };
-    Ok((quic_cfg, None))
+    Ok((
+        quic_client_config(tls, alpn, client_key, pinned_spki)?,
+        None,
+    ))
 }
 
 /// Resolves dynamic DNS `HTTPS` RR ECH config for QUIC outbounds when `ech.enabled = true`
@@ -626,37 +617,6 @@ pub async fn resolve_dynamic_quic_crypto(
     let mut cfg = ucfg.clone();
     cfg.ech_config_list = Some(ech_wire);
     Ok(build_utls_quic_client_config(cfg) as Arc<dyn quinn::crypto::ClientConfig>)
-}
-
-/// Loads inline `tls.certificate` PEM entries (supporting both multi-block arrays and sing-box
-/// line-split PEM arrays) and optional `tls.certificate_path` file.
-pub fn load_tls_ca_pems(tls: &TlsConfig) -> Result<Vec<String>> {
-    let mut pems = Vec::new();
-    let inline_parts: Vec<&str> = tls
-        .certificate
-        .0
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !inline_parts.is_empty() {
-        pems.push(inline_parts.join("\n"));
-    }
-    if let Some(path) = tls
-        .certificate_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read tls.certificate_path '{path}'"))?;
-        if content.trim().is_empty() {
-            bail!("tls.certificate_path '{path}' is empty");
-        }
-        pems.push(content);
-    }
-    Ok(pems)
 }
 
 impl StreamSecurity {
@@ -697,6 +657,7 @@ impl StreamSecurity {
         if let Some(rc) = &tls.reality
             && rc.enabled
         {
+            check_tls_options(tls)?;
             let public_key = decode_reality_key(&rc.public_key)?;
             let short_id = decode_short_id(&rc.short_id)?;
             let fp = tls
@@ -723,15 +684,9 @@ impl StreamSecurity {
                 ech_query_domain,
             })
         } else {
-            let ca_pems = load_tls_ca_pems(tls)?;
-            let mut tls_cfg =
-                (*build_tls_client_config_with_ca(&alpn, tls.insecure, &ca_pems)?).clone();
-            if tls.disable_sni {
-                tls_cfg.enable_sni = false;
-            }
             Ok(StreamSecurity::Tls {
                 server_name: sni,
-                tls_cfg: Arc::new(tls_cfg),
+                tls_cfg: tls_client_config(Some(tls), &alpn, None, None)?,
                 fragment: tls.fragment || tls.record_fragment,
             })
         }
@@ -761,25 +716,10 @@ impl StreamSecurity {
                 ech_query_domain,
             });
         }
-        let insecure = tls.is_some_and(|t| t.insecure);
-        let disable_sni = tls.is_some_and(|t| t.disable_sni);
         let fragment = tls.is_some_and(|t| t.fragment || t.record_fragment);
-        let ca_pems = match tls {
-            Some(t) => load_tls_ca_pems(t)?,
-            None => Vec::new(),
-        };
-        let mut tls_cfg = if client_key.is_some() || pinned_spki.is_some() {
-            (*build_masque_tls_client_config(&alpn, client_key, pinned_spki, insecure, &ca_pems)?)
-                .clone()
-        } else {
-            (*build_tls_client_config_with_ca(&alpn, insecure, &ca_pems)?).clone()
-        };
-        if disable_sni {
-            tls_cfg.enable_sni = false;
-        }
         Ok(StreamSecurity::Tls {
             server_name: sni.to_string(),
-            tls_cfg: Arc::new(tls_cfg),
+            tls_cfg: tls_client_config(tls, &alpn, client_key, pinned_spki)?,
             fragment,
         })
     }
@@ -2786,21 +2726,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn load_tls_ca_pems_handles_singbox_line_split_certificate_array() {
-        let tls = TlsConfig {
-            enabled: true,
-            certificate: ibbur_proto::config::StringOrVec(vec![
-                "-----BEGIN CERTIFICATE-----".to_string(),
-                "AQIDBA==".to_string(),
-                "-----END CERTIFICATE-----".to_string(),
-            ]),
-            ..Default::default()
-        };
-        let pems = load_tls_ca_pems(&tls).unwrap();
-        assert_eq!(pems.len(), 1);
-        let certs = ibbur_crypto::tls::parse_pem_certificates(&pems[0]).unwrap();
-        assert_eq!(certs.len(), 1);
-        assert_eq!(certs[0].as_ref(), &[1, 2, 3, 4]);
+    fn every_security_layer_checks_the_tls_options() {
+        for layer in [
+            serde_json::json!({}),
+            serde_json::json!({"utls": {"enabled": true}}),
+            serde_json::json!({
+                "utls": {"enabled": true},
+                "reality": {"enabled": true, "public_key": "jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0"}
+            }),
+        ] {
+            let build = |min: &str| {
+                let mut tls = layer.clone();
+                tls["enabled"] = true.into();
+                tls["min_version"] = min.into();
+                let tls: TlsConfig = serde_json::from_value(tls).unwrap();
+                StreamSecurity::from_config(Some(&tls), "example.com", &StreamTransport::None)
+            };
+            assert!(build("1.2").is_ok(), "{layer}");
+            let err = build("2").err().unwrap().to_string();
+            assert_eq!(err, "parse min_version: unknown tls version:2", "{layer}");
+        }
     }
 
     #[test]
