@@ -21,6 +21,8 @@ const RING_CAP: usize = 64 * 1024;
 const UP_CAP: usize = 65535;
 const RTO_MIN: Duration = Duration::from_millis(200);
 const RTO_MAX: Duration = Duration::from_millis(1000);
+const SYN_ACK_RTO: Duration = Duration::from_millis(500);
+const SYN_ACK_RTO_LAST: Duration = Duration::from_secs(8);
 const VNET_LEN: usize = 10;
 const GSO_MAX: usize = 16384;
 const IDLE: Duration = Duration::from_secs(120);
@@ -555,7 +557,7 @@ impl Engine {
                     shut: false,
                     broken: None,
                     dup_acks: 0,
-                    rto: RTO_MIN,
+                    rto: SYN_ACK_RTO,
                     rto_at: None,
                     ack_due: false,
                     last_win: 0,
@@ -610,7 +612,12 @@ impl Engine {
                 if f.fin_sent && !f.fin_acked {
                     f.fin_sent = false;
                 }
-                f.rto = (f.rto * 2).min(RTO_MAX);
+                f.rto *= 2;
+                if f.synack_acked {
+                    f.rto = f.rto.min(RTO_MAX);
+                } else if f.rto > SYN_ACK_RTO_LAST {
+                    f.dead = true;
+                }
                 f.rto_at = None;
                 f.probe_win = true;
                 self.touched.push(*id);
@@ -1839,6 +1846,68 @@ pub(crate) mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_acks_is_given_up_after_five_syn_acks() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dst = origin.local_addr().unwrap();
+        let cfg = ibbur_proto::Config::from_json_str(
+            r#"{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"#,
+        )
+        .unwrap();
+        let rt = Arc::new(InboundRuntime {
+            router: Arc::new(ibbur_router::Router::from_config(&cfg, None).unwrap()),
+            outbounds: ibbur_outbound::OutboundRegistry::from_config(&cfg).unwrap(),
+            dns: None,
+            stats: ibbur_proto::StatsRegistry::new(),
+        });
+        let opts = Opts {
+            tag: "tun-in".into(),
+            dns_hijack: Vec::new(),
+            udp_timeout: Duration::from_secs(300),
+            udp_nat_max: 1024,
+        };
+        let (ours, theirs) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        theirs.set_nonblocking(true).unwrap();
+        let flags = || {
+            let mut b = [0u8; 256];
+            let n = theirs.recv(&mut b).ok()?;
+            Some(parse(&b[VNET_LEN..n]).unwrap().flags)
+        };
+        let mut e = Engine::new(ours.as_raw_fd(), 1500, opts, Arc::clone(&rt));
+        let mut h = [0u8; 80];
+        let client = "192.0.2.1:40000".parse().unwrap();
+        let n = header(&mut h, &(dst, client), 1000, 0, SYN, 65535, &[], &[], false);
+        e.packet(&h[..n]);
+        let (mut upstream, _) = within(async {
+            loop {
+                e.woken();
+                e.flush();
+                if e.flows.values().any(|f| f.rto_at.is_some()) {
+                    break origin.accept().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        for wait in [500, 1000, 2000, 4000, 8000].map(Duration::from_millis) {
+            assert_eq!((flags(), flags()), (Some(SYN | ACK), None));
+            let f = e.flows.values_mut().next().unwrap();
+            let left = f.rto_at.unwrap() - Instant::now();
+            assert!(left <= wait && left > wait - Duration::from_millis(400));
+            e.tick();
+            e.flush();
+            assert_eq!(flags(), None);
+            e.flows.values_mut().next().unwrap().rto_at = Some(Instant::now());
+            e.tick();
+            e.flush();
+        }
+        assert_eq!((flags(), flags()), (Some(RST | ACK), None));
+        assert!(e.flows.is_empty() && e.by_key.is_empty());
+        assert!(rt.stats.snapshot().connections.is_empty());
+        let read = within(upstream.read(&mut [0u8; 1])).await;
+        assert!(matches!(read, Ok(0)));
     }
 
     #[tokio::test]
