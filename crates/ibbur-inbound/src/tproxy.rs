@@ -105,6 +105,7 @@ fn listen_tproxy_udp(addr: SocketAddr, iface: Option<&str>) -> std::io::Result<U
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     let _ = sock.set_reuse_port(true);
+    ibbur_outbound::direct::enlarge_udp_buffers(socket2::SockRef::from(&sock));
     sock.set_nonblocking(true)?;
     set_ip_transparent(&sock, addr.is_ipv6())?;
     set_recv_orig_dst_addr(&sock, addr.is_ipv6())?;
@@ -616,6 +617,15 @@ mod tests {
             Some(&b"lo"[..])
         );
         assert!(ReplySock::bind(orig, peer, None, Some("ibbur-nope0")).is_err());
+        let want = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+        ibbur_outbound::direct::enlarge_udp_buffers(socket2::SockRef::from(&want));
+        let listener = listen_tproxy_udp("[::1]:0".parse().unwrap(), None).unwrap();
+        assert_eq!(
+            socket2::SockRef::from(&listener)
+                .recv_buffer_size()
+                .unwrap(),
+            want.recv_buffer_size().unwrap()
+        );
         let ac =
             ibbur_proto::Config::from_json_str(r#"{"outbounds":[{"type":"direct","tag":"d"}]}"#)
                 .unwrap();

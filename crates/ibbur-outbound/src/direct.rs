@@ -772,6 +772,53 @@ pub fn enable_keepalive(sock: socket2::SockRef<'_>) -> io::Result<()> {
     sock.set_tcp_keepalive(&ka)
 }
 
+const UDP_BUFFER_BYTES: usize = 8 << 20;
+
+fn udp_buffer_size(udp_mem: &str, page: usize) -> usize {
+    let min_pages = udp_mem.split_whitespace().next();
+    let min_pages: usize = min_pages.and_then(|v| v.parse().ok()).unwrap_or(0);
+    match (min_pages / 32).saturating_mul(page) {
+        0 => UDP_BUFFER_BYTES,
+        share => share.min(UDP_BUFFER_BYTES),
+    }
+}
+
+pub fn enlarge_udp_buffers(sock: socket2::SockRef<'_>) {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let size = *SIZE.get_or_init(|| {
+        let mem = std::fs::read_to_string("/proc/sys/net/ipv4/udp_mem").unwrap_or_default();
+        // SAFETY: `sysconf` has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        udp_buffer_size(&mem, usize::try_from(page).unwrap_or(4096))
+    });
+    #[cfg(target_os = "linux")]
+    let forced = |name: libc::c_int| {
+        use std::os::fd::AsRawFd;
+        let value = size as libc::c_int;
+        // SAFETY: the fd is open for the life of `sock` and `value` is a live c_int.
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                name,
+                (&raw const value).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        rc == 0
+    };
+    #[cfg(target_os = "linux")]
+    let (rcv, snd) = (forced(libc::SO_RCVBUFFORCE), forced(libc::SO_SNDBUFFORCE));
+    #[cfg(not(target_os = "linux"))]
+    let (rcv, snd) = (false, false);
+    if !rcv {
+        let _ = sock.set_recv_buffer_size(size);
+    }
+    if !snd {
+        let _ = sock.set_send_buffer_size(size);
+    }
+}
+
 async fn connect_one_tcp(
     sa: SocketAddr,
     opts: &DialOptions,
@@ -808,6 +855,7 @@ pub fn bind_udp_with_opts(ipv6: bool, opts: &DialOptions) -> Result<UdpSocket> {
     if ipv6 {
         let _ = sock.set_only_v6(true);
     }
+    enlarge_udp_buffers(socket2::SockRef::from(&sock));
     apply_socket_options(&sock, opts)?;
     let bind_addr: SocketAddr = if ipv6 {
         SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
@@ -1082,6 +1130,39 @@ mod tests {
         assert_eq!(r.keepalive_time().unwrap(), Duration::from_secs(300));
         assert_eq!(r.keepalive_interval().unwrap(), Duration::from_secs(75));
         assert_eq!(r.keepalive_retries().unwrap(), 9);
+    }
+
+    #[test]
+    fn udp_buffers_take_a_share_of_the_udp_memory_of_the_box() {
+        for (mem, want) in [
+            ("5886\t7850\t11772\n", 749_568),
+            ("2943 3925 5886", 91 * 4096),
+            ("371949 495934 743898", 8 << 20),
+            ("4294967295 1 1", 8 << 20),
+            ("31 40 60", 8 << 20),
+            ("", 8 << 20),
+            ("x 1 2", 8 << 20),
+        ] {
+            assert_eq!(udp_buffer_size(mem, 4096), want, "{mem}");
+        }
+    }
+
+    #[tokio::test]
+    async fn outbound_udp_sockets_have_enlarged_buffers() {
+        let read = |path: &str| std::fs::read_to_string(format!("/proc/sys/net/{path}"));
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        let size = udp_buffer_size(&read("ipv4/udp_mem").unwrap_or_default(), page);
+        let doubled = |limit: &str| {
+            let limit = read(limit).ok().and_then(|v| v.trim().parse().ok());
+            [size * 2, size.min(limit.unwrap_or(size)) * 2]
+        };
+        for v6 in [false, true] {
+            let sock = bind_udp_with_opts(v6, &DialOptions::default()).unwrap();
+            let sock = socket2::SockRef::from(&sock);
+            let (rcv, snd) = (sock.recv_buffer_size(), sock.send_buffer_size());
+            assert!(doubled("core/rmem_max").contains(&rcv.unwrap()));
+            assert!(doubled("core/wmem_max").contains(&snd.unwrap()));
+        }
     }
 
     #[test]

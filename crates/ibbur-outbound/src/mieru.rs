@@ -1985,9 +1985,6 @@ impl Wire {
     async fn dial(server: &TargetAddr, opts: &DialOptions) -> Result<Self> {
         if opts.detour.is_none() {
             let (sock, _) = connect_udp_with_fallback(server, opts).await?;
-            let r = socket2::SockRef::from(&sock);
-            let _ = r.set_recv_buffer_size(2 * 1024 * 1024);
-            let _ = r.set_send_buffer_size(2 * 1024 * 1024);
             return Ok(Self::Udp(sock));
         }
         let mut last_err = None;

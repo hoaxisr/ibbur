@@ -47,9 +47,10 @@ pub async fn run_direct_inbound(
     Ok(())
 }
 
-fn listen_udp(addr: SocketAddr, iface: Option<&str>) -> std::io::Result<UdpSocket> {
+pub(crate) fn listen_udp(addr: SocketAddr, iface: Option<&str>) -> std::io::Result<UdpSocket> {
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_nonblocking(true)?;
+    ibbur_outbound::direct::enlarge_udp_buffers(socket2::SockRef::from(&sock));
     crate::manager::bind_device((&sock).into(), iface)?;
     sock.bind(&addr.into())?;
     UdpSocket::from_std(sock.into())
@@ -144,6 +145,18 @@ mod tests {
     fn free_port() -> u16 {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
+    }
+
+    #[tokio::test]
+    async fn the_udp_listener_has_enlarged_buffers() {
+        let want = Socket::new(Domain::IPV4, Type::DGRAM, None).unwrap();
+        ibbur_outbound::direct::enlarge_udp_buffers(socket2::SockRef::from(&want));
+        let sock = listen_udp("127.0.0.1:0".parse().unwrap(), None).unwrap();
+        let sock = socket2::SockRef::from(&sock);
+        assert_eq!(
+            sock.recv_buffer_size().unwrap(),
+            want.recv_buffer_size().unwrap()
+        );
     }
 
     async fn start(cfg: InboundConfig) -> tokio::task::JoinHandle<()> {

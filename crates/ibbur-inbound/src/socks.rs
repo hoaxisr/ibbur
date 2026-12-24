@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use portable_atomic::AtomicU64;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpStream, UdpSocket};
+use tokio::net::TcpStream;
 
 use ibbur_proto::config::{InboundConfig, InboundUser};
 use ibbur_proto::{LogId, Network, TargetAddr};
@@ -170,7 +170,7 @@ async fn handle_socks5_udp_associate(
     log::info!("{label}: inbound connection from {peer}");
     let mut announced = false;
     let udp_bind = udp_relay_bind(tcp_ctrl.local_addr()?);
-    let udp_sock = Arc::new(UdpSocket::bind(udp_bind).await?);
+    let udp_sock = Arc::new(crate::direct::listen_udp(udp_bind, None)?);
     let bound = udp_sock.local_addr()?;
 
     let mut reply = Vec::with_capacity(22);
@@ -416,6 +416,7 @@ async fn handle_socks5_udp_associate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::UdpSocket;
 
     #[test]
     fn udp_relay_binds_where_the_control_connection_landed() {

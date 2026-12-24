@@ -17,7 +17,6 @@ use hmac::{Mac, SimpleHmac};
 use ipnet::IpNet;
 use portable_atomic::AtomicU64 as PortableAtomicU64;
 use rand_core::OsRng;
-use socket2::SockRef;
 use subtle::ConstantTimeEq;
 #[cfg(target_os = "linux")]
 use tokio::io::Interest;
@@ -69,7 +68,6 @@ const DEFAULT_UDP_WINDOW: usize = 500;
 const MAX_STAGED_PACKETS: usize = 128;
 const PADDING_MULTIPLE: usize = 16;
 const WG_BATCH_SIZE: usize = 32;
-const WG_UDP_SOCKBUF_BYTES: usize = 1024 * 1024;
 const CSPRNG_BUF_LEN: usize = 4096;
 /// Rekey ChaCha20 from its own keystream every 64 MiB (16,384 × 4 KiB refills),
 /// keeping the 32-bit block counter orders of magnitude below wrap while doing
@@ -2009,12 +2007,6 @@ impl Outbound for WireGuardOutbound {
     }
 }
 
-fn tune_wg_udp_socket(sock: &UdpSocket) {
-    let sr = SockRef::from(sock);
-    let _ = sr.set_recv_buffer_size(WG_UDP_SOCKBUF_BYTES);
-    let _ = sr.set_send_buffer_size(WG_UDP_SOCKBUF_BYTES);
-}
-
 #[derive(Clone)]
 struct UdpPair {
     v4: Option<Arc<UdpSocket>>,
@@ -2037,14 +2029,8 @@ impl UdpPair {
     }
 
     fn bind(opts: &DialOptions) -> Result<Self> {
-        let v4 = bind_udp_with_opts(false, opts).ok().map(|s| {
-            tune_wg_udp_socket(&s);
-            Arc::new(s)
-        });
-        let v6 = bind_udp_with_opts(true, opts).ok().map(|s| {
-            tune_wg_udp_socket(&s);
-            Arc::new(s)
-        });
+        let v4 = bind_udp_with_opts(false, opts).ok().map(Arc::new);
+        let v6 = bind_udp_with_opts(true, opts).ok().map(Arc::new);
         if v4.is_none() && v6.is_none() {
             bail!("failed to bind either IPv4 or IPv6 UDP socket for WireGuard/AWG");
         }
