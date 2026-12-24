@@ -113,7 +113,11 @@ fn resolve_via(
             let default_interface = route.and_then(|r| r.default_bind_interface());
             let opts = ibbur_outbound::direct::DialOptions {
                 routing_mark: route.and_then(|r| r.default_mark),
-                bind_interface: ibbur_outbound::registry::bind_for(&None, &default_interface),
+                bind_interface: ibbur_outbound::registry::bind_for(
+                    &None,
+                    &default_interface,
+                    [None; 2],
+                ),
                 ..Default::default()
             };
             Ok(Arc::new(DirectOutbound::new(String::new(), opts)))

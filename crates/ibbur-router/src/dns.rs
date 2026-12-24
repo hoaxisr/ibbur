@@ -423,6 +423,7 @@ struct NamedDnsServer {
     upstream: DnsUpstream,
     client_subnet: Option<EdnsClientSubnet>,
     resolver: Option<(String, Option<String>)>,
+    sock: SockMark,
 }
 
 #[derive(Debug, Clone)]
@@ -1256,6 +1257,11 @@ impl DnsServer {
                 upstream,
                 client_subnet,
                 resolver,
+                sock: SockMark {
+                    mark: srv_cfg.routing_mark.filter(|m| *m != 0).or(default_mark),
+                    iface: srv_cfg.bind_interface.clone().filter(|i| !i.is_empty()),
+                    sources: [srv_cfg.inet4_bind_address, srv_cfg.inet6_bind_address],
+                },
             });
         }
         check_resolver_dependencies(&servers, &servers_by_tag)?;
@@ -1267,6 +1273,10 @@ impl DnsServer {
                 upstream: DnsUpstream::Local,
                 client_subnet: None,
                 resolver: None,
+                sock: SockMark {
+                    mark: default_mark,
+                    ..SockMark::default()
+                },
             });
         }
 
@@ -1373,7 +1383,7 @@ impl DnsServer {
             outbounds,
             default_mark: SockMark {
                 mark: default_mark,
-                iface: None,
+                ..SockMark::default()
             },
             default_strategy: cfg
                 .strategy
@@ -1393,7 +1403,12 @@ impl DnsServer {
     }
 
     pub fn with_default_interface(mut self, iface: Option<String>) -> Self {
-        self.default_mark.iface = iface;
+        self.default_mark.iface.clone_from(&iface);
+        for srv in &mut self.servers {
+            if srv.sock.iface.is_none() && srv.sock.sources == [None, None] {
+                srv.sock.iface.clone_from(&iface);
+            }
+        }
         self
     }
 
@@ -1408,6 +1423,10 @@ impl DnsServer {
                 upstream: DnsUpstream::Local,
                 client_subnet: None,
                 resolver: None,
+                sock: SockMark {
+                    mark: default_mark,
+                    ..SockMark::default()
+                },
             }],
             servers_by_tag,
             final_idx: 0,
@@ -1419,7 +1438,7 @@ impl DnsServer {
             outbounds: None,
             default_mark: SockMark {
                 mark: default_mark,
-                iface: None,
+                ..SockMark::default()
             },
             default_strategy: None,
             default_client_subnet: None,
@@ -2046,7 +2065,8 @@ impl DnsServer {
         let mut reply = self
             .bounded(DNS_RESOLVE_STACK.scope(Arc::new(next_stack), async {
                 let upstream = self.resolved_upstream(srv).await?;
-                self.forward_to_upstream(&upstream, &wire_query).await
+                self.forward_to_upstream(&upstream, &srv.sock, &wire_query)
+                    .await
             }))
             .await
             .ok()?;
@@ -2109,7 +2129,12 @@ impl DnsServer {
         Ok(std::borrow::Cow::Owned(upstream))
     }
 
-    async fn forward_to_upstream(&self, upstream: &DnsUpstream, query: &[u8]) -> Result<Vec<u8>> {
+    async fn forward_to_upstream(
+        &self,
+        upstream: &DnsUpstream,
+        sock: &SockMark,
+        query: &[u8],
+    ) -> Result<Vec<u8>> {
         let ob_lookup = self.outbounds.as_ref().and_then(Weak::upgrade);
         match upstream {
             DnsUpstream::Udp { target, detour } => {
@@ -2118,7 +2143,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    &self.default_mark,
+                    sock,
                     self.listen_addr,
                 )
                 .await
@@ -2128,7 +2153,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    &self.default_mark,
+                    sock,
                     self.listen_addr,
                 )
                 .await?;
@@ -2144,7 +2169,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    &self.default_mark,
+                    sock,
                     self.listen_addr,
                 )
                 .await?;
@@ -2173,7 +2198,7 @@ impl DnsServer {
                     target,
                     detour.as_deref(),
                     ob_lookup.as_deref(),
-                    &self.default_mark,
+                    sock,
                     self.listen_addr,
                 )
                 .await?;
@@ -2204,7 +2229,7 @@ impl DnsServer {
                     quic_cfg,
                     pool,
                     &self.net_epoch,
-                    &self.default_mark,
+                    sock,
                     self.listen_addr,
                     query,
                 )
@@ -2228,7 +2253,7 @@ impl DnsServer {
                     quic_cfg,
                     pool,
                     &self.net_epoch,
-                    &self.default_mark,
+                    sock,
                     self.listen_addr,
                     query,
                 )
@@ -2238,10 +2263,7 @@ impl DnsServer {
                 let hosts = std::fs::read("/etc/hosts").unwrap_or_default();
                 match answer_from_hosts(&String::from_utf8_lossy(&hosts), query) {
                     Some(reply) => Ok(reply),
-                    None => {
-                        exchange_local(&system_dns(self.listen_addr), query, &self.default_mark)
-                            .await
-                    }
+                    None => exchange_local(&system_dns(self.listen_addr), query, sock).await,
                 }
             }
             DnsUpstream::Hosts { files, names } => {
@@ -2357,7 +2379,10 @@ impl DnsServer {
             Some(srv) => self.resolved_upstream(srv).await?,
             None => std::borrow::Cow::Owned(DnsUpstream::Local),
         };
-        let reply = self.forward_to_upstream(&upstream, &wire_query).await?;
+        let sock = srv.map_or(&self.default_mark, |srv| &srv.sock);
+        let reply = self
+            .forward_to_upstream(&upstream, sock, &wire_query)
+            .await?;
 
         if cache_ok {
             self.store_reply(cache_key, &reply, reply_ttl(&reply), query_epoch);
@@ -3162,6 +3187,15 @@ async fn exchange_local(conf: &SystemDns, query: &[u8], mark: &SockMark) -> Resu
 struct SockMark {
     mark: Option<u32>,
     iface: Option<String>,
+    sources: [Option<IpAddr>; 2],
+}
+
+impl SockMark {
+    fn source(&self, ipv6: bool) -> SocketAddr {
+        let any = [Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()];
+        let family = usize::from(ipv6);
+        SocketAddr::new(self.sources[family].unwrap_or(any[family]), 0)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -3346,6 +3380,10 @@ async fn connect_dns_tcp(sa: SocketAddr, default_mark: &SockMark) -> Result<Prox
     sock.set_nonblocking(true)?;
     if !is_loopback_ip(sa.ip()) {
         apply_mark(&sock, default_mark)?;
+    }
+    let source = default_mark.source(sa.is_ipv6());
+    if !source.ip().is_unspecified() {
+        sock.bind(&source.into())?;
     }
     let _ = sock.set_nodelay(true);
     let std_sock: std::net::TcpStream = sock.into();
@@ -3638,12 +3676,7 @@ async fn get_or_connect_quic_dns(
                 last_err = Some(e.into());
                 continue;
             }
-            let bind_addr: SocketAddr = if sa.is_ipv6() {
-                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-            } else {
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-            };
-            if let Err(e) = s2.bind(&bind_addr.into()) {
+            if let Err(e) = s2.bind(&default_mark.source(sa.is_ipv6()).into()) {
                 last_err = Some(e.into());
                 continue;
             }
@@ -4343,12 +4376,7 @@ async fn forward_raw_udp_dns_timeout(
     if !is_loopback_ip(upstream.ip()) {
         apply_mark(&s2, default_mark)?;
     }
-    let bind_addr: SocketAddr = if upstream.is_ipv6() {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    };
-    s2.bind(&bind_addr.into())?;
+    s2.bind(&default_mark.source(upstream.is_ipv6()).into())?;
     let std_udp: std::net::UdpSocket = s2.into();
     let sock = UdpSocket::from_std(std_udp)?;
     // Connect socket to upstream so kernel rejects spoofed off-path packets from other IPs/ports.
@@ -6691,6 +6719,7 @@ mod tests {
         let bound = |iface: &str| SockMark {
             mark: None,
             iface: Some(iface.to_string()),
+            sources: [None; 2],
         };
         assert!(apply_mark(&sock(), &bound("awgm-nope0")).is_err());
         assert!(apply_mark(&sock(), &bound("lo")).is_ok());
@@ -6701,6 +6730,61 @@ mod tests {
             (srv.default_mark.mark, srv.default_mark.iface.as_deref()),
             (Some(7), Some("ppp0"))
         );
+    }
+
+    #[test]
+    fn a_dns_server_with_its_own_socket_keys_skips_the_default_interface() {
+        let cfg: DnsConfig = serde_json::from_value(serde_json::json!({"servers": [
+            {"type": "udp", "tag": "plain", "server": "192.0.2.1"},
+            {"type": "udp", "tag": "own", "server": "192.0.2.1", "bind_interface": "br0", "routing_mark": "0x9"},
+            {"type": "udp", "tag": "v4", "server": "192.0.2.1", "inet4_bind_address": "192.0.2.2"},
+            {"type": "udp", "tag": "v6", "server": "192.0.2.1", "inet6_bind_address": "2001:db8::2"}
+        ]}))
+        .unwrap();
+        let srv = DnsServer::from_config(&cfg, None, Some(7)).unwrap();
+        let srv = srv.with_default_interface(Some("ppp0".into()));
+        let got: Vec<_> = srv
+            .servers
+            .iter()
+            .map(|s| (s.sock.iface.as_deref(), s.sock.mark))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Some("ppp0"), Some(7)),
+                (Some("br0"), Some(9)),
+                (None, Some(7)),
+                (None, Some(7))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dns_server_asks_from_its_bind_address() {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = tokio::net::TcpListener::bind(addr).await.unwrap();
+        for kind in ["udp", "tcp"] {
+            let cfg: DnsConfig = serde_json::from_value(serde_json::json!({"servers": [
+                {"type": kind, "tag": "s", "server": "127.0.0.1", "server_port": addr.port(), "inet4_bind_address": "127.0.0.9"}
+            ]}))
+            .unwrap();
+            let srv = DnsServer::from_config(&cfg, None, None).unwrap();
+            let ask = answer_of(&srv, "a.test");
+            let mut b = [0u8; 512];
+            let peer = async {
+                if kind == "udp" {
+                    udp.recv_from(&mut b).await.unwrap().1
+                } else {
+                    tcp.accept().await.unwrap().1
+                }
+            };
+            let peer = tokio::select! {
+                p = peer => p,
+                _ = ask => panic!("{kind} answered"),
+            };
+            assert_eq!(peer.ip().to_string(), "127.0.0.9", "{kind}");
+        }
     }
 
     fn rules_server(rules: serde_json::Value) -> Result<DnsServer> {

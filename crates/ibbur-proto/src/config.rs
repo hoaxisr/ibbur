@@ -407,6 +407,14 @@ pub struct DnsServerConfig {
     pub tls: Option<TlsConfig>,
     #[serde(default)]
     pub detour: Option<String>,
+    #[serde(default, deserialize_with = "mark")]
+    pub routing_mark: Option<u32>,
+    #[serde(default)]
+    pub bind_interface: Option<String>,
+    #[serde(default)]
+    pub inet4_bind_address: Option<IpAddr>,
+    #[serde(default)]
+    pub inet6_bind_address: Option<IpAddr>,
     #[serde(default)]
     pub address_resolver: Option<String>,
     #[serde(default)]
@@ -861,6 +869,10 @@ pub struct OutboundConfig {
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub bind_interface: Option<String>,
+    #[serde(default)]
+    pub inet4_bind_address: Option<IpAddr>,
+    #[serde(default)]
+    pub inet6_bind_address: Option<IpAddr>,
     #[serde(default)]
     pub detour: Option<String>,
     #[serde(default)]
@@ -1391,6 +1403,8 @@ impl OutboundConfig {
             mtu: self.mtu,
             routing_mark: self.routing_mark,
             bind_interface: self.bind_interface.clone(),
+            inet4_bind_address: self.inet4_bind_address,
+            inet6_bind_address: self.inet6_bind_address,
             detour: self.detour.clone(),
             connect_timeout: self.connect_timeout.clone(),
             tcp_fast_open: self.tcp_fast_open,
@@ -1493,6 +1507,10 @@ pub struct EndpointConfig {
     pub routing_mark: Option<u32>,
     #[serde(default)]
     pub bind_interface: Option<String>,
+    #[serde(default)]
+    pub inet4_bind_address: Option<IpAddr>,
+    #[serde(default)]
+    pub inet6_bind_address: Option<IpAddr>,
     #[serde(default)]
     pub detour: Option<String>,
     #[serde(default)]

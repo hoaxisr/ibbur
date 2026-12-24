@@ -85,6 +85,8 @@ impl DetourTarget {
 pub struct DialOptions {
     pub routing_mark: Option<u32>,
     pub bind_interface: Option<String>,
+    pub inet4_bind_address: Option<IpAddr>,
+    pub inet6_bind_address: Option<IpAddr>,
     pub connect_timeout: Duration,
     pub tcp_fast_open: bool,
     pub detour: Option<DetourTarget>,
@@ -99,6 +101,8 @@ impl fmt::Debug for DialOptions {
         f.debug_struct("DialOptions")
             .field("routing_mark", &self.routing_mark)
             .field("bind_interface", &self.bind_interface)
+            .field("inet4_bind_address", &self.inet4_bind_address)
+            .field("inet6_bind_address", &self.inet6_bind_address)
             .field("connect_timeout", &self.connect_timeout)
             .field("tcp_fast_open", &self.tcp_fast_open)
             .field("detour", &self.detour)
@@ -114,6 +118,8 @@ impl Default for DialOptions {
         Self {
             routing_mark: None,
             bind_interface: None,
+            inet4_bind_address: None,
+            inet6_bind_address: None,
             connect_timeout: CONNECT_TIMEOUT,
             tcp_fast_open: false,
             detour: None,
@@ -126,6 +132,15 @@ impl Default for DialOptions {
 }
 
 impl DialOptions {
+    fn source(&self, ipv6: bool) -> SocketAddr {
+        let (own, any) = if ipv6 {
+            (self.inet6_bind_address, Ipv6Addr::UNSPECIFIED.into())
+        } else {
+            (self.inet4_bind_address, Ipv4Addr::UNSPECIFIED.into())
+        };
+        SocketAddr::new(own.unwrap_or(any), 0)
+    }
+
     pub fn attached_resolver(&self) -> Option<Arc<dyn DomainResolver>> {
         self.domain_resolver
             .as_ref()
@@ -833,6 +848,10 @@ async fn connect_one_tcp(
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     sock.set_nonblocking(true)?;
     apply_socket_options(&sock, opts)?;
+    let source = opts.source(sa.is_ipv6());
+    if !source.ip().is_unspecified() {
+        sock.bind(&source.into())?;
+    }
     apply_tcp_fast_open(&sock, allow_tfo);
     let _ = sock.set_nodelay(true);
     enable_keepalive(socket2::SockRef::from(&sock))?;
@@ -857,12 +876,7 @@ pub fn bind_udp_with_opts(ipv6: bool, opts: &DialOptions) -> Result<UdpSocket> {
     }
     enlarge_udp_buffers(socket2::SockRef::from(&sock));
     apply_socket_options(&sock, opts)?;
-    let bind_addr: SocketAddr = if ipv6 {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    };
-    sock.bind(&bind_addr.into())?;
+    sock.bind(&opts.source(ipv6).into())?;
     let std_udp: std::net::UdpSocket = sock.into();
     Ok(UdpSocket::from_std(std_udp)?)
 }
@@ -1247,6 +1261,27 @@ mod tests {
             let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move { Ok(vec![IpAddr::V4(Ipv4Addr::new(127, 0, 0, n + 1))]) })
         }
+    }
+
+    #[tokio::test]
+    async fn direct_traffic_leaves_from_the_bind_address() {
+        let ob = DirectOutbound::new(
+            "direct".to_string(),
+            DialOptions {
+                inet4_bind_address: Some("127.0.0.9".parse().unwrap()),
+                ..DialOptions::default()
+            },
+        );
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = TargetAddr::Ip(tcp.local_addr().unwrap());
+        let _stream = ob.dial_tcp(&to).await.unwrap();
+        assert_eq!(tcp.accept().await.unwrap().1.ip().to_string(), "127.0.0.9");
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let to = TargetAddr::Ip(udp.local_addr().unwrap());
+        let out = ob.dial_udp(&to).await.unwrap();
+        out.send_to(b"x", &to).await.unwrap();
+        let from = udp.recv_from(&mut [0u8; 8]).await.unwrap().1;
+        assert_eq!(from.ip().to_string(), "127.0.0.9");
     }
 
     #[tokio::test]

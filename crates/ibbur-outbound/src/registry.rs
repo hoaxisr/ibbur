@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::net::IpAddr;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -230,7 +231,13 @@ impl OutboundRegistry {
                 .or_else(|| dns_default_strategy.clone());
             let dial_opts = DialOptions {
                 routing_mark: ep.routing_mark.or(default_mark),
-                bind_interface: bind_for(&ep.bind_interface, &default_interface),
+                bind_interface: bind_for(
+                    &ep.bind_interface,
+                    &default_interface,
+                    [ep.inet4_bind_address, ep.inet6_bind_address],
+                ),
+                inet4_bind_address: ep.inet4_bind_address,
+                inet6_bind_address: ep.inet6_bind_address,
                 connect_timeout: parse_duration_opt(
                     ep.connect_timeout.as_deref(),
                     crate::direct::CONNECT_TIMEOUT,
@@ -286,7 +293,13 @@ impl OutboundRegistry {
                 .or_else(|| dns_default_strategy.clone());
             Ok(DialOptions {
                 routing_mark: ob.routing_mark.or(default_mark),
-                bind_interface: bind_for(&ob.bind_interface, &default_interface),
+                bind_interface: bind_for(
+                    &ob.bind_interface,
+                    &default_interface,
+                    [ob.inet4_bind_address, ob.inet6_bind_address],
+                ),
+                inet4_bind_address: ob.inet4_bind_address,
+                inet6_bind_address: ob.inet6_bind_address,
                 connect_timeout: parse_duration_opt(
                     ob.connect_timeout.as_deref(),
                     crate::direct::CONNECT_TIMEOUT,
@@ -773,10 +786,15 @@ impl OutboundRegistry {
     }
 }
 
-pub fn bind_for(own: &Option<String>, default_interface: &Option<String>) -> Option<String> {
+pub fn bind_for(
+    own: &Option<String>,
+    default_interface: &Option<String>,
+    sources: [Option<IpAddr>; 2],
+) -> Option<String> {
+    let default = default_interface.clone();
     own.clone()
         .filter(|i| !i.is_empty())
-        .or_else(|| default_interface.clone())
+        .or(default.filter(|_| sources == [None, None]))
 }
 
 pub(crate) fn record_delay_history(
@@ -880,11 +898,13 @@ fn check_like_reference(ob: &OutboundConfig) -> Result<()> {
     Ok(())
 }
 
-const REALM_CONTROL_KEYS: [&str; 7] = [
+const REALM_CONTROL_KEYS: [&str; 9] = [
     "bind_interface",
     "connect_timeout",
     "detour",
     "domain_resolver",
+    "inet4_bind_address",
+    "inet6_bind_address",
     "routing_mark",
     "tcp_fast_open",
     "tls",
@@ -1399,7 +1419,9 @@ mod tests {
             let cfg: Config = serde_json::from_str(&format!(
                 r#"{{"outbounds":[
                     {{"type":"direct","tag":"plain"}},
-                    {{"type":"direct","tag":"own","bind_interface":"lo"}}
+                    {{"type":"direct","tag":"own","bind_interface":"lo"}},
+                    {{"type":"direct","tag":"any4","inet4_bind_address":"0.0.0.0"}},
+                    {{"type":"direct","tag":"any6","inet6_bind_address":"::"}}
                 ],"route":{route}}}"#
             ))
             .unwrap();
@@ -1414,7 +1436,9 @@ mod tests {
         };
         let pinned = reg(r#"{"default_interface":"awgm-nope0"}"#);
         assert!(dial(Arc::clone(&pinned), "plain").await.is_err());
-        assert_eq!(dial(pinned, "own").await, Ok(()));
+        for tag in ["own", "any4", "any6"] {
+            assert_eq!(dial(Arc::clone(&pinned), tag).await, Ok(()), "{tag}");
+        }
         assert_eq!(dial(reg("{}"), "plain").await, Ok(()));
         assert_eq!(
             dial(reg(r#"{"default_interface":"lo"}"#), "plain").await,
