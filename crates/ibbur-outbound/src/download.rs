@@ -6,6 +6,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
+use crate::direct::CONNECT_TIMEOUT;
+use crate::transport::StreamSecurity;
+
 static SLOT: Semaphore = Semaphore::const_new(1);
 
 #[cfg(test)]
@@ -229,6 +232,7 @@ async fn read_payload<R: AsyncBufReadExt + Unpin>(
 
 pub(crate) async fn post_json(
     ob: &dyn Outbound,
+    security: &StreamSecurity,
     url: &str,
     token: &str,
     body: &str,
@@ -240,11 +244,12 @@ pub(crate) async fn post_json(
         format!("Authorization: Bearer {token}\r\n")
     };
     let headers = format!("{auth}Content-Type: application/json\r\n");
-    post(ob, url, &headers, body, max).await
+    post(ob, security, url, &headers, body, max).await
 }
 
 pub(crate) async fn post(
     ob: &dyn Outbound,
+    security: &StreamSecurity,
     url: &str,
     headers: &str,
     body: &str,
@@ -269,12 +274,8 @@ pub(crate) async fn post(
         .dial_tcp(&TargetAddr::from_host_port(&host, port))
         .await?;
     if https {
-        let cfg = ibbur_crypto::tls::build_tls_client_config(&[], false)?;
-        let name = rustls::pki_types::ServerName::try_from(host.clone())?;
-        let tls = tokio_rustls::TlsConnector::from(cfg)
-            .connect(name, conn)
-            .await?;
-        post_exchange(tls, &req, max).await
+        let conn = security.wrap_stream(conn, CONNECT_TIMEOUT, "http").await?;
+        post_exchange(conn, &req, max).await
     } else {
         post_exchange(conn, &req, max).await
     }

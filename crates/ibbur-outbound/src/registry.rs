@@ -24,6 +24,7 @@ use crate::group::{
     AutoGroupMode, AutoGroupOutbound, DEFAULT_PROBE_INTERVAL, DEFAULT_PROBE_TIMEOUT_MS,
     DEFAULT_TOLERANCE_MS, SelectorOutbound,
 };
+use crate::hy2_realm::Control;
 use crate::hysteria2::Hysteria2Outbound;
 use crate::masque::MasqueOutbound;
 use crate::mieru::MieruOutbound;
@@ -260,9 +261,7 @@ impl OutboundRegistry {
             &fallback_direct
         };
 
-        // Pass 1b: instantiate leaf outbounds
-        for (i, ob) in outbounds.iter().enumerate() {
-            order.push(ob.tag.clone());
+        let dial_options = |ob: &OutboundConfig| -> Result<DialOptions> {
             let detour = ob
                 .detour
                 .as_deref()
@@ -285,7 +284,7 @@ impl OutboundRegistry {
                 .or_else(|| default_resolver_ref.and_then(|r| r.strategy()))
                 .map(str::to_string)
                 .or_else(|| dns_default_strategy.clone());
-            let dial_opts = DialOptions {
+            Ok(DialOptions {
                 routing_mark: ob.routing_mark.or(default_mark),
                 bind_interface: bind_for(&ob.bind_interface, &default_interface),
                 connect_timeout: parse_duration_opt(
@@ -299,9 +298,22 @@ impl OutboundRegistry {
                 domain_resolver_tag,
                 domain_strategy,
                 finalmask: None,
+            })
+        };
+
+        // Pass 1b: instantiate leaf outbounds
+        for (i, ob) in outbounds.iter().enumerate() {
+            order.push(ob.tag.clone());
+            let dial_opts = dial_options(ob)?;
+            let control = || -> Result<Control> {
+                let Some(control) = realm_control(cfg, ob)? else {
+                    return Ok(Control::default());
+                };
+                check_like_reference(&control).context("create realm http client")?;
+                Ok((dial_options(&control)?, control.tls))
             };
             let built = check_like_reference(ob)
-                .and_then(|()| build_leaf_outbound(ob, dial_opts))
+                .and_then(|()| build_leaf_outbound(ob, dial_opts, control()?))
                 .with_context(|| format!("initialize outbound[{i}]"))?;
             if let Some(b) = built {
                 map.write().unwrap().insert(ob.tag.clone(), b);
@@ -868,9 +880,42 @@ fn check_like_reference(ob: &OutboundConfig) -> Result<()> {
     Ok(())
 }
 
-pub fn build_leaf_outbound(
+const REALM_CONTROL_KEYS: [&str; 7] = [
+    "bind_interface",
+    "connect_timeout",
+    "detour",
+    "domain_resolver",
+    "routing_mark",
+    "tcp_fast_open",
+    "tls",
+];
+
+fn realm_control(cfg: &Config, ob: &OutboundConfig) -> Result<Option<OutboundConfig>> {
+    let Some(realm) = &ob.realm else {
+        return Ok(None);
+    };
+    let own = realm.http_client.clone().unwrap_or_default();
+    let options = match own.as_str() {
+        Some(tag) => serde_json::to_value(cfg.http_clients.iter().find(|c| c.tag == tag))?,
+        None => own,
+    };
+    let mut dialer = serde_json::Map::from_iter([("type".into(), "http".into())]);
+    for key in REALM_CONTROL_KEYS {
+        if let Some(v) = options.get(key).filter(|v| !v.is_null()) {
+            dialer.insert(key.into(), v.clone());
+        }
+    }
+    let mut control: OutboundConfig = serde_json::from_value(dialer.into())?;
+    if let Some(tls) = &mut control.tls {
+        tls.enabled = true;
+    }
+    Ok(Some(control))
+}
+
+fn build_leaf_outbound(
     ob: &OutboundConfig,
     mut dial_opts: DialOptions,
+    control: Control,
 ) -> Result<Option<OutboundRef>> {
     dial_opts.finalmask =
         crate::finalmask::compile(ob.finalmask.as_ref(), dial_opts.tcp_fast_open)?;
@@ -890,7 +935,7 @@ pub fn build_leaf_outbound(
         "socks" | "socks5" => Ok(Some(Arc::new(SocksOutbound::from_config(ob, dial_opts)?))),
         "http" => Ok(Some(Arc::new(HttpOutbound::from_config(ob, dial_opts)?))),
         "hysteria2" => Ok(Some(Arc::new(Hysteria2Outbound::from_config(
-            ob, dial_opts,
+            ob, dial_opts, control,
         )?))),
         "tuic" => Ok(Some(Arc::new(TuicOutbound::from_config(ob, dial_opts)?))),
         "naive" => Ok(Some(Arc::new(NaiveOutbound::from_config(ob, dial_opts)?))),
@@ -2040,5 +2085,81 @@ mod tests {
         ]);
         reg.notify_network_change();
         assert_eq!(hits.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn a_realm_reaches_its_control_server_the_way_http_client_says() {
+        let (stun, _stun) = crate::hy2_realm::tests::stun_server().await;
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        for client in [
+            serde_json::json!({"version": 1, "headers": {"X-A": "b"}, "detour": "via", "tls": {"server_name": "front.test"}}),
+            serde_json::json!("shared"),
+        ] {
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "http_clients": [
+                    {"tag": "other", "detour": "nowhere"},
+                    {"tag": "shared", "detour": "via", "tls": {"server_name": "front.test"}},
+                ],
+                "outbounds": [
+                    {"type": "hysteria2", "tag": "h", "tls": {"enabled": true}, "realm": {
+                        "server_url": "https://rv.test", "realm_id": "id", "ip_version": 4,
+                        "stun_servers": [stun.to_string()], "http_client": client}},
+                    {"type": "http", "tag": "via", "server": "127.0.0.1", "server_port": port},
+                ],
+            }))
+            .unwrap();
+            let registry = OutboundRegistry::from_config(&cfg).unwrap();
+            let dial = tokio::spawn(async move {
+                let target = TargetAddr::Domain("a.test".into(), 80);
+                registry
+                    .get("h")
+                    .unwrap()
+                    .dial_tcp(&target)
+                    .await
+                    .map(|_| ())
+            });
+            let (mut c, _) = tokio::time::timeout(Duration::from_secs(5), proxy.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut b = vec![0u8; 4096];
+            let n = c.read(&mut b).await.unwrap();
+            assert!(b[..n].starts_with(b"CONNECT rv.test:443 HTTP/1.1\r\n"));
+            c.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+            let n = c.read(&mut b).await.unwrap();
+            assert!(b[..n].windows(10).any(|w| w == b"front.test"));
+            dial.abort();
+        }
+    }
+
+    #[test]
+    fn a_realm_with_a_broken_http_client_fails_the_outbound() {
+        let build = |client: serde_json::Value| {
+            let cfg: Config = serde_json::from_value(serde_json::json!({
+                "outbounds": [{"type": "hysteria2", "tag": "h", "tls": {"enabled": true}, "realm": {
+                    "server_url": "https://rv.test", "realm_id": "id",
+                    "stun_servers": ["192.0.2.1"], "http_client": client}}],
+            }))
+            .unwrap();
+            OutboundRegistry::from_config(&cfg).map(|_| ())
+        };
+        assert!(build(serde_json::json!({"tls": null, "routing_mark": "0x10"})).is_ok());
+        for (tls, want) in [
+            (
+                serde_json::json!({"utls": {"enabled": true, "fingerprint": "zz"}}),
+                "unknown uTLS fingerprint: zz",
+            ),
+            (
+                serde_json::json!({"certificate": ["xx"]}),
+                "custom TLS certificate entry contained no valid PEM CERTIFICATE blocks",
+            ),
+        ] {
+            let err = build(serde_json::json!({ "tls": tls })).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                format!("initialize outbound[0]: create realm http client: {want}")
+            );
+        }
     }
 }

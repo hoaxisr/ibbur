@@ -25,8 +25,9 @@ use ibbur_proto::config::OutboundConfig;
 use ibbur_proto::{BoxFuture, Outbound, PacketStream, ProxyStream, RemoteError, TargetAddr};
 
 use crate::direct::{DialOptions, bind_udp_with_opts, dial_udp_via_detour, quic_peers};
+use crate::hy2_realm::Control;
 use crate::hy2_socket::{Hy2Socket, Link};
-use crate::transport::{build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
+use crate::transport::{StreamSecurity, build_outbound_quic_crypto, resolve_dynamic_quic_crypto};
 
 const HY2_FRAME_TCP: u64 = 0x401;
 const HY2_AUTH_OK_STATUS: u16 = 233;
@@ -281,7 +282,11 @@ impl Hy2Quic {
 }
 
 impl Hysteria2Outbound {
-    pub fn from_config(cfg: &OutboundConfig, dial_opts: DialOptions) -> Result<Self> {
+    pub(crate) fn from_config(
+        cfg: &OutboundConfig,
+        dial_opts: DialOptions,
+        control: Control,
+    ) -> Result<Self> {
         if dial_opts.detour.is_some() && cfg.realm.is_some() {
             bail!("hysteria2 '{}' realm does not support detour", cfg.tag);
         }
@@ -293,6 +298,15 @@ impl Hysteria2Outbound {
                 .ok_or_else(|| anyhow::anyhow!("hysteria2 '{}' missing server", cfg.tag))?,
         };
         let ports: Arc<[u16]> = crate::hy2_socket::parse_ports(&cfg.server_ports.0)?.into();
+        let (control, tls) = control;
+        let security = if cfg.realm.is_some() {
+            let name = tls.as_ref().and_then(|t| t.server_name.as_deref());
+            let sni = name.filter(|n| !n.is_empty()).unwrap_or(host);
+            StreamSecurity::from_mandatory_tls(tls.as_ref(), sni, Vec::new(), None, None)
+                .context("create realm http client")?
+        } else {
+            StreamSecurity::None
+        };
         let port = match cfg.server_port {
             Some(p) => p,
             None if !ports.is_empty() || cfg.realm.is_some() => 0,
@@ -390,6 +404,8 @@ impl Hysteria2Outbound {
                     stun_servers: r.stun_servers.0.clone(),
                     ip_version: r.ip_version,
                     port_mapping,
+                    control,
+                    security,
                 })
             }),
         })))
@@ -1501,7 +1517,7 @@ mod tests {
 
     fn build(v: serde_json::Value) -> Result<Hysteria2Outbound> {
         let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
-        Hysteria2Outbound::from_config(&cfg, DialOptions::default())
+        Hysteria2Outbound::from_config(&cfg, DialOptions::default(), Control::default())
     }
 
     #[test]
@@ -1671,7 +1687,7 @@ mod tests {
         let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
         v["bbr_profile"] = "fast".into();
         let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
-        let err = Hysteria2Outbound::from_config(&cfg, DialOptions::default())
+        let err = Hysteria2Outbound::from_config(&cfg, DialOptions::default(), Control::default())
             .err()
             .unwrap();
         assert_eq!(err.to_string(), "unsupported BBR profile: fast");
@@ -1679,7 +1695,10 @@ mod tests {
             let mut v = serde_json::json!({"type": "hysteria2", "tag": "h", "server": "a.test", "server_port": 443});
             v["bbr_profile"] = ok.into();
             let cfg: OutboundConfig = serde_json::from_value(v).unwrap();
-            assert!(Hysteria2Outbound::from_config(&cfg, DialOptions::default()).is_ok());
+            assert!(
+                Hysteria2Outbound::from_config(&cfg, DialOptions::default(), Control::default())
+                    .is_ok()
+            );
         }
     }
 
@@ -1772,6 +1791,7 @@ mod tests {
         let ob = Hysteria2Outbound::from_config(
             &serde_json::from_value(v).unwrap(),
             DialOptions::default(),
+            Control::default(),
         )
         .unwrap();
         let dial = tokio::spawn(async move {
@@ -2073,7 +2093,8 @@ mod tests {
             "disable_chrome_parrot": true, "tls": {"enabled": true, "insecure": true}
         }))
         .unwrap();
-        let out = Hysteria2Outbound::from_config(&cfg, DialOptions::default()).unwrap();
+        let out = Hysteria2Outbound::from_config(&cfg, DialOptions::default(), Control::default())
+            .unwrap();
         let recorder = Recorder::default();
         let mut transport = quinn::TransportConfig::default();
         transport.congestion_controller_factory(Arc::new(recorder.clone()));
@@ -2188,6 +2209,7 @@ mod tests {
         let ob = Hysteria2Outbound::from_config(
             &serde_json::from_value(v).unwrap(),
             DialOptions::default(),
+            Control::default(),
         )
         .unwrap();
         let dial = tokio::spawn(async move {
@@ -2365,7 +2387,12 @@ mod tests {
         for (k, val) in extra.as_object().unwrap() {
             v[k] = val.clone();
         }
-        Hysteria2Outbound::from_config(&serde_json::from_value(v).unwrap(), det.opts()).unwrap()
+        Hysteria2Outbound::from_config(
+            &serde_json::from_value(v).unwrap(),
+            det.opts(),
+            Control::default(),
+        )
+        .unwrap()
     }
 
     async fn soon<T>(f: impl Future<Output = T>) -> T {
@@ -2646,7 +2673,11 @@ mod tests {
         let det = crate::test_detour::RelayDetour::new(DetourUdp::PEER);
         let cfg = serde_json::json!({"type": "hysteria2", "tag": "h", "tls": {"enabled": true},
             "realm": {"server_url": "https://rv.test", "realm_id": "id", "stun_servers": ["stun.test:1"]}});
-        let err = Hysteria2Outbound::from_config(&serde_json::from_value(cfg).unwrap(), det.opts());
+        let err = Hysteria2Outbound::from_config(
+            &serde_json::from_value(cfg).unwrap(),
+            det.opts(),
+            Control::default(),
+        );
         assert_eq!(
             err.err().unwrap().to_string(),
             "hysteria2 'h' realm does not support detour"

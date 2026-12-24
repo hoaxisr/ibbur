@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio::time::{Instant, MissedTickBehavior, timeout, timeout_at};
 
 use crate::direct::{DialOptions, DirectOutbound};
+use crate::transport::StreamSecurity;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_LIFETIME: Duration = Duration::from_secs(600);
@@ -219,8 +220,15 @@ async fn soap(
     let headers = format!(
         "CONTENT-TYPE: text/xml; charset=\"utf-8\"\r\nSOAPACTION: \"{service}#{action}\"\r\n"
     );
-    let (status, reply) =
-        crate::download::post(&plain(), control, &headers, &body, MAX_XML).await?;
+    let (status, reply) = crate::download::post(
+        &plain(),
+        &StreamSecurity::None,
+        control,
+        &headers,
+        &body,
+        MAX_XML,
+    )
+    .await?;
     let reply = String::from_utf8_lossy(&reply).into_owned();
     if value(&reply, "Fault").is_some() {
         let field = |name| value(&reply, name).unwrap_or_default();

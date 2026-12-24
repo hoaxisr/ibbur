@@ -5,12 +5,14 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use ibbur_proto::config::TlsConfig;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::direct::DialOptions;
 use crate::portmap;
+use crate::transport::StreamSecurity;
 
 pub(crate) const HELLO: u8 = 0x01;
 pub(crate) const ACK: u8 = 0x02;
@@ -47,7 +49,7 @@ impl Meta {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct Realm {
     pub(crate) server_url: String,
     pub(crate) token: String,
@@ -55,7 +57,11 @@ pub(crate) struct Realm {
     pub(crate) stun_servers: Vec<String>,
     pub(crate) ip_version: i64,
     pub(crate) port_mapping: Option<portmap::Options>,
+    pub(crate) control: DialOptions,
+    pub(crate) security: StreamSecurity,
 }
+
+pub(crate) type Control = (DialOptions, Option<TlsConfig>);
 
 #[derive(Debug)]
 pub(crate) struct Punched {
@@ -239,6 +245,12 @@ pub(crate) async fn resolve_stun(
     v4: bool,
     v6: bool,
 ) -> Result<Vec<SocketAddr>> {
+    let mut opts = opts.clone();
+    match (v4, v6) {
+        (true, false) => opts.domain_strategy = Some("ipv4_only".into()),
+        (false, true) => opts.domain_strategy = Some("ipv6_only".into()),
+        _ => {}
+    }
     let mut out = Vec::new();
     for server in servers {
         let (host, port) = split_host_port(server).unwrap_or((server, "3478"));
@@ -252,7 +264,7 @@ pub(crate) async fn resolve_stun(
             continue;
         }
         let target = ibbur_proto::TargetAddr::Domain(host.to_string(), port);
-        let addrs = crate::direct::resolve_target_with_opts(&target, opts)
+        let addrs = crate::direct::resolve_target_with_opts(&target, &opts)
             .await
             .map_err(|e| anyhow!("resolve STUN server: {server}: {e}"))?;
         out.extend(addrs.into_iter().filter(|a| wanted(&a.ip())));
@@ -398,7 +410,6 @@ struct WireError {
 impl Realm {
     pub(crate) async fn connect(
         &self,
-        opts: &DialOptions,
         addrs: &[SocketAddr],
         meta: &Meta,
     ) -> Result<(Vec<SocketAddr>, Meta)> {
@@ -413,11 +424,17 @@ impl Realm {
             "obfs": hex::encode(meta.obfs),
         })
         .to_string();
-        let direct = crate::direct::DirectOutbound::new(String::new(), opts.clone());
-        let (status, reply) =
-            crate::download::post_json(&direct, &url, &self.token, &body, 64 * 1024)
-                .await
-                .map_err(|e| anyhow!("connect: {e}"))?;
+        let direct = crate::direct::DirectOutbound::new(String::new(), self.control.clone());
+        let (status, reply) = crate::download::post_json(
+            &direct,
+            &self.security,
+            &url,
+            &self.token,
+            &body,
+            64 * 1024,
+        )
+        .await
+        .map_err(|e| anyhow!("connect: {e}"))?;
         if !(200..300).contains(&status) {
             let w: WireError = serde_json::from_slice(&reply).unwrap_or_default();
             let mut e = format!("control {status}/{}", w.error);
@@ -497,7 +514,7 @@ impl Realm {
             local.push(m.external);
         }
         let mine = Meta::random()?;
-        let answer = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(opts, &local, &mine));
+        let answer = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(&local, &mine));
         let (peers, theirs) = answer
             .await
             .unwrap_or_else(|_| Err(anyhow!("context deadline exceeded")))
@@ -768,6 +785,39 @@ pub(crate) mod tests {
         );
     }
 
+    struct Strategies(std::sync::Mutex<Vec<String>>);
+
+    impl ibbur_proto::DomainResolver for Strategies {
+        fn resolve_host<'a>(
+            &'a self,
+            _host: &'a str,
+            _server_tag: Option<&'a str>,
+            strategy: Option<&'a str>,
+        ) -> ibbur_proto::BoxFuture<'a, Result<Vec<IpAddr>>> {
+            self.0.lock().unwrap().push(strategy.unwrap().into());
+            Box::pin(async { Ok(vec!["192.0.2.1".parse()?, "2001:db8::1".parse()?]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn stun_names_are_asked_only_for_the_families_in_use() {
+        let seen = std::sync::Arc::new(Strategies(Default::default()));
+        let slot: std::sync::Arc<dyn ibbur_proto::DomainResolver> = seen.clone();
+        let opts = DialOptions {
+            domain_resolver: Some(std::sync::Arc::new(std::sync::RwLock::new(Some(slot)))),
+            domain_strategy: Some("prefer_ipv6".into()),
+            ..DialOptions::default()
+        };
+        for (v4, v6) in [(true, false), (false, true), (true, true)] {
+            let servers = ["stun.test:3478".to_string()];
+            resolve_stun(&servers, &opts, v4, v6).await.unwrap();
+        }
+        assert_eq!(
+            *seen.0.lock().unwrap(),
+            ["ipv4_only", "ipv6_only", "prefer_ipv6"]
+        );
+    }
+
     pub(crate) async fn stun_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = s.local_addr().unwrap();
@@ -985,6 +1035,8 @@ pub(crate) mod tests {
             stun_servers: vec![],
             ip_version: 0,
             port_mapping: None,
+            control: DialOptions::default(),
+            security: StreamSecurity::None,
         }
     }
 
@@ -1012,28 +1064,24 @@ pub(crate) mod tests {
         let r = realm(&url);
         let meta = ref_meta();
         let (addrs, got) = r
-            .connect(
-                &DialOptions::default(),
-                &[sa("1.2.3.4:5"), sa("[2001:db8::1]:6")],
-                &meta,
-            )
+            .connect(&[sa("1.2.3.4:5"), sa("[2001:db8::1]:6")], &meta)
             .await
             .unwrap();
         assert_eq!(addrs, [sa("5.6.7.8:9"), sa("[2001:db8::2]:10")]);
         assert_eq!(hex::encode(got.nonce), peer_nonce);
         assert_eq!(got.obfs, [0xff; 32]);
-        assert!(r.connect(&DialOptions::default(), &[], &meta).await.is_ok());
+        assert!(r.connect(&[], &meta).await.is_ok());
         let err = |r: Result<(Vec<SocketAddr>, Meta)>| r.unwrap_err().to_string();
         assert_eq!(
-            err(r.connect(&DialOptions::default(), &[], &meta).await),
+            err(r.connect(&[], &meta).await),
             "connect: control 403/forbidden: nope"
         );
         assert_eq!(
-            err(r.connect(&DialOptions::default(), &[], &meta).await),
+            err(r.connect(&[], &meta).await),
             "connect: control 429/slow_down"
         );
         assert_eq!(
-            err(r.connect(&DialOptions::default(), &[], &meta).await),
+            err(r.connect(&[], &meta).await),
             "decode connect response metadata: invalid nonce length: 2"
         );
         let seen = task.await.unwrap();
