@@ -728,6 +728,37 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_header_may_be_cut_at_any_byte() {
+        let uuid = [0x33u8; 16];
+        let head = b"\x00\x00\x03\x00\x02abc\0\0\x00\x00\x00\x00\x01\0\x01\x00\x02\x00\x01de\0fgh";
+        let wire = [&uuid[..], head].concat();
+        let shown = |n: usize| match n {
+            0..21 => 0,
+            21..24 => n - 21,
+            24..37 => 3,
+            37..39 => n - 34,
+            39..=40 => 5,
+            _ => n - 35,
+        };
+        for cut in 0..=wire.len() {
+            let mut receiver = VisionState::new(uuid);
+            let mut decoded = Vec::new();
+            receiver.unwrap_into(&wire[..cut], &mut decoded).unwrap();
+            assert_eq!(decoded, b"abcdefgh"[..shown(cut)], "cut {cut}");
+            receiver.unwrap_into(&wire[cut..], &mut decoded).unwrap();
+            assert_eq!(decoded, b"abcdefgh", "cut {cut}");
+        }
+        let mut receiver = VisionState::new(uuid);
+        let mut decoded = Vec::new();
+        for byte in &wire {
+            receiver
+                .unwrap_into(std::slice::from_ref(byte), &mut decoded)
+                .unwrap();
+        }
+        assert_eq!(decoded, b"abcdefgh");
+    }
+
+    #[test]
     fn vision_flushes_short_non_vision_prefix_on_eof() {
         let uuid = [0x55u8; 16];
         let mut receiver = VisionState::new(uuid);
